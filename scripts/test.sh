@@ -103,7 +103,19 @@ EXT_COPY="$RUN_DIR/extension-package"
 WORKSPACE="$RUN_DIR/workspace"
 mkdir -p "$EXT_COPY" "$WORKSPACE/fixtures" "$RUN_DIR/tmp" "$RUN_DIR/home" \
   "$RUN_DIR/user-data" "$RUN_DIR/extensions"
-python3 - "$ROOT/../reelcase-0.1.0.vsix" "$EXT_COPY" <<'PY'
+# Resolve the artifact from the single source of truth (package.json). build_vsix.py
+# writes <name>-<version>.vsix next to the project root, so never hardcode a version.
+vsix_path="$(PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT" <<'PY'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
+print(root.parent / f"{pkg['name']}-{pkg['version']}.vsix")
+PY
+)"
+python3 - "$vsix_path" "$EXT_COPY" <<'PY'
 import pathlib
 import sys
 import zipfile

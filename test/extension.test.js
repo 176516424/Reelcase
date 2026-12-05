@@ -63,7 +63,12 @@ async function run() {
   await check('bridge ping 返回 Python 版本', async () => {
     const d = await api.callBridge({ cmd: 'ping' });
     assert(/^3\./.test(d.python), `python 版本异常：${d.python}`);
-    assert(d.version === '0.1.0', `版本异常：${d.version}`);
+    // 单一来源：VSIX 身份以已安装包内的 package.json 为准，不锁死字面量，
+    // 也不依赖 core 路 __version__ 的同步时机。
+    const packagedVersion = JSON.parse(
+      fs.readFileSync(path.join(ext.extensionPath, 'package.json'), 'utf8')).version;
+    assert.strictEqual(d.version, packagedVersion,
+      `ping 版本与已安装包不符：${d.version} != ${packagedVersion}`);
   });
 
   await check('config_get 返回预设列表', async () => {
