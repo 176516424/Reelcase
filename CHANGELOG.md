@@ -8,6 +8,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.17.7] - 2026-12-06
+
+### Fixed
+- [清空后无残留] 「一键清空所有 Case」成功后（以及清单本就为空时）同步清空会话内历史状态并调用 `testing.clearTestResults`：原生 Testing 测试结果历史、Problems 诊断、CodeLens、运行状态/报告/覆盖率缓存不再显示已删除的 Case；`refreshAll` 成功路径也会按现存 entries 裁剪陈旧缓存。 / Clearing cases now also wipes the VS Code test-results history, diagnostics and per-entry session caches so deleted cases no longer linger in the Testing view or Problems panel.
+
 ## [0.17.6] - 2026-12-06
 
 ### Fixed

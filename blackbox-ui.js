@@ -1060,6 +1060,23 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       } catch (driftError) {
         output.appendLine(`[WARN] drift check failed: ${errorText(driftError)}`);
       }
+      // v0.17.7：按现存 entries 裁剪陈旧缓存——Case 被清空/删除后，
+      // 运行状态、报告入口、覆盖率、失败明细不能继续指向已删除的 Case，
+      // 否则 Testing 结果与 Problems 会显示"已不存在"的 Case。
+      const validKeys = new Set((status.entries || []).map(entryStateKey));
+      const pruneStale = (map) => {
+        for (const key of [...map.keys()]) if (!validKeys.has(key)) map.delete(key);
+      };
+      pruneStale(lastRunStatus);
+      pruneStale(lastReports);
+      pruneStale(lastCoverage);
+      if (lastFailures.length) {
+        const validNames = new Set((status.entries || []).map((e) => e.name));
+        const kept = lastFailures.filter((f) => validNames.has(f.name));
+        lastFailures.length = 0;
+        lastFailures.push(...kept);
+      }
+      if (validKeys.size === 0) clearDiagnostics();
       refsProvider.update(status);
       entriesProvider.update(status);
       refreshTesting(status);
@@ -2114,9 +2131,24 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
+      /** 清掉会话内全部历史状态与 VS Code 测试结果面板（v0.17.7）。
+       *  Case 清空后若不清这些，Testing 结果历史/Problems 诊断/CodeLens
+       *  仍显示已删除的 Case，看起来就像"清空了还有 Case"。 */
+      const wipeRunHistory = async () => {
+        clearDiagnostics();
+        lastFailures.length = 0;
+        lastRunStatus.clear();
+        lastCoverage.clear();
+        lastReports.clear();
+        await refreshAll();
+        // 原生 Testing 面板的"上次运行结果"历史：不主动清就一直残留旧 Case。
+        try { void vscode.commands.executeCommand('testing.clearTestResults'); } catch { /* 旧版本无此命令时忽略 */ }
+      };
       const entries = (lastStatus && lastStatus.entries) || [];
       if (!entries.length) {
-        void vscode.window.showInformationMessage('Reelcase：当前清单没有 Case，无需清空。');
+        // 清单里已没有 Case：顺手清掉历史结果，避免"点了清空还看到 Case"的误导。
+        await wipeRunHistory();
+        void vscode.window.showInformationMessage('Reelcase：当前清单没有 Case；历史测试结果已一并清空。');
         return;
       }
       const confirmed = await vscode.window.showWarningMessage(
@@ -2132,12 +2164,13 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       try {
         const result = await bbCall('blackbox_clear_all_cases', { manifest: manifestPath });
         if (result.already_empty) {
-          void vscode.window.showInformationMessage('Reelcase：清单已是空的。');
+          await wipeRunHistory();
+          void vscode.window.showInformationMessage('Reelcase：清单已是空的；历史测试结果已一并清空。');
           return;
         }
         output.appendLine(`已清空 ${result.cleared} 个 Case。`);
         if (result.backup) output.appendLine(`原清单备份：${result.backup}`);
-        await refreshAll();
+        await wipeRunHistory();
         void vscode.window.showInformationMessage(
           `Reelcase：已清空 ${result.cleared} 个 Case；原清单已备份，可随时回滚。`);
       } catch (error) {
