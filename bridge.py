@@ -2503,6 +2503,18 @@ _ALLOWED_EDIT_KEYS = ("inputs", "input_order", "expect", "deps",
                       "include_refs", "stub_imports", "scrubbers", "timeout")
 
 
+def _edit_expect_is_vacuous(original: dict, candidate: dict) -> bool:
+    """v0.17.4：AI 把 return.equals 改成 null 属"无条件通过"，视为无效修复。
+
+    原 Case 有明确业务返回值，候选却把期望改成 null，实际回放若为异常，
+    return_value 恰为 null 会误判 PASS——必须拦住这种"改断言掩盖错误"。
+    """
+    original_return = (original.get("expect") or {}).get("return") or {}
+    candidate_return = (candidate.get("expect") or {}).get("return") or {}
+    return bool(original_return.get("equals") is not None
+                and candidate_return.get("equals") is None)
+
+
 def cmd_blackbox_edit_case(req: dict) -> dict:
     """自然语言改 Case（v0.12.0）：把用户的中文指令连同目标源码与当前 Case
     定义交给 AI，AI 返回修改后的入口或 extends 变体；写盘（自动备份）后回放
@@ -2623,6 +2635,14 @@ def cmd_blackbox_edit_case(req: dict) -> dict:
             for key in _ALLOWED_EDIT_KEYS:
                 if key in new_entry:
                     target[key] = new_entry[key]
+            # v0.17.4：合并后再挡"改断言掩盖异常"——否则 equals:null 会让
+            # 异常回放（return_value=null）误判 PASS，把坏 Case 写进清单。
+            if _edit_expect_is_vacuous(raw["entries"][raw_index], target):
+                error = ("拒绝：不得把 expect.return.equals 从具体值改成 null"
+                         "（等于无条件通过，不能掩盖异常）")
+                attempts.append({"round": attempt + 1, "error": error})
+                final_error = error
+                continue
             replay_name = name
         else:
             # variant 信任边界：必须显式继承被编辑的 Case，且只保留白名单字段；
@@ -2773,10 +2793,17 @@ def cmd_blackbox_regenerate_case(req: dict) -> dict:
         "严格规则：\n"
         "1. 自定义类型参数必须引用 stub 里已有的 make_* factory"
         "（inputs.<参数> = {\"$dep\":\"<参数>\"}，deps.<参数> = 对应 factory），"
-        "不要填 \"fixture-value\" 之类的字符串字面量。\n"
+        "不要填 \"fixture-value\" 之类的字符串字面量；stub 工厂清单见下方。\n"
         "2. 不得改 path / symbol / kind；不得把断言改成无条件通过。\n"
         "3. 优先 mode=edit 原位修复；确需保留原 Case 时才用 mode=variant 新增变体。\n"
-        "4. 输出必须是能通过回放的完整定义。"
+        "4. 输出必须是能通过回放的完整定义。\n"
+        "5. 全局桩必须配套：若 stub_imports 声明了某个模块（如 [\"state\"]），"
+        "必须在 deps 里补上对应的 *fns factory（如 deps.state_fns → "
+        "make_state_fns），否则 `with` 语句会因 _Stub 不支持 context manager "
+        "而报 TypeError。清单里有哪些 make_* 工厂就照实引用，不要凭空发明。\n"
+        "6. 保留原 expect.return.equals 的业务语义（如 status=PROMOTED），"
+        "绝不能改成 null 或空对象；期望返回值只是回放正常时的结果，"
+        "不能用它掩盖异常。"
     )
     payload = dict(req)
     payload["instruction"] = instruction

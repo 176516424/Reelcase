@@ -8,6 +8,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.17.4] - 2026-12-05
+
+### Fixed
+- [安全] AI 重生成时不得把 `expect.return.equals` 从具体值改成 null——该写法会让异常回放（return_value=null）误判 PASS、把坏 Case 落盘。现硬校验拒绝并提示 AI 重来；重生成指令新增"全局桩必须配套 make_*fns factory"与"保留业务断言语义"两条规则。 / Reject vacuous null expect changes that mask exceptions.
+
 ## [0.17.3] - 2026-12-05
 
 ### Fixed

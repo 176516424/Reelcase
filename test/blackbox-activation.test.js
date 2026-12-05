@@ -624,9 +624,9 @@ test('快照 diff URI 编码 Case 名；relocate 清空旧状态并重建 watche
   }
 });
 
-test('package.json：版本 0.17.3、命令激活事件与 running 守卫声明齐全', () => {
+test('package.json：版本 0.17.4、命令激活事件与 running 守卫声明齐全', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.17.3');
+  assert.equal(pkg.version, '0.17.4');
   for (const cmd of [
     'blackbox.generateWorkbench', 'blackbox.resyncCases', 'blackbox.healStub',
     'blackbox.driftAnalyze', 'blackbox.triageFailures', 'blackbox.blessCase',

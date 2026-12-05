@@ -157,6 +157,51 @@ class RegenerateCaseTest(unittest.TestCase):
             self.assertIn("blackbox_stubs/self_x.py", user_prompt)
             self.assertIn("$dep", user_prompt)
 
+    def test_vacuous_expect_rejected(self):
+        """v0.17.4：AI 把 return.equals 改成 null 掩盖异常，必须拒绝落盘。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = root / "workbench.json"
+            original = {
+                "name": "x", "path": "x.py", "kind": "ast_function",
+                "symbol": "f", "inputs": {},
+                "expect": {"return": {"equals": {"status": "PROMOTED"}}},
+            }
+            manifest.write_text(json.dumps({"entries": [original]},
+                                           ensure_ascii=False), encoding="utf-8")
+            vacuous = dict(original)
+            vacuous["expect"] = {"return": {"equals": None}}
+            cfg = mock.Mock()
+
+            def fake_chat(profile, messages, **kwargs):
+                return json.dumps({"mode": "edit", "entry": vacuous})
+
+            harness = mock.Mock()
+            harness.load_config.return_value = {"snapshots_dir": "snapshots"}
+            with mock.patch.object(bridge, "_bb_context",
+                                   return_value=(cfg, harness, workbench)), \
+                 mock.patch.object(bridge, "_resolve_manifest", return_value=manifest), \
+                 mock.patch.object(workbench, "validate_manifest", side_effect=lambda d: d), \
+                 mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg), \
+                 mock.patch.object(bridge, "_require_ai_profile", return_value=mock.Mock()), \
+                 mock.patch.object(bridge, "_wb_symbol_source", return_value="def f(): pass"), \
+                 mock.patch.object(bridge, "_zero_write_replay_config",
+                                   return_value=mock.MagicMock().__enter__()), \
+                 mock.patch.object(bridge, "_replay_wb_entry",
+                                   return_value={"passed": True}), \
+                 mock.patch.object(aiconfig, "chat", side_effect=fake_chat):
+                result = bridge.cmd_blackbox_edit_case({
+                    "root": str(root), "manifest": str(manifest), "name": "x",
+                    "instruction": "修复", "rounds": 1,
+                })
+
+            self.assertFalse(result["passed"])
+            self.assertIn("无条件通过", result["final_error"])
+            # 清单必须原封不动，绝不能把 null 断言写进去
+            after = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(after["entries"][0]["expect"]["return"]["equals"],
+                             {"status": "PROMOTED"})
+
 
 if __name__ == "__main__":
     unittest.main()
