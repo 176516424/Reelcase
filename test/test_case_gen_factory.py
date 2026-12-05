@@ -214,5 +214,121 @@ class GenerateCaseOverwriteGuardTest(unittest.TestCase):
                 workbench.DEFAULT_MANIFEST = old_root / "workbench.json"
 
 
+class GlobalStubPairingTest(unittest.TestCase):
+    """v0.17.6：stub_imports 全局模块自动配套 *fns 工厂 + 占位断言 bless。"""
+
+    def test_pairs_factory_from_sibling_entry_first(self):
+        entry = {"stub_imports": ["state"], "deps": {}}
+        siblings = [{
+            "name": "other",
+            "deps": {"state_fns": {"kind": "factory",
+                                   "module": "blackbox_stubs/fake.py",
+                                   "factory": "make_state_fns", "args": {}}},
+        }]
+        factories = [{"module": "blackbox_stubs/other.py", "factory": "make_state_fns",
+                      "stem": "state_fns", "tokens": ["state", "fns"]}]
+        paired = bridge._pair_global_stub_factories(entry, siblings, factories)
+        self.assertEqual(paired, ["state_fns"])
+        self.assertEqual(entry["deps"]["state_fns"]["module"], "blackbox_stubs/fake.py")
+
+    def test_pairs_factory_by_token_fallback(self):
+        entry = {"stub_imports": ["state"], "deps": {}}
+        factories = [{"module": "blackbox_stubs/fake.py", "factory": "make_state_fns",
+                      "stem": "state_fns", "tokens": ["state", "fns"]},
+                     {"module": "blackbox_stubs/x.py", "factory": "make_release",
+                      "stem": "release", "tokens": ["release"]}]
+        paired = bridge._pair_global_stub_factories(entry, [], factories)
+        self.assertEqual(paired, ["state_fns"])
+        self.assertEqual(entry["deps"]["state_fns"]["factory"], "make_state_fns")
+
+    def test_no_match_leaves_deps_alone(self):
+        entry = {"stub_imports": ["nope"], "deps": {}}
+        paired = bridge._pair_global_stub_factories(
+            entry, [], [{"module": "f.py", "factory": "make_release",
+                         "stem": "release", "tokens": ["release"]}])
+        self.assertEqual(paired, [])
+        self.assertNotIn("nope_fns", entry["deps"])
+
+    def test_bless_only_when_return_is_sole_failure(self):
+        entry = {"expect": {"return": {"equals": None}, "logs_none": ["Traceback"]}}
+        result = {"passed": False,
+                  "report": {"exception": {}, "return_value": {"status": "PROMOTED"}},
+                  "checks": [{"name": "return", "passed": False, "detail": "x"}]}
+        self.assertTrue(bridge._maybe_bless_draft_return(entry, result))
+        self.assertEqual(entry["expect"]["return"]["equals"], {"status": "PROMOTED"})
+        self.assertEqual(entry["expect"]["logs_none"], ["Traceback"])
+
+    def test_no_bless_on_exception_or_concrete_expect(self):
+        entry_exc = {"expect": {"return": {"equals": None}}}
+        result_exc = {"passed": False,
+                      "report": {"exception": {"type": "TypeError"},
+                                 "return_value": None},
+                      "checks": [{"name": "return", "passed": False, "detail": "x"}]}
+        self.assertFalse(bridge._maybe_bless_draft_return(entry_exc, result_exc))
+        entry_concrete = {"expect": {"return": {"equals": {"a": 1}}}}
+        result_ok = {"passed": True, "report": {"return_value": {"a": 1}}, "checks": []}
+        self.assertFalse(bridge._maybe_bless_draft_return(entry_concrete, result_ok))
+
+
+class GenerateCaseReplayGateTest(unittest.TestCase):
+    """v0.17.6：草稿写盘前先回放验证，占位断言自动 bless。"""
+
+    def _project(self, root: Path):
+        src = root / "src.py"
+        src.write_text("class C:\n    def f(self, name: str):\n        return name\n",
+                       encoding="utf-8")
+        manifest = root / "workbench.json"
+        manifest.write_text(json.dumps({
+            "schema_version": "workbench-v1",
+            "name": "test-replay-gate",
+            "refs": [],
+            "entries": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        return src, manifest
+
+    def test_new_draft_blesses_actual_return(self):
+        from reelcase.blackbox import paths, workbench  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src, manifest = self._project(root)
+            old_root = paths.ROOT
+            calls = {"n": 0}
+
+            def fake_replay(workbench_, harness_, resolved, cand, cfg):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return {"passed": False,
+                            "report": {"exception": {},
+                                       "return_value": "fixture-value"},
+                            "checks": [{"name": "return", "passed": False,
+                                        "detail": "期望 null"}]}
+                self.assertEqual(cand["expect"]["return"]["equals"], "fixture-value")
+                return {"passed": True}
+
+            try:
+                paths.set_root(root)
+                with mock.patch.object(bridge, "_zero_write_replay_config",
+                                       return_value=contextlib.nullcontext({})), \
+                     mock.patch.object(bridge, "_replay_wb_entry",
+                                       side_effect=fake_replay):
+                    result = bridge.cmd_blackbox_generate_case({
+                        "root": str(root), "manifest": str(manifest),
+                        "path": str(src), "symbol": "f",
+                    })
+                self.assertTrue(result["replay"]["passed"])
+                self.assertTrue(result["blessed_return"])
+                self.assertEqual(calls["n"], 2)
+                written = json.loads(manifest.read_text(encoding="utf-8"))
+                self.assertEqual(written["entries"][0]["expect"]["return"]["equals"],
+                                 "fixture-value")
+            finally:
+                paths.set_root(old_root)
+                workbench.ROOT = old_root
+                workbench.REFS_FILE = old_root / "refs.json"
+                workbench.DEFAULT_MANIFEST = old_root / "workbench.json"
+
+
 if __name__ == "__main__":
     unittest.main()
+

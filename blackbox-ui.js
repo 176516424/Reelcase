@@ -877,15 +877,30 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         manifest: manifestPath,
         path: target,
         symbol,
+        // v0.17.6：草稿写盘前先回放验证；失败时允许后端调 AI 原位修复（≤2 轮）。
+        ai_repair: true,
       });
       output.appendLine(`已生成 Case「${result.name}」→ ${result.manifest}`);
+      if (result.replay) {
+        output.appendLine(result.replay.passed
+          ? '✅ 写盘前回放验证通过'
+          : `⚠ 写盘前回放验证未通过：${String(result.replay.error || '').slice(0, 300)}`);
+      }
+      if (result.ai_repair && result.ai_repair.attempts) {
+        for (const attempt of result.ai_repair.attempts) {
+          output.appendLine(`  [AI 修复 round ${attempt.round}] ${String(attempt.error || 'ok').slice(0, 300)}`);
+        }
+      }
       if (result.warning) output.appendLine(`⚠ ${result.warning}`);
       if (result.entry && result.entry.include_refs) {
         output.appendLine('静态检测到模块级符号引用，已自动补 include_refs');
       }
       await refreshAll();
+      const replayOk = !result.replay || result.replay.passed;
       const choice = await vscode.window.showInformationMessage(
-        `Reelcase：Case「${result.name}」草稿已写入，请回放验证。`,
+        replayOk
+          ? `Reelcase：Case「${result.name}」已写入，写盘前回放验证通过。`
+          : `Reelcase：Case「${result.name}」草稿已写入，但回放未通过——可右键「AI Regenerate Case from Failure」修复。`,
         '打开 workbench.json',
       );
       if (choice === '打开 workbench.json' && vscode.workspace.openTextDocument) {

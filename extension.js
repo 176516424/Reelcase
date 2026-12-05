@@ -230,6 +230,8 @@ async function generateCaseForFunction(file, symbol, duplicatePolicy) {
       path: file,
       symbol,
       duplicate_policy: duplicatePolicy || 'error',
+      // v0.17.6：草稿写盘前先回放验证；失败时允许后端调 AI 原位修复（≤2 轮）。
+      ai_repair: true,
     }, (lineText) => log(lineText));
     // v0.9.0：同目标判重命中 → 三选一（覆盖 / 变体 / 取消），不再静默堆积 _N 条目。
     if (result.duplicate) {

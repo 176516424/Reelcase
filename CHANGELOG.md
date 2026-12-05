@@ -8,6 +8,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.17.6] - 2026-12-06
+
+### Fixed
+- [生成即通过] 「生成 Case / 新建变体」不再交付注定失败的草稿：写盘前先真实回放验证；`stub_imports` 声明的全局模块自动配套 `make_*_fns` 工厂（优先复用清单里其它 Case 已验证的 factory）；同 path+symbol 已有 Case 时整份继承其已验证 deps；占位断言 `expect.return.equals=null` 在函数真实跑通后 bless 为实际返回值；仍有失败且已配置 AI 时自动原位修复（≤2 轮，prompt 附带已验证 deps 参考）。UI 生成结果明确展示回放结论。 / Case generation now validates before writing: auto-pairs global stub factories, inherits proven deps from a sibling case of the same symbol, blesses placeholder expectations with the actual return, and runs an AI in-place repair loop when replay still fails.
+
 ## [0.17.5] - 2026-12-06
 
 ### Fixed
