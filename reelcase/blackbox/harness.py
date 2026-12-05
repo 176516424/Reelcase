@@ -66,7 +66,10 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None):
     )
     target_path = executors.resolve_path(scenario["target"]["path"], root)
     sha_before = _sha256(target_path) if target_path.is_file() else None
-    registry = deps.DepRegistry(scenario.get("deps") or {})
+    # v0.8.0：显式传当前运行根——deps 模块级 ROOT 是 import 时快照，set_root
+    # 之后不会自动跟随；factory 替身模块的相对路径（blackbox_stubs/…）必须
+    # 相对本次运行根解析，否则相对到扩展根导致 FileNotFoundError。
+    registry = deps.DepRegistry(scenario.get("deps") or {}, root=root)
 
     warnings = []
     if scenario["target"]["kind"] == "import_call":

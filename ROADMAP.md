@@ -107,6 +107,23 @@ three items below each lean on an ecosystem strength competitors cannot match.
   / 修复 v0.4.0 起bridge 未注册 `blackbox_record_case` 导致「Convert Recordings to Cases」
   报未知命令的问题。
 
+## v0.8.0 — Theme: class-method support / 主题：类方法支持
+
+**Status: shipped.**
+**状态：已发布。**
+
+| # | Item / 条目 | Detail / 说明 |
+|---|---|---|
+| 1 | Class-body extraction / 类体方法抽取 ✅ | `ast_function` falls back to `ClassDef` bodies; receiver (`self`/`cls`) auto-bound from deps substitutes. / `ast_function` 支持从类体抽取方法；接收者按首参名从 deps 替身自动绑定。 |
+| 2 | Self stub auto-generation / self 替身自动生成 ✅ | Instance-method drafts get a factory stub skeleton in `blackbox_stubs/` (allow-listed by convention) declaring `deps.self`; Happy-Path replays green out of the box. / 实例方法草稿自动生成 factory 替身骨架并声明 `deps.self`，Happy-Path 开箱回放即绿。 |
+| 3 | Auto stub_imports / 缺失 import 自动登记 ✅ | Unresolvable top-level imports (flask, sibling modules) detected statically and registered on drafts; replay preinstalls PEP 562 stubs. / 目标模块缺失的顶层 import 静态检出并登记到草稿，回放预装桩模块。 |
+| 4 | Dynamic assignment injection / 动态赋值注入 ✅ | `_inject_top_level` executes simple module-level assignments (`app = Flask(__name__)`) after imports with per-statement warnings. / `_inject_top_level` 支持简单模块级动态赋值（imports 之后按序执行，逐条告警）。 |
+
+Validated on the real GLB project: 12/14 cases green including five class methods;
+remaining two require real time-arithmetic semantics in the stub (by design).
+真实 GLB 项目验证：12/14 通过（含五个类方法）；其余两条需在替身中补真实时间
+算术语义（设计如此）。
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。

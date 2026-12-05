@@ -314,17 +314,40 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
 
     # 静态检测：函数引用了任何同文件模块级名字（字面量常量、类、顶层 import）
     # 时自动补 include_refs，避免草稿首跑 NameError（v0.2.0，不再依赖人工编辑）。
+    # v0.8.0：目标可以是类体方法——查找时同样遍历 ClassDef 的方法体。
     auto_included_refs = False
     try:
         src_tree = ast.parse(src.read_text(encoding="utf-8", errors="replace"))
-        top_level = {
-            node.name: node for node in src_tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        fn_node = top_level.get(symbol)
+        fn_node = None
+        for statement in src_tree.body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == symbol:
+                fn_node = statement
+                break
+        if fn_node is None:
+            for statement in src_tree.body:
+                if not isinstance(statement, ast.ClassDef):
+                    continue
+                for item in statement.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == symbol:
+                        fn_node = item
+                        break
+                if fn_node is not None:
+                    break
         if fn_node is not None and not _function_is_self_contained(fn_node, set()):
             entry["include_refs"] = True
             auto_included_refs = True
+    except (OSError, SyntaxError, ValueError):
+        pass
+
+    # v0.8.0：目标模块顶层 import 在当前解释器缺失的（flask/本地模块等）自动
+    # 登记 stub_imports——回放侧预装 PEP 562 桩模块（与录制容错机制同一套，
+    # 双向对称），避免隔离 exec 时 NameError。
+    try:
+        from reelcase.blackbox import import_stubs  # noqa: PLC0415
+
+        missing = import_stubs.missing_import_names(src)
+        if missing:
+            entry["stub_imports"] = missing
     except (OSError, SyntaxError, ValueError):
         pass
 
@@ -353,16 +376,35 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
     workbench.validate_manifest(data)
     manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    # v0.8.0：实例方法自动生成 self factory 替身骨架（blackbox_stubs/ 目录内置放行），
+    # 默认行为足以让 Happy-Path 回放通过；用户按替身内 TODO 调整真实语义。
+    stub_record = None
+    if has_self:
+        stub_record = _ensure_self_stub(blackbox_paths.ROOT.resolve(), entry["name"])
+        entry["deps"] = {
+            "self": {
+                "kind": "factory",
+                "module": stub_record["module"],
+                "factory": "make_self",
+                "args": {},
+            }
+        }
+        manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
     warning = None
     if has_self:
-        warning = ("该方法是实例方法（含 self/cls）；ast_function 草稿可能无法直接运行，"
-                   "请补充 deps 或改用 import_call 后端。")
+        warning = (
+            f"该方法是实例方法：已自动生成 self 替身骨架（{stub_record['module']}，"
+            "默认 Happy-Path：属性链自动嵌套、调用返回 status=200 响应对象）。"
+            "如需真实语义请按替身内 TODO 调整后重放。"
+        )
     return {
         "name": entry["name"],
         "manifest": str(manifest),
         "entry": entry,
         "ref": ref_record,
         "auto_included_refs": auto_included_refs,
+        "self_stub": stub_record,
         "warning": warning,
     }
 
@@ -374,6 +416,76 @@ def _file_sha256(path) -> str:
         for chunk in iter(lambda: handle.read(65536), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+SELF_STUB_TEMPLATE = '''"""Reelcase 自动生成的 self 替身骨架（v0.8.0 factory 替身）。
+
+默认行为（Happy-Path）：
+  * 属性访问自动返回嵌套替身对象（self.config.x.y 任意深度可用）；
+  * 替身被调用时返回 status=200 的响应对象（json()/raise_for_status() 可用）；
+  * 布尔上下文恒为真。
+TODO：按被测方法对 self 属性链的真实语义调整——在 make_self 里用 overrides
+固定取值（JSON 可表达的字面量），或给 AutoSelfStub 补充更精确的方法返回。
+"""
+
+
+class _Response:
+    """模拟 HTTP 响应对象：status 默认 200，其余属性按需挂。"""
+
+    status = 200
+
+    def __init__(self, **attributes):
+        self.__dict__.update(attributes)
+
+    def json(self):
+        return {}
+
+    def raise_for_status(self):
+        return None
+
+
+class AutoSelfStub:
+    def __init__(self, overrides=None):
+        object.__setattr__(self, "_overrides", dict(overrides or {}))
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        overrides = object.__getattribute__(self, "_overrides")
+        if name in overrides:
+            return overrides[name]
+        stub = AutoSelfStub()
+        object.__setattr__(self, name, stub)
+        return stub
+
+    def __call__(self, *args, **kwargs):
+        return _Response()
+
+    def __repr__(self):
+        return "AutoSelfStub(<happy-path>)"
+
+
+def make_self(args):
+    """factory 入口：args 来自 entry.deps.self.args（JSON 可表达的字面量覆盖）。"""
+    return AutoSelfStub(args)
+'''
+
+
+def _ensure_self_stub(root, case_name: str) -> dict:
+    """在工作区根 blackbox_stubs/ 下生成（或复用）self factory 替身骨架。
+
+    该目录在 scene_loader.factory_allowed 中内置放行，无需修改 framework_config.json。
+    """
+    stub_dir = Path(root) / "blackbox_stubs"
+    stub_dir.mkdir(parents=True, exist_ok=True)
+    stub_path = stub_dir / f"self_{case_name}.py"
+    if not stub_path.is_file():
+        stub_path.write_text(SELF_STUB_TEMPLATE, encoding="utf-8")
+    return {
+        "module": f"blackbox_stubs/self_{case_name}.py",
+        "factory": "make_self",
+        "path": str(stub_path),
+    }
 
 
 def _record_expect(record: dict) -> dict:

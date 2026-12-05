@@ -3,6 +3,23 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.8.0] - 2026-12-05
+
+Theme: class-method support — the ast_function backend now covers methods, not just module-level functions.
+
+### Added
+- Class-body method extraction: `ast_function` falls back to searching `ClassDef` bodies when the symbol is not a top-level function (one nesting level). Methods execute as plain functions; the receiver (`self`/`cls`) is auto-bound from a deps substitute when the first parameter name matches one.
+- Self stub auto-generation: "Generate Case" on an instance method now writes a factory-stub skeleton to `<workspace>/blackbox_stubs/self_<case>.py` (nested attribute chains, calls return `status=200` responses) and declares `deps.self = {kind: factory, ...}` on the entry — the Happy-Path replay passes out of the box; users refine semantics via the TODOs inside the stub. `blackbox_stubs/` is allow-listed in `factory_allowed` without touching framework_config.json.
+- Auto `stub_imports` on drafts: top-level imports of the target module that the interpreter cannot resolve (flask, sibling modules) are detected statically and registered on the entry, so replay preinstalls PEP 562 stub modules (same mechanism as tolerant recording, symmetric both ways).
+- Dynamic module-level assignment injection: `_inject_top_level` now also executes simple single-name assignments (`app = Flask(__name__)`) after imports, per-statement with honest warnings — previously these were skipped, leaving globals like `app` undefined in the isolated namespace.
+
+### Fixed
+- `deps.DepRegistry` used an import-time snapshot of the framework root for factory module resolution; `harness` now passes the current run root explicitly, so relative factory paths (`blackbox_stubs/...`) resolve against the workspace being replayed.
+- Misleading warning on instance-method drafts ("改用 import_call 后端" — import_call cannot reach class methods); replaced with the self-stub guidance.
+
+### Validated
+- Real-project E2E (GLB certificate renewal): 12/14 cases green including five class methods; the two remaining failures are time-arithmetic semantics (`self.clock() + deadline`) that require real values in the stub — by design, documented in the stub TODOs.
+
 ## [0.7.3] - 2026-12-05
 
 ### Fixed

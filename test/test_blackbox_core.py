@@ -511,6 +511,117 @@ class TolerantRecordingTest(unittest.TestCase):
                 recorder.record_once(str(module), "f", args=(), out=Path(tmp) / "rec.jsonl")
 
 
+class ClassMethodTest(unittest.TestCase):
+    """v0.8.0：类体方法支持——抽取、self factory 替身自动生成与回放闭环。"""
+
+    def tearDown(self):
+        paths.set_root(ROOT)
+        from reelcase.blackbox import workbench as wb_mod
+        wb_mod.ROOT = ROOT
+        wb_mod.REFS_FILE = ROOT / "refs.json"
+        wb_mod.DEFAULT_MANIFEST = ROOT / "workbench.json"
+
+    @staticmethod
+    def _make_project(root: Path) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "service.py").write_text(
+            "class Service:\n"
+            "    def check(self, code):\n"
+            "        if not self.enabled:\n"
+            "            raise RuntimeError('disabled')\n"
+            "        return code * 2\n",
+            encoding="utf-8",
+        )
+        manifest = root / "workbench.json"
+        manifest.write_text(json.dumps({
+            "schema_version": workbench.SCHEMA_VERSION,
+            "name": "method-wb", "refs": [], "entries": [],
+            "options": {"timeout": 30},
+        }, ensure_ascii=False), encoding="utf-8")
+        return manifest
+
+    def test_generate_creates_self_stub_and_replays_green(self):
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_project(root)
+            result = bridge.cmd_blackbox_generate_case({
+                "root": str(root), "manifest": str(root / "workbench.json"),
+                "path": str(root / "service.py"), "symbol": "check",
+            })
+            entry = result["entry"]
+            self.assertTrue(result["warning"])
+            self.assertEqual(result["entry"]["deps"]["self"]["kind"], "factory")
+            stub_rel = entry["deps"]["self"]["module"]
+            self.assertTrue(stub_rel.startswith("blackbox_stubs/"))
+            self.assertTrue((root / stub_rel).is_file())
+            self.assertIn("source_sha256", entry)
+
+            # 用户补全真实输入与期望后回放：Happy-Path 替身（enabled 真值）→ 返回 42
+            manifest = root / "workbench.json"
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["entries"][0]["inputs"] = {"code": 21}
+            data["entries"][0]["expect"] = {"return": {"equals": 42}, "logs_none": ["Traceback"]}
+            manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+            paths.set_root(root)
+            wb = bridge._bb_context({"root": str(root)})[2]
+            wb.ROOT = Path(root)
+            wb.DEFAULT_MANIFEST = root / "workbench.json"
+            summary = bridge.cmd_blackbox_run_workbench({"root": str(root), "manifest": str(manifest)})
+            self.assertEqual(summary["code"], 0, summary)
+            self.assertIn("1/1", summary["stdout"])
+
+    def test_method_with_module_level_class_gets_include_refs(self):
+        """方法引用模块级异常类时自动补 include_refs（闭包含顶层 ClassDef）。"""
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "worker.py").write_text(
+                "class Boom(Exception):\n"
+                "    pass\n"
+                "\n"
+                "\n"
+                "class Runner:\n"
+                "    def guard(self, n):\n"
+                "        if n < 0:\n"
+                "            raise Boom('negative')\n"
+                "        return n\n",
+                encoding="utf-8",
+            )
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "m-wb", "refs": [], "entries": [],
+                "options": {"timeout": 30},
+            }, ensure_ascii=False), encoding="utf-8")
+            result = bridge.cmd_blackbox_generate_case({
+                "root": str(root), "manifest": str(manifest),
+                "path": str(root / "worker.py"), "symbol": "guard",
+            })
+            self.assertTrue(result["auto_included_refs"])
+            self.assertTrue(result["entry"]["include_refs"])
+
+    def test_missing_symbol_still_raises_lookup_error(self):
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_project(root)
+            with self.assertRaises(ValueError) as ctx:
+                bridge.cmd_blackbox_generate_case({
+                    "root": str(root), "manifest": str(root / "workbench.json"),
+                    "path": str(root / "service.py"), "symbol": "nope",
+                })
+            self.assertIn("nope", str(ctx.exception))
+
+    def test_factory_allowlist_includes_blackbox_stubs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertTrue(scene_loader.factory_allowed("blackbox_stubs/self_x.py", root=root))
+            self.assertFalse(scene_loader.factory_allowed("secrets/self_x.py", root=root))
+
+
 if __name__ == "__main__":
     unittest.main()
 

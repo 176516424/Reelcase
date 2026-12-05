@@ -335,6 +335,8 @@ def factory_allowed(module_path, root=None, config=None):
 
     allowlist 支持相对框架根目录的文件通配（如 examples/*fakes*.py）、绝对路径通配
     以及以 / 结尾的目录前缀。校验只比较路径，不执行模块代码。
+    v0.8.0：工作区根下 blackbox_stubs/ 目录（框架自动生成的 self 替身骨架）
+    内置放行，无需用户修改 framework_config.json。
     """
     if config is None:
         config_path = ROOT / "framework_config.json"
@@ -349,6 +351,8 @@ def factory_allowed(module_path, root=None, config=None):
         relative = str(path.resolve().relative_to(root_path)).replace("\\", "/")
     except ValueError:
         relative = ""
+    if relative.startswith("blackbox_stubs/"):
+        return True
     for raw_pattern in config.get("factory_allowlist") or []:
         pattern = str(raw_pattern).replace("\\", "/")
         if pattern.endswith("/"):

@@ -11,6 +11,7 @@ from . import paths
 import ast
 import asyncio
 import builtins
+import functools
 import importlib.util
 import inspect
 import os
@@ -57,6 +58,7 @@ def get_last_injection():
     return {
         "constants": [dict(item) for item in _LAST_INJECTION.get("constants", [])],
         "imports": [dict(item) for item in _LAST_INJECTION.get("imports", [])],
+        "assignments": [dict(item) for item in _LAST_INJECTION.get("assignments", [])],
         "refs": list(_LAST_INJECTION.get("refs", [])),
     }
 
@@ -101,18 +103,36 @@ def _literal_value(node):
 
 
 def _inject_top_level(tree, namespace, path, result):
-    """从目标文件顶层 AST 注入字面量常量与 import；不执行其他顶层语句。"""
+    """从目标文件顶层 AST 注入依赖，分三类（v0.8.0）：
+
+    * 字面量常量：纯数据直接求值进 namespace，绝不执行任意代码；
+    * import 语句：按源码顺序 exec（stub_imports 预装后缺失依赖命中桩模块）；
+    * 简单动态赋值（v0.8.0 新增）：单 Name 目标的 Assign/AnnAssign，如
+      ``app = Flask(__name__)``——按源码顺序在 imports 之后逐条 exec，依赖
+      前两类注入的名字；失败逐条记 warning 不中断（隔离命名空间里缺失该
+      全局名时目标函数体大概率 NameError，提前在这里暴露真实原因）。
+    """
     constants = []
     imports = []
+    assignments = []
+    dynamic = []
     for statement in tree.body:
         if isinstance(statement, ast.Assign):
-            value = _literal_value(statement.value)
-            if value is _INJECTION_NOT_LITERAL:
-                continue
-            for target in statement.targets:
-                if isinstance(target, ast.Name):
-                    namespace[target.id] = value
-                    constants.append({"name": target.id, "value": value})
+            if len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+                value = _literal_value(statement.value)
+                if value is not _INJECTION_NOT_LITERAL:
+                    namespace[statement.targets[0].id] = value
+                    constants.append({"name": statement.targets[0].id, "value": value})
+                else:
+                    dynamic.append(statement)
+        elif isinstance(statement, ast.AnnAssign):
+            if isinstance(statement.target, ast.Name) and statement.value is not None:
+                value = _literal_value(statement.value)
+                if value is not _INJECTION_NOT_LITERAL:
+                    namespace[statement.target.id] = value
+                    constants.append({"name": statement.target.id, "value": value})
+                else:
+                    dynamic.append(statement)
         elif isinstance(statement, (ast.Import, ast.ImportFrom)):
             label = ast.unparse(statement)
             snippet = ast.Module(body=[statement], type_ignores=[])
@@ -125,7 +145,19 @@ def _inject_top_level(tree, namespace, path, result):
                 imports.append({"statement": label, "status": "failed", "warning": warning})
             else:
                 imports.append({"statement": label, "status": "ok", "warning": ""})
-    return {"constants": constants, "imports": imports}
+    for statement in dynamic:
+        label = ast.unparse(statement)
+        snippet = ast.Module(body=[statement], type_ignores=[])
+        ast.fix_missing_locations(snippet)
+        try:
+            exec(compile(snippet, str(path), "exec"), namespace)
+        except Exception as exc:
+            warning = f"顶层赋值失败: {label} -> {type(exc).__name__}: {exc}"
+            result["warnings"].append(warning)
+            assignments.append({"statement": label, "status": "failed", "warning": warning})
+        else:
+            assignments.append({"statement": label, "status": "ok", "warning": ""})
+    return {"constants": constants, "imports": imports, "assignments": assignments}
 
 
 def _resolve_input(value, dep_objects):
@@ -282,6 +314,8 @@ def _include_refs(tree, node, target_symbol):
     08 的做法是抽五个函数；这里做成可选开关，按引用关系定界：目标函数直接或
     间接引用的同文件顶层 FunctionDef/AsyncFunctionDef/ClassDef 一并注入，
     跨文件 import 的符号不在覆盖范围（那是 fakes 的职责）。
+    v0.8.0 起目标可以是类体方法（node 为方法节点，引用闭包照常按顶层符号
+    提取）；方法内经 self 调用的兄弟方法不属于闭包——那是 self 替身的职责。
     返回 (included_defs, included_names)。
     """
     top_defs = {}
@@ -316,10 +350,24 @@ def _run_ast_function(scenario, deps, config, root):
     symbol = target["symbol"]
 
     node = None
+    owner_class = None
     for statement in tree.body:
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == symbol:
             node = statement
             break
+    if node is None:
+        # v0.8.0：类体方法（一层嵌套类）查找。方法以普通函数形式抽取执行，
+        # self/cls 接收者由 deps 替身自动绑定（仅当首参名为 self/cls 且替身存在）。
+        for statement in tree.body:
+            if not isinstance(statement, ast.ClassDef):
+                continue
+            for item in statement.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == symbol:
+                    node = item
+                    owner_class = statement.name
+                    break
+            if node is not None:
+                break
     if node is None:
         raise LookupError(f"目标源码中未找到函数 {symbol}")
 
@@ -366,8 +414,17 @@ def _run_ast_function(scenario, deps, config, root):
                     sys.modules.pop(module_key, None)
                 else:
                     sys.modules[module_key] = saved_module
+            fn = namespace[symbol]
+            substitutes = deps.substitutes()
+            # v0.8.0：类体方法的接收者绑定。仅当目标来自类体、首参名为 self/cls
+            # 且 deps 提供了同名替身时，把替身对象绑定为首参；模块级函数不受影响
+            # （替身仍走全局命名空间注入，避免改变既有入参语义）。
+            params = node.args.args
+            first = params[0].arg if params else None
+            if owner_class and first in ("self", "cls") and first in substitutes:
+                fn = functools.partial(fn, substitutes[first])
             return _invoke_with_timeout(
-                namespace[symbol], scenario, result, deps.substitutes(), _target_timeout(scenario, config)
+                fn, scenario, result, substitutes, _target_timeout(scenario, config)
             )
 
 
