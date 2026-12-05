@@ -32,8 +32,10 @@ Reelcase started as a clean-room reimplementation of the workflow popularized by
 
 ### Install
 
+Download `reelcase-<version>.vsix` for your release from [GitHub Releases](https://github.com/176516424/Reelcase/releases) (latest maintenance release: v0.13.1 — see [CHANGELOG.md](CHANGELOG.md)), then:
+
 ```bash
-code --install-extension reelcase-0.1.0.vsix
+code --install-extension reelcase-<version>.vsix
 ```
 
 Requirements: VS Code ≥ 1.85, Python 3.8+ on PATH (or configured via `reelcase.pythonPath`), `pytest` installed in that interpreter.
@@ -79,18 +81,29 @@ or decorate the function (`@record()`) while you run a real flow. Then Command P
 
 **Generation is self-healing (v0.2.0)** — after the AI drafts cases, Reelcase replays each one in-process; failures are fed back to the AI together with the real error (exception, failed assertions, stderr tail) for up to `healRounds` rounds (default 2, pass `"healRounds": N` in the bridge command; `0` verifies only). `NameError` failures auto-enable `include_refs` without an AI call. Cases still failing after the last round are dropped, so the written manifest only contains replay-verified entries; the bridge response carries a per-case `heal` summary. The single-case draft from `Blackbox: Generate Case for Selected Method` also auto-enables `include_refs` when the function references module-level symbols.
 
-**5. Black-box workbench commands**
+**14. Black-box workbench commands**
 
 | Command | Behavior |
 |---|---|
-| `Blackbox: Generate Workbench with AI` | AI-scans project source and generates a project-local `workbench.json` |
+| `Blackbox: Generate Workbench with AI` | AI-scans project source and generates a project-local `workbench.json` (v0.10.0 AI settings can serve as fallback) |
 | `Blackbox: Validate Manifest` | Validate the manifest only |
 | `Blackbox: Run All` / `Run This Entry` | Replay entries; output goes to the `Blackbox Workbench` channel |
+| `Blackbox: Generate Case for Symbol` | One-click CodeLens handler: draft → `include_refs` → self-healing replay → manifest write |
+| `Blackbox: Convert Recordings to Cases (current project)` | Turn recorded real calls into replay-verified cases |
 | `Blackbox: Run Replay Coverage` | Per-case line coverage of the target function (`sys.settrace`, v0.7.0) |
 | `Blackbox: Resync Drifted Cases` | Re-register drifted `source_sha256` baselines (auto backup, v0.7.0) |
+| `Blackbox: AI Heal Case Stub (Mock 自愈)` | Feed real failure + source + current stub back to AI and rewrite `deps.self.factory` (v0.11.0) |
+| `Blackbox: AI Analyze Drifted Cases (漂移智能分析)` | AI verdict behavior-changed / same / uncertain plus a suggested action (v0.11.0) |
+| `Blackbox: AI Triage Failed Cases (失败一键分诊)` | AI root-cause category (env/input/stub/assertion/code-bug/timeout/other) + actionable advice (v0.11.0) |
+| `Blackbox: Re-bless Current Output (采纳实际输出)` | Adopt actual replay output as the new expectation; refuses exception / timeout / logs-only failures (v0.12.0) |
+| `Blackbox: AI Edit Case in Natural Language (自然语言改 Case)` | Plain-language edit or `extends` variant, replay-verified before write (v0.12.0) |
+| `Blackbox: Show Snapshot Diff (快照基线对比)` | Read-only replay, then baseline vs scrubbed actual in a native `vscode.diff` (v0.13.0) |
 | `Blackbox: Register Reference` | Register an out-of-framework source file by SHA-256 (no copy, no modification) |
 | `Blackbox: Open Report` | Render `runs/<dir>/report.html` read-only in a Webview |
+| `Blackbox: Open Source at Line` | Reveal and select the case's `def` line (internal command) |
 | `Blackbox: Refresh` | Reload manifest and reference fingerprints |
+
+Alongside the palette commands, v0.13.0 registers Problems-panel diagnostics (failed assertions as red squiggles with F8 navigation) and lightbulb Quick Fixes on a failure line: Re-bless / AI heal stub / AI edit case / AI triage all. These are editor affordances rather than palette commands.
 
 For a real external project, start from `workbench.glb-project.template.json` (the GLB-project example template). Replace every placeholder path with a path that exists in your project, then re-register the selected external source files so the project's `refs.json` contains their current SHA-256 fingerprints. Cases using `examples/upgrader_exec_fakes.py` also require `REELCASE_UPGRADER_PATH` to point to that same `upgrader.py` before VS Code is started. A copied template is only a starting point: stale or placeholder references will correctly fail validation/replay.
 
@@ -116,8 +129,14 @@ python -m reelcase.blackbox.verify_compat        # migration self-check
 
 | Setting | Default | Description |
 |---|---|---|
-| `reelcase.pythonPath` | `python3` | Python interpreter path |
+| `reelcase.pythonPath` | *(empty — auto-detect)* | Python interpreter path; empty probes `python` → `py` → `python3` on Windows and `python3` → `python` elsewhere (v0.7.1) |
 | `reelcase.rounds` | `3` | Self-healing retry rounds |
+| `reelcase.ai.baseUrl` | *(empty)* | OpenAI-compatible Base URL including `/v1` (v0.10.0) |
+| `reelcase.ai.model` | *(empty)* | Main model name, e.g. `deepseek-chat` / `qwen-plus` / `gpt-4o-mini` (v0.10.0) |
+| `reelcase.ai.plannerModel` | *(empty)* | Planner model for AI workbench generation; falls back to the main model (v0.10.0) |
+| `reelcase.ai.apiKey` | *(empty)* | API key sent as Bearer; local endpoints may leave it blank; stored only in local VS Code user settings (v0.10.0) |
+
+Fill in `reelcase.ai.baseUrl` + `reelcase.ai.model` to use AI features straight from the settings page. A config-panel profile always wins; the `reelcase.ai.*` settings are only a fallback when no profile is active.
 
 ### Project layout
 
@@ -169,8 +188,10 @@ AI 后端完全自配：任何 OpenAI 兼容端点（DeepSeek / 通义 / Kimi / 
 
 ### 安装
 
+从 [GitHub Releases](https://github.com/176516424/Reelcase/releases) 下载对应版本的 `reelcase-<version>.vsix`（最新维护版 v0.13.1，见 [CHANGELOG.md](CHANGELOG.md)），然后：
+
 ```bash
-code --install-extension reelcase-0.1.0.vsix
+code --install-extension reelcase-<version>.vsix
 ```
 
 要求：VS Code ≥ 1.85，Python 3.8+（或用 `reelcase.pythonPath` 指定），解释器内已装 pytest。
@@ -193,12 +214,12 @@ code --install-extension reelcase-0.1.0.vsix
    - `Blackbox: Re-bless Current Output (采纳实际输出)`：断言过期（行为对、期望旧）时一键把本次实际返回值写为 `expect.return.equals`、重建 snapshot 基线；回放异常/超时或仅 logs 断言失败时拒绝采纳并说明。写盘前自动备份（`.bak-bless-<时间戳>`）且先复跑验证。
    - `Blackbox: AI Edit Case in Natural Language (自然语言改 Case)`：对任意 Case 用中文下指令（"把 clock 返回改成 2026-01-01"、"加一个超时变体"、"给 inputs 加 None 边界"），AI 返回原地修改或 `extends` 变体；**回放验证通过才落盘**（先备份），AI 改坏时清单保持原样，多轮自动带失败原因重试（默认 2 轮上限 3）。
 
-6b. **VS Code 原生体验（v0.13.0）**：失败从"输出面板文字"升级为编辑器一等公民——
+7. **VS Code 原生体验（v0.13.0）**：失败从"输出面板文字"升级为编辑器一等公民——
    - **Problems 诊断**：回放失败的断言注册为标准诊断（失败行红波浪线、Problems 面板跨文件汇总、F8 逐个跳转），每次回放后重设，始终反映最近一次结果。
    - **灯泡 Quick Fix**：光标放失败行，灯泡直接给「采纳实际输出 / AI 修桩 / AI 编辑 Case / AI 分诊全部失败项」，不用再翻命令面板。
    - **原生快照对比**：`Blackbox: Show Snapshot Diff (快照基线对比)`——只读回放一次，把快照基线与清洗后的实际输出用 `vscode.diff` 原生左右分栏打开；无快照断言/回放异常/输出一致时直接说明。
 
-7. **真实调用录制**：不猜输入，直接录真实调用并转为已验证的 Case：
+8. **真实调用录制**：不猜输入，直接录真实调用并转为已验证的 Case：
 
 ```python
 from reelcase.blackbox.recorder import record_once
@@ -207,24 +228,24 @@ record_once("src/main.py", "_env_int", args=("TEST_PORT",), kwargs={"default": 8
 
 或在函数上临时加 `@record()` 装饰器跑一次真实流程。然后命令面板 → `Blackbox: Convert Recordings to Cases (当前项目)`：自动登记 SHA256 引用、静态补 `include_refs`、写盘前逐条回放验证——录制输入是真实数据，不做 AI 修复。断言按录制结果自动选择：异常 → `raises`；标量 → `return.equals`；复杂对象 → `snapshot` 金母版。
 
-8. **金母版快照与噪声掩码**：`expect.snapshot: true` 首跑在 `snapshots/<case>.snapshot.json` 建基线，后续运行整体 diff（不一致时输出 unified diff；`{"refresh": true}` 重建基线）。`scrubbers` 在比对前替换易变值：清单/条目级 `"scrubbers": ["timestamps", "uuids"]` 预设或自定义 `{"pattern": "...", "replacement": "[X]"}` 正则。
+9. **金母版快照与噪声掩码**：`expect.snapshot: true` 首跑在 `snapshots/<case>.snapshot.json` 建基线，后续运行整体 diff（不一致时输出 unified diff；`{"refresh": true}` 重建基线）。`scrubbers` 在比对前替换易变值：清单/条目级 `"scrubbers": ["timestamps", "uuids"]` 预设或自定义 `{"pattern": "...", "replacement": "[X]"}` 正则。
 
-9. **新旧代码对比回放**：同一份清单分别对两个代码版本回放，报告行为差异（playback 式重构保护）：CLI `python -m reelcase.blackbox.workbench diff <清单> <旧根> <新根>`，或 bridge 命令 `blackbox_replay_diff`。每条 Case 判定 CHANGED（清洗后的返回值或异常类型不同，附 unified diff）/ UNCHANGED / FAILED；有任何差异即非零退出。SHA256 漂移显式放行——这正是重构保护的使用方式。
+10. **新旧代码对比回放**：同一份清单分别对两个代码版本回放，报告行为差异（playback 式重构保护）：CLI `python -m reelcase.blackbox.workbench diff <清单> <旧根> <新根>`，或 bridge 命令 `blackbox_replay_diff`。每条 Case 判定 CHANGED（清洗后的返回值或异常类型不同，附 unified diff）/ UNCHANGED / FAILED；有任何差异即非零退出。SHA256 漂移显式放行——这正是重构保护的使用方式。
 
-10. **pytest 集成**：清单 Case 直接变成 pytest 测试项。在项目 `conftest.py` 写 `pytest_plugins = ["reelcase.pytest_plugin"]`，然后 `pytest --reelcase-manifest=workbench.json`。每条 Case 是 `reelcase::<name>`，失败输出逐条断言明细；条目无 expect 时仅做冒烟回放。
+11. **pytest 集成**：清单 Case 直接变成 pytest 测试项。在项目 `conftest.py` 写 `pytest_plugins = ["reelcase.pytest_plugin"]`，然后 `pytest --reelcase-manifest=workbench.json`。每条 Case 是 `reelcase::<name>`，失败输出逐条断言明细；条目无 expect 时仅做冒烟回放。
 
-9. **更聪明的选中提示**：只有真实源码文件里的公开函数才弹生成提示——测试文件（`test_*.py`、`*_test.py`、`conftest.py`、`tests/` 目录）与 `_*` 辅助函数不再打扰，提示里还会按函数签名展示拟生成的输入。
+12. **更聪明的选中提示**：只有真实源码文件里的公开函数才弹生成提示——测试文件（`test_*.py`、`*_test.py`、`conftest.py`、`tests/` 目录）与 `_*` 辅助函数不再打扰，提示里还会按函数签名展示拟生成的输入。
 
-10. **一键生成 CodeLens**：未被清单覆盖的公开函数，`def` 行上方常驻 `$(add) Reelcase: 生成 Case <名>`（已覆盖函数则显示回放透镜）。点一下即走完整闭环：AI 草稿 → 静态补 `include_refs` → 自愈回放验证 → 写入清单。测试文件不显示。
+13. **一键生成 CodeLens**：未被清单覆盖的公开函数，`def` 行上方常驻 `$(add) Reelcase: 生成 Case <名>`（已覆盖函数则显示回放透镜）。点一下即走完整闭环：AI 草稿 → 静态补 `include_refs` → 自愈回放验证 → 写入清单。测试文件不显示。
 
-11. **回放覆盖率闭环（v0.7.0）**：`Blackbox: Run Replay Coverage` 在标准库 `sys.settrace` 下回放清单（零第三方依赖），逐 Case 统计目标函数行覆盖，回放透镜显示 `· N%`、tooltip 带覆盖明细；场景/子进程后端诚实跳过（进程内 tracing 够不着）。
+14. **回放覆盖率闭环（v0.7.0）**：`Blackbox: Run Replay Coverage` 在标准库 `sys.settrace` 下回放清单（零第三方依赖），逐 Case 统计目标函数行覆盖，回放透镜显示 `· N%`、tooltip 带覆盖明细；场景/子进程后端诚实跳过（进程内 tracing 够不着）。
 
-12. **Case diffing 源码变更联动（v0.7.0）**：每条 Case 创建时登记 `source_sha256`。漂移逐条分类（ok / drifted / no-baseline / missing），Testing 树对漂移 Case 标注 `⚠ source changed`，`Blackbox: Resync Drifted Cases` 一键重登记基线（自动备份清单）——清单永远说得出每条 Case 是对着哪个版本的源码生成的。
+15. **Case diffing 源码变更联动（v0.7.0）**：每条 Case 创建时登记 `source_sha256`。漂移逐条分类（ok / drifted / no-baseline / missing），Testing 树对漂移 Case 标注 `⚠ source changed`，`Blackbox: Resync Drifted Cases` 一键重登记基线（自动备份清单）——清单永远说得出每条 Case 是对着哪个版本的源码生成的。
 
-13. **容错录制（v0.7.0）**：目标模块顶层第三方 import 缺失（flask 等）时，`record_once(..., tolerant=True)` 用 PEP 562 桩模块顶住，真实调用照常录制；桩名单随录制写入清单条目（`stub_imports`），回放侧预装同一批桩，录制与回放行为一致。桩是显式声明的替身，绝不冒充真实依赖。
+16. **容错录制（v0.7.0）**：目标模块顶层第三方 import 缺失（flask 等）时，`record_once(..., tolerant=True)` 用 PEP 562 桩模块顶住，真实调用照常录制；桩名单随录制写入清单条目（`stub_imports`），回放侧预装同一批桩，录制与回放行为一致。桩是显式声明的替身，绝不冒充真实依赖。
 
-   **生成自愈闭环（v0.2.0）**：AI 起草后逐条进程内回放，失败 Case 连同真实报错（异常、断言明细、stderr 尾部）回喂 AI 修复，最多 `healRounds` 轮（默认 2，bridge 命令传 `"healRounds": N`；`0` 表示只验证不修复）。`NameError` 失败自动补 `include_refs`，不消耗 AI 轮次。自愈结束仍失败的 Case 会被放弃，写盘清单只含回放通过的 Case，bridge 响应带逐 Case 的 `heal` 汇总。`Blackbox: 为选中方法生成黑盒 Case` 的单条草稿也会在函数引用模块级符号时自动补 `include_refs`。
-5. **黑盒工作台**：打开含 `workbench.json` 的工作区即自动激活，左侧出现 Blackbox Workbench 面板；命令见上方英文表格。
+17. **生成自愈闭环（v0.2.0）**：AI 起草后逐条进程内回放，失败 Case 连同真实报错（异常、断言明细、stderr 尾部）回喂 AI 修复，最多 `healRounds` 轮（默认 2，bridge 命令传 `"healRounds": N`；`0` 表示只验证不修复）。`NameError` 失败自动补 `include_refs`，不消耗 AI 轮次。自愈结束仍失败的 Case 会被放弃，写盘清单只含回放通过的 Case，bridge 响应带逐 Case 的 `heal` 汇总。`Blackbox: 为选中方法生成黑盒 Case` 的单条草稿也会在函数引用模块级符号时自动补 `include_refs`。
+18. **黑盒工作台**：打开含 `workbench.json` 的工作区即自动激活，左侧出现 Blackbox Workbench 面板。常用命令：`Blackbox: Run All`、`Blackbox: Validate Manifest`、`Blackbox: Run Replay Coverage`、`Blackbox: AI Triage Failed Cases (失败一键分诊)`、`Blackbox: AI Edit Case in Natural Language (自然语言改 Case)`、`Blackbox: Show Snapshot Diff (快照基线对比)`；含 v0.10–v0.13 完整命令与设置的表见上方「Black-box workbench commands / Settings」。
 
 ### 回放执行语义
 
@@ -232,7 +253,7 @@ record_once("src/main.py", "_env_int", args=("TEST_PORT",), kwargs={"default": 8
 
 ### Windows 注意事项
 
-1. 默认解释器 `python3` 在 Windows 不存在，请在设置中指定完整路径，例如：
+1. `reelcase.pythonPath` 默认为空即自动探测（Windows 依次 `python` → `py` → `python3`，其它平台 `python3` → `python`），通常无需手写路径；探测失败时再指定完整路径，例如：
    `"reelcase.pythonPath": "C:\\...\\python.exe"`，或在 `.blackboxrc` 中设 `python`。
 2. 请勿与旧扩展 `zerotouch-local.blackbox-workbench` 同时安装：两者的 `blackbox.*` 命令、视图与 Testing 控制器 ID 完全冲突。请卸载旧版后重载窗口。
 

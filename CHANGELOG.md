@@ -3,6 +3,28 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Planned
+- (open) JS/TS ast_function equivalents.
+
+## [0.13.1] - 2026-12-05
+
+Maintenance wave: every P0/P1 finding from the full review is addressed across bridge, Python core, VS Code UI, and tests/docs/CI. Version aligned to 0.13.1 in `package.json`, `reelcase.__version__` and the docs.
+
+### Fixed (P0)
+- Snapshot-only Re-bless no longer overwrites the baseline before verification: the old baseline is backed up and verification runs against a temporary baseline, so a failed/dirty adoption rolls back instead of corrupting the golden master. / 快照 Re-bless 不再在验证前覆盖基线：先备份、临时目录验证，失败可回滚，避免脏数据写进金母版。
+- VCR recording no longer unlinks the existing cassette up front: it writes to `*.tmp` and atomically replaces the original only after a successful, non-empty recording. / VCR 录制不再先删旧 cassette：改为 `*.tmp` + 原子替换，失败保留原文件。
+
+### Fixed (P1)
+- bridge: config-panel `key` normalized to `api_key`; bless pre-checks JSON-serializability before writing; variant `extends` validated; explicit `healRounds=0` honored; recording conversion keeps recordings when cases are dropped/skipped; manifest paths resolved consistently; AI prompts wrap untrusted source/stderr/case data in explicit boundaries. / bridge 配置键归一、bless 写盘前 JSON 预检、变体 extends 校验、显式 0 轮生效、录制转换不误删、清单路径一致、AI 提示词边界。
+- Python core: `sys.settrace` restored after coverage; class-method coverage; path containment for external refs; explicit-empty `extends` fields; scenario scrubbers; top-level assignment allowlist; timeout isolation; diff replay leaves no `runs/` artifacts; live `paths.ROOT` instead of module snapshots; pytest plugin keeps immutable root/refs snapshots; maintain/aiconfig/engine/cli/validator hardening. / 核心模块追踪恢复、类方法覆盖、路径越界检查、extends 显式清空、scenario 清洗器、赋值白名单、超时隔离、diff 不写盘、实时 ROOT、pytest 快照状态及若干健壮性修复。
+- VS Code UI: tree-node command routing via `_entry`; per-path diagnostics without collisions; diagnostics cleared on every run branch; encoded unique snapshot-diff URIs; `!blackbox.running` guards on manifest-writing commands; pythonPath probing plus stdin error handling; missing activation events added. / 面板命令节点路由、诊断按键去重与全分支清理、diff URI 编码、写操作守卫、pythonPath 探测与 stdin 错误处理、补齐 activation events。
+- Tests / docs / CI: VSIX integration resolves the artifact from `package.json` instead of a stale hardcoded version; CI installs pytest before unittest and hard-fails on skips or a count below the 59-case baseline; the ping assertion compares against `package.json.version`; README / ROADMAP / CHANGELOG timelines, command and settings tables synced; the mock AI server returns schema-valid JSON for v0.11–v0.13 AI commands. / 测试/文档/CI：VSIX 版本从 package.json 解析、CI 先装 pytest 且禁止 skip/用例数不足、ping 版本对比 package.json、文档与命令/设置表同步、mock AI 覆盖 v0.11–v0.13 命令。
+
+### Tests
+- Python 59/59 with pytest installed; CI asserts 0 skipped and >= 59 cases.
+
 ## [0.13.0] - 2026-12-05
 
 Theme: native VS Code experience — replay failures become first-class editor citizens instead of output-panel text.
@@ -120,13 +142,8 @@ Theme: Python-only depth — coverage closed loop, Case diffing, tolerant record
 - `package.json` version aligned to the changelog (0.1.0 → 0.5.0).
 - CI installs pytest and runs the plugin test suite alongside unittest/Node/compat steps.
 
-## [Unreleased]
-
-### Planned
-- (open) JS/TS ast_function equivalents.
-
 ### Won't do (decision 2026-12-05)
-- Online store publishing of any kind: VS Code Marketplace, Open VSX, PyPI. Distribution stays manual VSIX + GitHub Releases; CLI usage stays git-clone / bundled with the VSIX.
+- PyPI / online package publishing: won't do — CLI usage stays git-clone / bundled with the VSIX. / 不做 PyPI 等线上包发布；CLI 用法保持 git clone / 随 VSIX 内置。
 
 ## [0.4.0] - 2026-12-05
 
@@ -153,6 +170,9 @@ Theme: Python-only depth — coverage closed loop, Case diffing, tolerant record
 
 ### Fixed
 - Activation test mock extended for the new VS Code APIs (Range/Location/Selection/MarkdownString/CodeLens registration/status bar).
+
+### Won't do (decision 2026-12-05)
+- Online store publishing: VS Code Marketplace / Open VSX — won't do; distribution stays manual VSIX + GitHub Releases. / 不做线上应用市场发布：分发保持手工 VSIX + GitHub Release。
 
 ## [0.2.0] - 2026-12-05
 

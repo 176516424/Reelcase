@@ -124,16 +124,33 @@ remaining two require real time-arithmetic semantics in the stub (by design).
 真实 GLB 项目验证：12/14 通过（含五个类方法）；其余两条需在替身中补真实时间
 算术语义（设计如此）。
 
-## v0.13.0 — Shipped ✅ (2026-12-05)
+## v0.9.0 — Theme: data-driven mocking / 主题：数据驱动替身
 
-**Status: shipped (Problems diagnostics, lightbulb quick fixes, native snapshot diff).**
-**状态：已发布（Problems 诊断、灯泡 Quick Fix、原生快照 diff）。**
+**Status: shipped (upsert policy, declarative self stubs, `extends` variants).**
+**状态：已发布（生成 upsert、声明式 self 替身、extends 变体）。**
 
 | # | Item / 条目 | Detail / 说明 |
 |---|---|---|
-| 1 | Problems diagnostics / 诊断面板 ✅ | Failed assertions registered as standard error diagnostics on the source line (red squiggle + Problems list + F8); reset from the latest replay each run. / 失败断言注册为标准诊断（红波浪线 + Problems 汇总 + F8 跳转），每次回放后重设。 |
-| 2 | Lightbulb quick fixes / 灯泡 Quick Fix ✅ | CodeActionProvider offers Re-bless / AI heal stub / AI edit / AI triage directly on a failure line, carrying the entry name. / 诊断行灯泡一键触发 v0.11/v0.12 的修复命令，直接携带 Case 名。 |
-| 3 | Native snapshot diff / 原生快照对比 ✅ | `blackbox_snapshot_preview` returns baseline & scrubbed actual text read-only; UI opens a native `vscode.diff` via virtual documents. / 只读回放提取基线与实际文本，原生左右分栏 diff 打开。 |
+| 1 | Generate upsert / 生成 upsert（去重策略）✅ | Generating for an already-covered `(path, symbol)` no longer appends `_2/_3/...`; the editor asks overwrite / variant / cancel (default `error`). / 目标已有 Case 时不再静默追加 `_2/_3/...`，改为询问覆盖 / 变体 / 取消（默认 `error`）。 |
+| 2 | Declarative self stubs / 声明式 self 替身 ✅ | `deps.self.args` as pure JSON: `attrs` (dotted paths → literals, `threading.Lock/RLock` special values), `returns` (method → JSON value), `raise` (method → builtin exception); undeclared access falls back to the nested happy-path stub. / 用纯 JSON 声明替身属性 / 返回值 / 异常，未声明的访问回退到嵌套 happy-path 替身。 |
+| 3 | Entry inheritance / 条目继承 ✅ | `extends` variants declare only differences; dict fields deep-merge (variant wins), other fields inherited, `name` never inherited; chained variants supported, missing base/cycles fail validation; resolved entries are consumed by run / pytest / diff. / 变体只写差异字段，字典深合并、其余继承、name 不继承；支持链式，缺基类 / 环校验报错。 |
+
+## v0.10.0 — Shipped ✅ (2026-12-05)
+
+AI quick-start settings in the plugin configuration page: `reelcase.ai.baseUrl/model/apiKey/plannerModel` as an out-of-the-box channel; config-panel profiles still win, settings only as fallback (bridge `_require_ai_profile`).
+
+插件设置页 AI 快速通道：`reelcase.ai.*` 四项填好即用；配置面板配置档优先，设置仅兜底。
+
+## v0.11.0 — Shipped ✅ (2026-12-05)
+
+**Status: shipped (mock-layer self-healing, AI drift analysis, AI failure triage).**
+**状态：已发布（桩自愈、漂移智能分析、失败一键分诊）。**
+
+| # | Item / 条目 | Detail / 说明 |
+|---|---|---|
+| 1 | Stub healing / 桩自愈 ✅ | On stub-semantics failures the real error + target source + current stub are fed back to the AI to rewrite `deps.self.factory` stub file (backup + replay each round). Three-layer self-healing complete: case / assertion / mock. / 回放报桩语义错误时把真实报错+目标源码+当前桩回喂 AI 重写替身文件（备份+逐轮重放）；三层自愈闭环（Case/断言/Mock）补齐。 |
+| 2 | AI drift analysis / 漂移智能分析 ✅ | For drifted cases the AI verdicts behavior-changed/same/uncertain with a suggested action (regenerate/resync/re-record/review). / 对 drifted Case，AI 判定行为是否真变更并给建议动作。 |
+| 3 | AI failure triage / 失败一键分诊 ✅ | Failed replay results are categorized (env/input/stub/assertion/code-bug/timeout/other) with actionable suggestions. / 回放失败项 AI 归类根因并给可执行建议；Run All 结束通知一键触发。 |
 
 ## v0.12.0 — Shipped ✅ (2026-12-05)
 
@@ -147,22 +164,16 @@ remaining two require real time-arithmetic semantics in the stub (by design).
 
 Together with v0.11.0 triage the maintenance path is now closed: failure → AI triage (why) → fix code (self-heal) or bless (stale assertion) or NL-edit (adjust inputs / add variants).
 
-## v0.11.0 — Shipped ✅ (2026-12-05)
+## v0.13.0 — Shipped ✅ (2026-12-05)
 
-**Status: shipped (mock-layer self-healing, AI drift analysis, AI failure triage).**
-**状态：已发布（桩自愈、漂移智能分析、失败一键分诊）。**
+**Status: shipped (Problems diagnostics, lightbulb quick fixes, native snapshot diff).**
+**状态：已发布（Problems 诊断、灯泡 Quick Fix、原生快照 diff）。**
 
 | # | Item / 条目 | Detail / 说明 |
 |---|---|---|
-| 1 | Stub healing / 桩自愈 ✅ | On stub-semantics failures the real error + target source + current stub are fed back to the AI to rewrite `deps.self.factory` stub file (backup + replay each round). Three-layer self-healing complete: case / assertion / mock. / 回放报桩语义错误时把真实报错+目标源码+当前桩回喂 AI 重写替身文件（备份+逐轮重放）；三层自愈闭环（Case/断言/Mock）补齐。 |
-| 2 | AI drift analysis / 漂移智能分析 ✅ | For drifted cases the AI verdicts behavior-changed/same/uncertain with a suggested action (regenerate/resync/re-record/review). / 对 drifted Case，AI 判定行为是否真变更并给建议动作。 |
-| 3 | AI failure triage / 失败一键分诊 ✅ | Failed replay results are categorized (env/input/stub/assertion/code-bug/timeout/other) with actionable suggestions. / 回放失败项 AI 归类根因并给可执行建议；Run All 结束通知一键触发。 |
-
-## v0.10.0 — Shipped ✅ (2026-12-05)
-
-AI quick-start settings in the plugin configuration page: `reelcase.ai.baseUrl/model/apiKey/plannerModel` as an out-of-the-box channel; config-panel profiles still win, settings only as fallback (bridge `_require_ai_profile`).
-
-插件设置页 AI 快速通道：`reelcase.ai.*` 四项填好即用；配置面板配置档优先，设置仅兜底。
+| 1 | Problems diagnostics / 诊断面板 ✅ | Failed assertions registered as standard error diagnostics on the source line (red squiggle + Problems list + F8); reset from the latest replay each run. / 失败断言注册为标准诊断（红波浪线 + Problems 汇总 + F8 跳转），每次回放后重设。 |
+| 2 | Lightbulb quick fixes / 灯泡 Quick Fix ✅ | CodeActionProvider offers Re-bless / AI heal stub / AI edit / AI triage directly on a failure line, carrying the entry name. / 诊断行灯泡一键触发 v0.11/v0.12 的修复命令，直接携带 Case 名。 |
+| 3 | Native snapshot diff / 原生快照对比 ✅ | `blackbox_snapshot_preview` returns baseline & scrubbed actual text read-only; UI opens a native `vscode.diff` via virtual documents. / 只读回放提取基线与实际文本，原生左右分栏 diff 打开。 |
 
 ## Backlog (unscheduled) / 远期待定
 
