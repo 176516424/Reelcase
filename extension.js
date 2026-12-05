@@ -29,7 +29,15 @@ function log(line) {
  */
 function pythonPath() {
   const configured = vscode.workspace.getConfiguration('reelcase').get('pythonPath', '');
-  if (configured) return configured;
+  if (configured) {
+    // 显式配置也必须能真正启动 Python，否则回退到候选列表，避免开箱 ENOENT。
+    try {
+      const probe = spawnSync(configured, ['-c', 'print(1)'], { timeout: 5000, encoding: 'utf8' });
+      if (probe.status === 0) return configured;
+    } catch (err) {
+      // 探测失败（ENOENT 等）继续走候选列表
+    }
+  }
   const candidates = process.platform === 'win32' ? ['python', 'py', 'python3'] : ['python3', 'python'];
   for (const candidate of candidates) {
     try {
@@ -103,6 +111,11 @@ function callBridge(req, onProgress, interpreter) {
       }
     });
     child.on('error', (err) => reject(new Error(`启动 Python 失败（${py}）：${err.message}`)));
+    // bridge 提前退出时 stdin 可能已销毁；write/end 会在其上触发 EPIPE /
+    // ERR_STREAM_DESTROYED。不监听会导致扩展宿主抛出未捕获异常。
+    child.stdin.on('error', () => {
+      // 忽略：close 事件负责给出最终的成功/失败结果。
+    });
     child.on('close', (code) => {
       let resp;
       try {

@@ -6,11 +6,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
+const fs = require('node:fs');
 const path = require('node:path');
 
 const EXT_ROOT = path.resolve(__dirname, '..');
 const registered = new Map();
 const outputLines = [];
+const diagnosticSets = [];
+const watchersCreated = [];
+let codeActionsProvider;
 
 class EventEmitter {
   constructor() {
@@ -83,6 +87,7 @@ const testController = {
 
 const vscodeMock = {
   StatusBarAlignment: { Right: 2 },
+  ProgressLocation: { Notification: 15 },
   ViewColumn: { One: 1 },
   TestRunProfileKind: { Run: 1 },
   TreeItemCollapsibleState: { None: 0 },
@@ -97,7 +102,13 @@ const vscodeMock = {
   Uri: {
     file: (fsPath) => ({ fsPath }),
     joinPath: (uri, ...parts) => ({ fsPath: path.join(uri.fsPath, ...parts) }),
-    parse: (value) => ({ value }),
+    // 真实 VS Code 的 Uri.parse 会解码百分号；Map 键必须用 uri.path 才命中。
+    parse: (value) => {
+      const raw = String(value).replace(/^[a-zA-Z][\w+.-]*:/, '');
+      let pathname;
+      try { pathname = decodeURIComponent(raw); } catch { pathname = raw; }
+      return { value, path: pathname, fsPath: pathname };
+    },
   },
   Diagnostic: Diagnostic,
   DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
@@ -108,12 +119,18 @@ const vscodeMock = {
     getConfiguration: () => ({
       get: (key, fallback) => (key === 'pythonPath' ? 'python' : fallback),
     }),
-    createFileSystemWatcher: () => ({
-      onDidChange: () => ({ dispose() {} }),
-      onDidCreate: () => ({ dispose() {} }),
-      onDidDelete: () => ({ dispose() {} }),
-      dispose() {},
-    }),
+    createFileSystemWatcher: (glob) => {
+      const watcher = {
+        glob,
+        disposed: false,
+        onDidChange: () => ({ dispose() {} }),
+        onDidCreate: () => ({ dispose() {} }),
+        onDidDelete: () => ({ dispose() {} }),
+        dispose() { this.disposed = true; },
+      };
+      watchersCreated.push(watcher);
+      return watcher;
+    },
     registerTextDocumentContentProvider: () => ({ dispose() {} }),
   },
   window: {
@@ -133,6 +150,8 @@ const vscodeMock = {
     showErrorMessage: async () => undefined,
     showQuickPick: async () => undefined,
     showOpenDialog: async () => undefined,
+    showInputBox: async () => '把 tag 改成 2026-01-01',
+    withProgress: async (options, task) => task({ report() {} }),
     createWebviewPanel: () => ({ webview: {}, reveal() {}, dispose() {} }),
     onDidChangeTextEditorSelection: (fn) => {
       selectionListeners.push(fn);
@@ -152,9 +171,18 @@ const vscodeMock = {
     registerCodeLensProvider: () => ({ dispose() {} }),
     createDiagnosticCollection: (name) => {
       diagnosticCollections.push(name);
-      return { name, clear() {}, set() {}, delete() {}, dispose() {} };
+      return {
+        name,
+        clear() {},
+        set(uri, diags) { diagnosticSets.push({ uri, diags: [...diags] }); },
+        delete() {},
+        dispose() {},
+      };
     },
-    registerCodeActionsProvider: () => ({ dispose() {} }),
+    registerCodeActionsProvider: (selector, provider) => {
+      codeActionsProvider = provider;
+      return { dispose() {} };
+    },
   },
 };
 
@@ -164,6 +192,7 @@ Module._load = function (request, parent, isMain) {
   return originalLoad.call(this, request, parent, isMain);
 };
 const extension = require('../extension');
+const ui = require('../blackbox-ui');
 
 test('activate 注册全部命令并暴露 blackbox API', async () => {
   const context = { subscriptions: [] };
@@ -179,6 +208,7 @@ test('activate 注册全部命令并暴露 blackbox API', async () => {
     'blackbox.runCoverage', 'blackbox.resyncCases',
     'blackbox.healStub', 'blackbox.driftAnalyze', 'blackbox.triageFailures',
     'blackbox.blessCase', 'blackbox.editCase', 'blackbox.showSnapshotDiff',
+    'blackbox.recordFromRecordings', 'blackbox.openSource', 'blackbox.generateCaseForSymbol',
   ]) {
     assert(registered.has(id), `命令未注册：${id}`);
   }
@@ -342,4 +372,215 @@ test('pythonFunctionAtSelection 选区只含函数名时向上回溯 def 行（v
     selection: { isEmpty: false, start: { line: 1 }, active: { line: 1 } },
   });
   assert.equal(direct.name, 'run');
+});
+
+// ---------------------------------------------------------------- P1 回归测试
+const ACTIVE_ENTRIES = [
+  { index: 0, name: 'case_alpha', path: 'src/same.py', symbol: 'alpha', runnable: true, kind: 'scenario', path_type: 'python' },
+  { index: 1, name: 'case_beta', path: 'src/same.py', symbol: 'beta', runnable: true, kind: 'scenario', path_type: 'python' },
+];
+
+/** 用可控的 callBridge 激活 Blackbox，不依赖真实 Python 子进程。 */
+async function activateWithBridge(responder) {
+  const calls = [];
+  const api = await ui.activateBlackbox(
+    { subscriptions: [] },
+    async (req) => {
+      calls.push(req);
+      if (responder) {
+        const custom = responder(req);
+        if (custom) return custom;
+      }
+      if (req.cmd === 'blackbox_refs_status') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            schema_version: 'refs-status-v1',
+            manifest_ok: true,
+            entries: ACTIVE_ENTRIES,
+            refs: [],
+          }) + '\n',
+          stderr: '',
+        };
+      }
+      if (req.cmd === 'blackbox_case_drift') return { entries: [] };
+      return { code: 0, stdout: '', stderr: '' };
+    },
+    vscodeMock,
+    () => 'python',
+  );
+  return { api, calls };
+}
+
+const runAllFromProfile = () => runProfileHandler(
+  { include: undefined, exclude: undefined },
+  { isCancellationRequested: false },
+);
+
+test('两条同文件失败 → 诊断数组含 2 项且只落在一个 Uri 上', async () => {
+  diagnosticSets.length = 0;
+  await activateWithBridge((req) => {
+    if (req.cmd === 'blackbox_run_workbench') {
+      return {
+        code: 1,
+        stdout: [
+          '[FAIL] case_alpha  run_dir=run_alpha',
+          '[FAIL] case_beta  run_dir=run_beta',
+          '汇总: 0/2 通过',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    return undefined;
+  });
+  await runAllFromProfile();
+  const grouped = diagnosticSets.filter((set) => set.diags.length > 0);
+  assert.equal(grouped.length, 1, '同文件两条失败应合并为一个 Uri 的一次 set');
+  assert.equal(grouped[0].diags.length, 2, '诊断数组应含 2 项');
+  assert.deepEqual(grouped[0].diags.map((d) => d.code).sort(), ['case_alpha', 'case_beta']);
+});
+
+test('面板四个命令用 TreeItem._entry 定位 Case，不再退化成 QuickPick', async () => {
+  const oldQuickPick = vscodeMock.window.showQuickPick;
+  let picks = 0;
+  vscodeMock.window.showQuickPick = async () => { picks += 1; return undefined; };
+  try {
+    const { calls } = await activateWithBridge((req) => {
+      if (req.cmd === 'blackbox_snapshot_preview') return { name: 'case_beta', matches: true };
+      if (req.cmd === 'blackbox_bless_case') return { blessed: true, name: 'case_beta' };
+      if (req.cmd === 'blackbox_heal_stub') return { passed: true, name: 'case_beta' };
+      if (req.cmd === 'blackbox_edit_case') {
+        return { passed: true, applied: { mode: 'edit', name: 'case_beta' } };
+      }
+      return undefined;
+    });
+    const node = { _entry: { name: 'case_beta', index: 1, path: 'src/same.py', symbol: 'beta' } };
+    await registered.get('blackbox.blessCase')(node);
+    await registered.get('blackbox.healStub')(node);
+    await registered.get('blackbox.editCase')(node);
+    await registered.get('blackbox.showSnapshotDiff')(node);
+    assert.equal(picks, 0, '带 _entry 的 TreeItem 不应再弹一次选择器');
+    for (const cmd of [
+      'blackbox_bless_case', 'blackbox_heal_stub',
+      'blackbox_edit_case', 'blackbox_snapshot_preview',
+    ]) {
+      const call = calls.find((c) => c.cmd === cmd);
+      assert(call, `未调用 ${cmd}`);
+      assert.equal(call.name, 'case_beta', `${cmd} 没有作用于所点 Case`);
+    }
+  } finally {
+    vscodeMock.window.showQuickPick = oldQuickPick;
+  }
+});
+
+test('CodeAction 灯泡为一个 Reelcase 诊断提供四个 QuickFix 动作', async () => {
+  await activateWithBridge();
+  assert.ok(codeActionsProvider, '未注册 CodeAction Provider');
+  const actions = codeActionsProvider.provideCodeActions({}, {}, {
+    diagnostics: [
+      { source: 'Reelcase', code: 'case_alpha', message: '失败', range: {} },
+      { source: 'other-extension', code: 'ignored', message: '忽略', range: {} },
+    ],
+  });
+  assert.equal(actions.length, 4);
+  assert.deepEqual(actions.map((a) => a.command.command), [
+    'blackbox.blessCase', 'blackbox.healStub', 'blackbox.editCase', 'blackbox.triageFailures',
+  ]);
+  assert.deepEqual(actions.slice(0, 3).map((a) => a.command.arguments[0]), [
+    { name: 'case_alpha' }, { name: 'case_alpha' }, { name: 'case_alpha' },
+  ]);
+  assert.equal(actions[3].command.arguments[0], undefined);
+});
+
+test('回放结果按 result.name 匹配条目，并按 runDir 分别关联报告信息', async () => {
+  const { api } = await activateWithBridge((req) => {
+    if (req.cmd === 'blackbox_run_workbench') {
+      return {
+        code: 1,
+        stdout: [
+          '[FAIL] case_beta  run_dir=run_beta',
+          '[PASS] case_alpha  run_dir=run_alpha',
+          '汇总: 1/2 通过',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    return undefined;
+  });
+  await runAllFromProfile();
+  const byDir = api.runEntriesByDirRef();
+  assert.equal(byDir.get('run_beta').length, 1);
+  assert.equal(byDir.get('run_beta')[0].name, 'case_beta');
+  assert.equal(byDir.get('run_alpha').length, 1);
+  assert.equal(byDir.get('run_alpha')[0].name, 'case_alpha');
+  assert.equal(api.lastFailuresRef().length, 1);
+  assert.equal(api.lastFailuresRef()[0].name, 'case_beta');
+});
+
+test('报告横幅对 AI 生成的 Case 名与详情做 HTML 转义', () => {
+  const banner = ui.buildReportBanner([{
+    name: '<img src=x onerror=alert(1)>',
+    path: 'C:/p/a.py',
+    status: 'fail',
+    detail: '</li><a href="command:evil">x</a>',
+  }]);
+  assert.doesNotMatch(banner, /<img/);
+  assert.match(banner, /&lt;img/);
+  assert.doesNotMatch(banner, /<a href="command:evil">/);
+});
+
+test('快照 diff URI 编码 Case 名；relocate 清空旧状态并重建 watcher', async () => {
+  const oldQuickPick = vscodeMock.window.showQuickPick;
+  vscodeMock.window.showQuickPick = async () => '覆盖原清单（自动备份）';
+  try {
+    const { api, calls } = await activateWithBridge((req) => {
+      if (req.cmd === 'blackbox_snapshot_preview') {
+        return { name: 'case?with#special', baseline_text: 'BASE', actual_text: 'ACT' };
+      }
+      return undefined;
+    });
+    const node = { _entry: { name: 'case?with#special', index: 7 } };
+    await registered.get('blackbox.showSnapshotDiff')(node);
+    const preview = calls.find((c) => c.cmd === 'blackbox_snapshot_preview');
+    assert.equal(preview.name, 'case?with#special');
+    const diffs = api.snapshotDiffsRef();
+    const keys = [...diffs.keys()];
+    assert.equal(keys.length, 2);
+    assert(keys.every((k) => k.includes('7_')), '同名条目需靠 index 区分');
+    assert(keys.every((k) => k.includes('/baseline/') || k.includes('/actual/')));
+    assert.deepEqual([...diffs.values()].sort(), ['ACT', 'BASE']);
+
+    api.lastFailuresRef().push({ name: 'stale' });
+    api.lastCoverageRef().set(7, { percent: 50 });
+    api.lastReportsRef().set(7, 'old_run');
+    await registered.get('blackbox.generateWorkbench')();
+    assert.equal(api.snapshotDiffsRef().size, 0, 'relocate 未清快照缓存');
+    assert.equal(api.lastFailuresRef().length, 0, 'relocate 未清失败明细');
+    assert.equal(api.lastCoverageRef().size, 0, 'relocate 未清覆盖率');
+    assert.equal(api.lastReportsRef().size, 0, 'relocate 未清报告关联');
+    const recent = watchersCreated.slice(-2).map((w) => w.glob).sort();
+    assert.deepEqual(recent, ['**/refs.json', '**/workbench.json']);
+  } finally {
+    vscodeMock.window.showQuickPick = oldQuickPick;
+  }
+});
+
+test('package.json：版本 0.13.1、命令激活事件与 running 守卫声明齐全', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.version, '0.13.1');
+  for (const cmd of [
+    'blackbox.generateWorkbench', 'blackbox.resyncCases', 'blackbox.healStub',
+    'blackbox.driftAnalyze', 'blackbox.triageFailures', 'blackbox.blessCase',
+    'blackbox.editCase', 'blackbox.showSnapshotDiff', 'blackbox.recordFromRecordings',
+  ]) {
+    const def = pkg.contributes.commands.find((c) => c.command === cmd);
+    assert.ok(def, `缺少命令定义 ${cmd}`);
+    assert.equal(def.enablement, '!blackbox.running', `${cmd} 缺少 enablement`);
+  }
+  for (const cmd of [
+    'blackbox.runEntryByIndex', 'blackbox.openSource',
+    'blackbox.recordFromRecordings', 'blackbox.generateCaseForSymbol',
+  ]) {
+    assert(pkg.activationEvents.includes(`onCommand:${cmd}`), `缺少 onCommand:${cmd}`);
+  }
 });
