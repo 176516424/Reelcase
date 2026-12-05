@@ -8,6 +8,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.17.2] - 2026-12-05
+
+### Fixed
+- [入口] 「AI 分诊」与「按报错重新生成 Case」补进 Testing 视图测试项的右键菜单（`controllerId == blackboxWorkbench`）；此前只挂在 Blackbox Workbench 的 Test Entries 上，日常在 Testing 视图操作的用户根本看不到。 / Added triage and regeneration actions to the Testing view context menu.
+
 ## [0.17.1] - 2026-12-05
 
 ### Fixed

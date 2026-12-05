@@ -2,7 +2,7 @@
   "name": "reelcase",
   "displayName": "Reelcase — 可配置 AI 的单元测试生成器 + 黑盒回放工作台",
   "description": "净室复刻 KeelTest 的 agentic 验证闭环（AST 分析 → AI 规划 → 生成 → 静态校验 → 真实跑 pytest → 失败分诊 → 自愈重试），并内置通用 Python 黑盒回放工作台（场景清单、引用指纹、离线报告）。AI 后端完全由你配置。",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "publisher": "reelcase",
   "license": "MIT",
   "engines": {
@@ -442,6 +442,16 @@
         {
           "command": "blackbox.openReport",
           "when": "controllerId == blackboxWorkbench",
+          "group": "navigation"
+        },
+        {
+          "command": "blackbox.regenerateCase",
+          "when": "controllerId == blackboxWorkbench && !blackbox.running",
+          "group": "navigation"
+        },
+        {
+          "command": "blackbox.triageFailures",
+          "when": "controllerId == blackboxWorkbench && !blackbox.running",
           "group": "navigation"
         }
       ]
