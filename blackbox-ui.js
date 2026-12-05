@@ -321,12 +321,22 @@ function buildCodeLenses(document, deps) {
           title: `$(add) Reelcase: 生成 Case ${def.name}`,
           command: 'blackbox.generateCaseForSymbol',
           arguments: [document.uri, def.name],
-          tooltip: 'AI 生成黑盒 Case 草稿 → 静态补 include_refs → 自动回放验证',
+          tooltip: 'AI 生成黑盒 Case 草稿 → 静态补 include_refs → 请回放验证',
         },
       });
     }
   }
   return lenses;
+}
+
+/** 报告横幅里的清单文本可能来自 AI 生成内容：插入 HTML 前统一转义。 */
+function escapeHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 /**
@@ -341,13 +351,16 @@ function buildReportBanner(entries) {
     return `<div style="padding:6px 14px;background:#e6f4ea;border-bottom:1px solid #ccc;font-family:sans-serif;">${head} ✅</div>`;
   }
   const items = failed.map((e) => {
-    const label = e.symbol ? `${e.name} ← ${e.path}::${e.symbol}` : e.name;
+    const name = escapeHtml(e.name);
+    const label = e.symbol
+      ? `${name} ← ${escapeHtml(e.path)}::${escapeHtml(e.symbol)}`
+      : name;
     let link = `<b>${label}</b>`;
     if (e.path) {
       const args = encodeURIComponent(JSON.stringify([e.path, e.line || 1]));
       link = `<a href="command:blackbox.openSource?${args}">${label}</a>`;
     }
-    const detail = e.detail ? ` · ${e.detail}` : '';
+    const detail = e.detail ? ` · ${escapeHtml(e.detail)}` : '';
     return `<li style="margin:2px 0;">${link}${detail}</li>`;
   }).join('');
   return `<div style="padding:6px 14px;background:#fdecea;border-bottom:1px solid #ccc;font-family:sans-serif;">`
@@ -523,9 +536,16 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     configSource = located.loaded.source;
     manifestPath = path.join(root, config.manifest);
     configureRedaction(root, config);
+    // 切根后不能把上一项目的诊断/覆盖率/失败明细带进新项目。
     lastRunStatus.clear();
     runEntriesByDir.clear();
     lastSummary = undefined;
+    clearDiagnostics();
+    lastCoverage.clear();
+    lastFailures.length = 0;
+    lastReports.clear();
+    snapshotDiffs.clear();
+    rebuildWatchers();
     output.appendLine(`Active workbench root: ${root}`);
     applyPrecheck();
     codeLensEmitter.fire();
@@ -670,6 +690,70 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
   const bbCall = (cmd, extra = {}) => callBridge({ cmd, root, ...extra }, undefined, effectivePython());
 
+  /**
+   * 统一节点解析：面板 TreeItem / Testing TestItem / CodeAction {name} 载荷 → 清单条目。
+   * 优先级：TreeItem._entry > entryData(TestItem) > {name} 按名索引 > {index} 按序索引。
+   * 返回 undefined 时由调用方回退到 QuickPick（真正的「用户未选中」场景）。
+   */
+  const resolveEntryNode = (node) => {
+    if (!node || typeof node !== 'object') return undefined;
+    if (node._entry) return node._entry;
+    if (entryData.has(node)) return entryData.get(node);
+    const entries = (lastStatus && lastStatus.entries) || [];
+    if (typeof node.name === 'string' && node.name) {
+      const byName = entries.find((e) => e.name === node.name);
+      if (byName) return byName;
+      for (const entry of entryData.values()) {
+        if (entry.name === node.name) return entry;
+      }
+      // 灯泡载荷只带 name：清单尚未刷新时仍按名字调用，保持原有行为。
+      return { name: node.name };
+    }
+    if (typeof node.index === 'number') {
+      const byIndex = entries.find((e) => e.index === node.index);
+      if (byIndex) return byIndex;
+    }
+    return undefined;
+  };
+
+  /** 把解析出的条目映射回 Testing 树的 TestItem（execute 只接受 TestItem）。 */
+  const itemForEntry = (entry) => {
+    if (!entry) return undefined;
+    const items = [];
+    controller.items.forEach((item) => items.push(item));
+    return items.find((item) => {
+      const candidate = entryData.get(item);
+      return candidate && candidate.index === entry.index;
+    });
+  };
+
+  /** 清单/引用文件 watcher：relocate 换根后按新 config 重建。 */
+  let watchers = [];
+  const rebuildWatchers = () => {
+    for (const watcher of watchers) watcher.dispose();
+    watchers = [];
+    for (const fileName of [config.manifest, config.refs]) {
+      const watcher = vscode.workspace.createFileSystemWatcher(`**/${fileName}`);
+      const refresh = () => void refreshAll();
+      watchers.push(watcher);
+      context.subscriptions.push(
+        watcher,
+        watcher.onDidChange(refresh),
+        watcher.onDidCreate(refresh),
+        watcher.onDidDelete(refresh),
+      );
+    }
+  };
+
+  /** 写清单类命令与回放互斥：回放中禁止并发改写 workbench.json。 */
+  const guardNotRunning = () => {
+    if (running) {
+      void vscode.window.showWarningMessage('A run is already in progress; please wait for it to finish.');
+      return false;
+    }
+    return true;
+  };
+
   /** CodeLens/命令入口：为指定文件的函数生成黑盒 Case（生成闭环：草稿→include_refs→自愈→写盘）。 */
   const generateCaseForSymbol = async (uriArg, symbol) => {
     const target = uriArg && uriArg.fsPath ? uriArg.fsPath : uriArg;
@@ -693,7 +777,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
       await refreshAll();
       const choice = await vscode.window.showInformationMessage(
-        `Reelcase：已生成黑盒 Case「${result.name}」并回放验证后写入清单。`,
+        `Reelcase：Case「${result.name}」草稿已写入，请回放验证。`,
         '打开 workbench.json',
       );
       if (choice === '打开 workbench.json' && vscode.workspace.openTextDocument) {
@@ -751,18 +835,19 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   // 回放失败断言注册为标准诊断：红波浪线 + Problems 面板汇总 + F8 跳转；
   // 光标放诊断行时灯泡给一键动作（Re-bless / AI 修桩 / AI 编辑 / AI 分诊）。
   const diagCollection = vscode.languages.createDiagnosticCollection('Reelcase');
-  const diagEntryNames = new Map(); // "absPath:line" -> entry name
   context.subscriptions.push(diagCollection);
 
   const clearDiagnostics = () => {
     diagCollection.clear();
-    diagEntryNames.clear();
   };
 
-  const setDiagnosticsFromRun = (runEntryInfo) => {
-    clearDiagnostics();
-    const byUri = new Map(); // Uri -> diagnostics[]
-    for (const info of runEntryInfo) {
+  /**
+   * 失败明细按规范化路径归组（同一源文件多条失败必须落在同一个 Uri 上）。
+   * 返回 Map<normalizedPath, {uri, diags}>，每个路径只构造一次 Uri。
+   */
+  const groupDiagnosticsByPath = (runEntryInfo) => {
+    const byPath = new Map();
+    for (const info of runEntryInfo || []) {
       if (!info.path || info.status === 'pass') continue;
       const line = info.line || 1;
       const diag = new vscode.Diagnostic(
@@ -772,12 +857,21 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       );
       diag.source = 'Reelcase';
       diag.code = info.name;
-      diagEntryNames.set(`${info.path}:${line}`, info.name);
-      const uri = vscode.Uri.file(info.path);
-      if (!byUri.has(uri)) byUri.set(uri, []);
-      byUri.get(uri).push(diag);
+      const key = normalizePath(info.path);
+      let bucket = byPath.get(key);
+      if (!bucket) {
+        bucket = { uri: vscode.Uri.file(info.path), diags: [] };
+        byPath.set(key, bucket);
+      }
+      bucket.diags.push(diag);
     }
-    for (const [uri, diags] of byUri) diagCollection.set(uri, diags);
+    return byPath;
+  };
+
+  const setDiagnosticsFromRun = (runEntryInfo) => {
+    clearDiagnostics();
+    const byPath = groupDiagnosticsByPath(runEntryInfo);
+    for (const { uri, diags } of byPath.values()) diagCollection.set(uri, diags);
   };
 
   context.subscriptions.push(
@@ -950,6 +1044,9 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       void vscode.window.showWarningMessage('A run is already in progress; please wait for it to finish.');
       return;
     }
+    // 所有分支（含 noRunnable / catch）统一先清旧诊断与旧失败明细，避免分诊拿到上一轮数据。
+    clearDiagnostics();
+    lastFailures.length = 0;
     const allItems = [];
     controller.items.forEach((item) => allItems.push(item));
     const targets = items || allItems;
@@ -977,29 +1074,39 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       const wholeManifest = runnable.length === allItems.length && targets.length === allItems.length;
       if (!runnable.length) {
         noRunnable = true;
-        lastFailures.length = 0;
         output.appendLine('No runnable entries (unregistered / SHA256 mismatch / missing file).');
       } else {
         runnable.forEach((item) => run.started(item));
-        clearDiagnostics();
         outcome = await runEntries(wholeManifest ? undefined : runnable, request, token);
         const runEntryInfo = [];
+        const infoByResult = new Map(); // 每条 result 单独关联 info，报告横幅只列本 run 的条目
+        const matched = new Set();
         outcome.results.forEach((result, index) => {
-          const item = runnable[index];
-          if (!item) return;
-          const entry = entryData.get(item);
-          if (entry && result.runDir) lastReports.set(entry.index, result.runDir);
-          if (entry) {
-            const info = { name: result.name || entry.name || `entry_${entry.index + 1}`, path: undefined, symbol: entry.symbol, status: result.status, detail: undefined };
-            if (entry.path) {
-              const src = entrySource(entry);
-              info.path = src ? src.abs : undefined;
-              info.line = src ? src.line : undefined;
-            }
-            const failedCheck = (result.checks || []).find((check) => check.status === 'fail');
-            info.detail = failedCheck ? `${failedCheck.name}: ${failedCheck.detail}` : result.reason;
-            runEntryInfo.push(info);
+          // bridge 输出顺序不保证与清单一致：优先按 result.name 匹配，缺名时回退下标。
+          let item = typeof result.name === 'string' && result.name
+            ? runnable.find((candidate, i) => !matched.has(i)
+              && (entryData.get(candidate) || {}).name === result.name)
+            : undefined;
+          let matchedIndex = item ? runnable.indexOf(item) : -1;
+          if (!item && index < runnable.length && !matched.has(index)) {
+            item = runnable[index];
+            matchedIndex = index;
           }
+          if (!item) return;
+          matched.add(matchedIndex);
+          const entry = entryData.get(item);
+          if (!entry) return;
+          if (result.runDir) lastReports.set(entry.index, result.runDir);
+          const info = { name: result.name || entry.name || `entry_${entry.index + 1}`, path: undefined, symbol: entry.symbol, status: result.status, detail: undefined };
+          if (entry.path) {
+            const src = entrySource(entry);
+            info.path = src ? src.abs : undefined;
+            info.line = src ? src.line : undefined;
+          }
+          const failedCheck = (result.checks || []).find((check) => check.status === 'fail');
+          info.detail = failedCheck ? `${failedCheck.name}: ${failedCheck.detail}` : result.reason;
+          runEntryInfo.push(info);
+          infoByResult.set(result, info);
           lastRunStatus.set(entry.index, result.status);
           if (result.status === 'pass') {
             run.passed(item);
@@ -1009,7 +1116,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
           const detail = failed ? `${failed.name}: ${failed.detail}` : (result.reason || `exit code ${outcome.code}`);
           const message = new vscode.TestMessage(detail);
           // 失败原因挂上源码位置：Testing 树点击失败项直接跳到 def 行。
-          const src = entry ? entrySource(entry) : undefined;
+          const src = entrySource(entry);
           if (src && src.line && item.uri) {
             message.location = new vscode.Location(
               item.uri, new vscode.Range(src.line - 1, 0, src.line - 1, 0),
@@ -1018,15 +1125,20 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
           run.failed(item, message);
         });
         // v0.11.0：记录失败明细，供「AI 分诊失败 Case」命令使用
-        lastFailures.length = 0;
         for (const info of runEntryInfo) {
           if (info.status && info.status !== 'pass') lastFailures.push(info);
         }
         // v0.13.0：失败断言注册为 Problems 诊断（红波浪线 + 面板汇总 + 灯泡 Quick Fix）
         setDiagnosticsFromRun(runEntryInfo);
+        const infosByDir = new Map();
         for (const result of outcome.results) {
-          if (result.runDir) runEntriesByDir.set(result.runDir, runEntryInfo);
+          if (!result.runDir) continue;
+          const info = infoByResult.get(result);
+          if (!info) continue;
+          if (!infosByDir.has(result.runDir)) infosByDir.set(result.runDir, []);
+          infosByDir.get(result.runDir).push(info);
         }
+        for (const [dir, infos] of infosByDir) runEntriesByDir.set(dir, infos);
         if (outcome.summary) lastSummary = outcome.summary;
         if (outcome.results.length < runnable.length) {
           const missing = `Workbench output is missing ${runnable.length - outcome.results.length} entry result(s)`;
@@ -1097,11 +1209,13 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     vscode.commands.registerCommand('blackbox.runEntry', async (node) => {
       const base = requireRoot();
       if (!base) return;
-      const allItems = [];
-      controller.items.forEach((item) => allItems.push(item));
-      if (node && entryData.has(node)) {
-        await execute([node]);
-        return;
+      const resolved = resolveEntryNode(node);
+      if (resolved) {
+        const target = itemForEntry(resolved);
+        if (target) {
+          await execute([target]);
+          return;
+        }
       }
       const entries = (lastStatus && lastStatus.entries) || [];
       if (!entries.length) {
@@ -1114,7 +1228,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         entry,
       })), { placeHolder: 'Select an entry to run' });
       if (!picked) return;
-      const target = allItems.find((item) => entryData.get(item).index === picked.entry.index);
+      const target = itemForEntry(picked.entry);
       if (!target) {
         void vscode.window.showWarningMessage('Test tree has not refreshed yet; refresh and try again.');
         return;
@@ -1171,7 +1285,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     vscode.commands.registerCommand('blackbox.openReport', async (node) => {
       const base = requireRoot();
       if (!base) return;
-      const entry = node && entryData.has(node) ? entryData.get(node) : undefined;
+      const entry = resolveEntryNode(node);
       const nodeRunDir = entry ? lastReports.get(entry.index) : undefined;
       const runDir = nodeRunDir || latestRunDir(root, config.reportsDir);
       if (!runDir) {
@@ -1182,6 +1296,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     vscode.commands.registerCommand('blackbox.generateWorkbench', async () => {
+      if (!guardNotRunning()) return;
       const folders = vscode.workspace.workspaceFolders || [];
       if (!folders.length) {
         void vscode.window.showWarningMessage('请先打开一个项目文件夹，再让 AI 生成黑盒 Case。');
@@ -1248,15 +1363,16 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
     }),
 
-    vscode.commands.registerCommand('blackbox.runCoverage', async () => {
+    vscode.commands.registerCommand('blackbox.runCoverage', async (node) => {
       const base = requireRoot();
       if (!base) return;
+      const focused = resolveEntryNode(node);
       output.show(true);
       output.appendLine(`Measuring replay line coverage (per entry): ${manifestPath}`);
       try {
         const result = await bbCall('blackbox_coverage', { manifest: manifestPath });
         lastCoverage.clear();
-        for (const item of result.entries || []) {
+        for (const item of (result.entries || []).filter((e) => !focused || e.name === focused.name)) {
           if (item.status === 'measured') {
             lastCoverage.set(item.index, item);
             const missing = item.missing_lines && item.missing_lines.length
@@ -1285,6 +1401,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     vscode.commands.registerCommand('blackbox.resyncCases', async () => {
+      if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
       const drifted = [...lastDrift.values()].filter((s) => s === 'drifted' || s === 'no-baseline').length;
@@ -1316,14 +1433,11 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
     // v0.11.0：Mock 层自愈——把回放真实报错回喂 AI 重写 self 替身桩后重放。
     vscode.commands.registerCommand('blackbox.healStub', async (node) => {
+      if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
-      let entry;
-      if (node && entryData.has(node)) {
-        entry = entryData.get(node);
-      } else if (node && typeof node.name === 'string') {
-        entry = node; // v0.13.0：CodeAction 灯泡直接带 {name} 载荷
-      } else {
+      let entry = resolveEntryNode(node);
+      if (!entry) {
         const entries = (lastStatus && lastStatus.entries) || [];
         if (!entries.length) {
           void vscode.window.showWarningMessage('The manifest has no entries.');
@@ -1374,6 +1488,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
     // v0.11.0：漂移智能分析——AI 判断源码变更是否影响回放行为并给建议动作。
     vscode.commands.registerCommand('blackbox.driftAnalyze', async () => {
+      if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
       output.show(true);
@@ -1403,6 +1518,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
     // v0.11.0：失败一键分诊——最近一次回放的失败明细交 AI 归类根因并给建议。
     vscode.commands.registerCommand('blackbox.triageFailures', async () => {
+      if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
       if (!lastFailures.length) {
@@ -1434,14 +1550,11 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
     // v0.12.0：Re-bless——把本次回放的实际输出采纳为新期望（断言过期场景）。
     vscode.commands.registerCommand('blackbox.blessCase', async (node) => {
+      if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
-      let entry;
-      if (node && entryData.has(node)) {
-        entry = entryData.get(node);
-      } else if (node && typeof node.name === 'string') {
-        entry = node; // v0.13.0：CodeAction 灯泡直接带 {name} 载荷
-      } else {
+      let entry = resolveEntryNode(node);
+      if (!entry) {
         const entries = (lastStatus && lastStatus.entries) || [];
         if (!entries.length) {
           void vscode.window.showWarningMessage('The manifest has no entries.');
@@ -1484,14 +1597,11 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     // v0.12.0：自然语言改 Case——中文指令 → AI 修改入口或生成 extends 变体，
     // 写盘（自动备份）后回放验证，失败自动回滚。
     vscode.commands.registerCommand('blackbox.editCase', async (node) => {
+      if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
-      let entry;
-      if (node && entryData.has(node)) {
-        entry = entryData.get(node);
-      } else if (node && typeof node.name === 'string') {
-        entry = node; // v0.13.0：CodeAction 灯泡直接带 {name} 载荷
-      } else {
+      let entry = resolveEntryNode(node);
+      if (!entry) {
         const entries = (lastStatus && lastStatus.entries) || [];
         if (!entries.length) {
           void vscode.window.showWarningMessage('The manifest has no entries.');
@@ -1552,14 +1662,11 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
     // v0.13.0：快照基线 vs 实际输出——原生 vscode.diff 左右分栏对比。
     vscode.commands.registerCommand('blackbox.showSnapshotDiff', async (node) => {
+      if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
-      let entry;
-      if (node && entryData.has(node)) {
-        entry = entryData.get(node);
-      } else if (node && typeof node.name === 'string') {
-        entry = node;
-      } else {
+      let entry = resolveEntryNode(node);
+      if (!entry) {
         const entries = (lastStatus && lastStatus.entries) || [];
         if (!entries.length) {
           void vscode.window.showWarningMessage('The manifest has no entries.');
@@ -1591,12 +1698,20 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
           return;
         }
         const stamp = result.baseline_text ? '基线' : '基线（缺失）';
-        snapshotDiffs.set(`/baseline/${entry.name}.snapshot.json`, result.baseline_text || '(基线缺失，首跑尚未建立)');
-        snapshotDiffs.set(`/actual/${entry.name}.snapshot.json`, result.actual_text || '(无实际输出)');
+        // 名称含 ?/# 时必须编码；index 前缀保证同名条目不互相覆盖。
+        const key = `${typeof entry.index === 'number' ? `${entry.index}_` : ''}${encodeURIComponent(entry.name)}`;
+        const baselineUri = vscode.Uri.parse(`reelcase-snapshot:/baseline/${key}.snapshot.json`);
+        const actualUri = vscode.Uri.parse(`reelcase-snapshot:/actual/${key}.snapshot.json`);
+        // 先构造 Uri 再用 uri.path 作 Map 键：Uri.parse 会解码百分号，
+        // 只有这样才能保证 provider 的 get(uri.path) 一定命中。
+        snapshotDiffs.delete(baselineUri.path);
+        snapshotDiffs.delete(actualUri.path);
+        snapshotDiffs.set(baselineUri.path, result.baseline_text || '(基线缺失，首跑尚未建立)');
+        snapshotDiffs.set(actualUri.path, result.actual_text || '(无实际输出)');
         await vscode.commands.executeCommand(
           'vscode.diff',
-          vscode.Uri.parse(`reelcase-snapshot:/baseline/${entry.name}.snapshot.json`),
-          vscode.Uri.parse(`reelcase-snapshot:/actual/${entry.name}.snapshot.json`),
+          baselineUri,
+          actualUri,
           `${stamp} ← 实际输出 · ${entry.name}`,
           { preview: true },
         );
@@ -1610,6 +1725,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     vscode.commands.registerCommand('blackbox.recordFromRecordings', async () => {
+      if (!guardNotRunning()) return;
       if (!root) {
         void vscode.window.showWarningMessage('No workspace folder found; cannot convert recordings.');
         return;
@@ -1664,15 +1780,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
   );
 
-  for (const fileName of [config.manifest, config.refs]) {
-    const watcher = vscode.workspace.createFileSystemWatcher(`**/${fileName}`);
-    context.subscriptions.push(
-      watcher,
-      watcher.onDidChange(() => void refreshAll()),
-      watcher.onDidCreate(() => void refreshAll()),
-      watcher.onDidDelete(() => void refreshAll()),
-    );
-  }
+  rebuildWatchers();
 
   await refreshAll();
   const detected = lastStatus;
@@ -1700,6 +1808,9 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     runEntriesByDirRef: () => runEntriesByDir,
     lastCoverageRef: () => lastCoverage,
     lastDriftRef: () => lastDrift,
+    lastFailuresRef: () => lastFailures,
+    lastReportsRef: () => lastReports,
+    snapshotDiffsRef: () => snapshotDiffs,
   };
 }
 
