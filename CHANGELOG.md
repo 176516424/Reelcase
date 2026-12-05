@@ -3,6 +3,15 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.10.0] - 2026-12-05
+
+Theme: AI settings discoverability — the plugin settings page now offers an AI quick-start channel, next to the existing config panel.
+
+### Added
+- VS Code settings `reelcase.ai.baseUrl` / `reelcase.ai.model` / `reelcase.ai.apiKey` / `reelcase.ai.plannerModel`: filling in baseUrl + model makes AI features work out of the box from the settings page, without ever opening the config panel. The extension injects them into every bridge call as `ai_settings`.
+- Settings fallback resolution in the bridge (`_require_ai_profile`): a config-panel profile always wins; the VS Code settings profile (`vscode-settings`, ephemeral, never written to `~/.reelcase/config.json`) is used only when no active profile exists. Applies to both AI consumers: unit-test generation (`generate`) and Generate Workbench with AI (`blackbox_generate_workbench`).
+- "No AI backend" errors now name both configuration paths (config panel command and settings keys) instead of only the panel.
+
 ## [0.9.0] - 2026-12-05
 
 Theme: data-driven mocking — edit mock data as JSON, stop duplicate cases from piling up, and express scenario matrices as tiny extends variants.

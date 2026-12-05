@@ -45,11 +45,40 @@ function pythonPath() {
 /** Blackbox 解释器统一由 blackbox-ui.js 基于 findRoot() 选中的同一份 .blackboxrc 解析。 */
 
 /**
+ * 读取插件设置里的 AI 快速通道（v0.10.0）：reelcase.ai.baseUrl / model /
+ * apiKey / plannerModel。全部为空返回 null——此时 bridge 使用「Reelcase:
+ * 配置 AI 后端」面板维护的配置档（配置档优先，设置只是兜底）。
+ */
+function aiSettings() {
+  try {
+    const c = vscode.workspace.getConfiguration('reelcase');
+    const out = {};
+    const mapping = [
+      ['ai.baseUrl', 'base_url'],
+      ['ai.model', 'model'],
+      ['ai.apiKey', 'api_key'],
+      ['ai.plannerModel', 'planner_model'],
+    ];
+    for (const [key, field] of mapping) {
+      const v = c.get(key, '');
+      if (v) out[field] = String(v);
+    }
+    return Object.keys(out).length ? out : null;
+  } catch (err) {
+    return null; // mock 环境或设置读取失败时不影响原有链路
+  }
+}
+
+/**
  * 调用 bridge.py。req 为命令对象；onProgress 接收 stderr 进度行。
  * 返回 Promise，resolve 为 data，reject 为 Error。
  */
 function callBridge(req, onProgress, interpreter) {
   return new Promise((resolve, reject) => {
+    // AI 设置兜底注入（v0.10.0）：所有消费 AI 的 bridge 命令统一在此带上
+    // ai_settings；bridge 侧仅在无生效配置档时才使用（配置档优先）。
+    const ai = aiSettings();
+    if (ai && !req.ai_settings) req.ai_settings = ai;
     const py = interpreter || pythonPath();
     const child = spawn(py, [BRIDGE], {
       cwd: EXT_ROOT,
@@ -448,6 +477,7 @@ module.exports = {
   activate,
   deactivate,
   callBridge,
+  aiSettings,
   casePromptEligible,
   pythonFunctionAtSelection,
 };

@@ -40,6 +40,38 @@ def _presets() -> dict:
     return out
 
 
+def _profile_from_settings(req: dict) -> "aiconfig.AIProfile | None":
+    """VS Code 设置兜底（v0.10.0）：req.ai_settings 为扩展端读到的
+    reelcase.ai.* 四项。配置面板没有生效配置档时，用它构造临时配置档；
+    两者都缺时返回 None（调用方给出可操作的报错）。"""
+    s = req.get("ai_settings") if isinstance(req, dict) else None
+    if not isinstance(s, dict):
+        return None
+    base_url = str(s.get("base_url") or "").strip()
+    model = str(s.get("model") or "").strip()
+    if not base_url or not model:
+        return None
+    return aiconfig.AIProfile(
+        name="vscode-settings",
+        base_url=base_url,
+        model=model,
+        api_key=str(s.get("api_key") or ""),
+        planner_model=str(s.get("planner_model") or ""),
+    )
+
+
+def _require_ai_profile(cfg: aiconfig.AIConfig, req: dict) -> "aiconfig.AIProfile":
+    """配置档优先、VS Code 设置兜底地拿到 AI profile，都没有则报错。"""
+    profile = cfg.active_profile() or _profile_from_settings(req)
+    if profile is None:
+        raise ValueError(
+            "尚未配置 AI 后端。两种方式任选其一：① 命令面板执行"
+            "「Reelcase: 配置 AI 后端」添加配置档；② 在设置中填写"
+            " reelcase.ai.baseUrl 与 reelcase.ai.model。"
+        )
+    return profile
+
+
 def _profiles(cfg: aiconfig.AIConfig) -> dict:
     out = {}
     for name, p in cfg.profiles.items():
@@ -133,9 +165,7 @@ def cmd_generate(req: dict) -> dict:
     if not path or not Path(path).is_file():
         raise ValueError(f"文件不存在：{path}")
     cfg = aiconfig.AIConfig.load()
-    profile = cfg.active_profile()
-    if profile is None:
-        raise ValueError("尚未配置 AI 后端，请先在配置面板添加配置档")
+    profile = _require_ai_profile(cfg, req)
     rounds = int(req.get("rounds", 3) or 3)
     output = req.get("output") or None
 
@@ -1129,9 +1159,7 @@ def cmd_blackbox_generate_workbench(req: dict) -> dict:
         }
 
     cfg = aiconfig.AIConfig.load()
-    profile = cfg.active_profile()
-    if profile is None:
-        raise ValueError("尚未配置 AI 后端，请先在配置面板选择 Strata 等配置档")
+    profile = _require_ai_profile(cfg, req)
 
     prompt = (
         "你是 Reelcase 黑盒工作台生成器。请从候选 Python 函数里挑选最适合做"

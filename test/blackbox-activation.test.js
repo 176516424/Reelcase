@@ -219,6 +219,33 @@ test('deactivate 不抛异常', () => {
   assert.doesNotThrow(() => extension.deactivate());
 });
 
+test('reelcase.ai.* 设置读取映射（v0.10.0）', () => {
+  // 默认 mock（只认 pythonPath）→ 全空 → null
+  assert.equal(extension.aiSettings(), null);
+
+  const original = vscodeMock.workspace.getConfiguration;
+  const values = {
+    'ai.baseUrl': 'http://127.0.0.1:8080/v1',
+    'ai.model': 'qwen3.8-flash-next-q2_0',
+    'ai.apiKey': 'strata',
+    'ai.plannerModel': '',
+  };
+  vscodeMock.workspace.getConfiguration = () => ({
+    get: (key, fallback) => (key in values ? values[key] : fallback),
+  });
+  try {
+    // 空 plannerModel 不进入 payload；键名映射为 bridge 侧字段
+    assert.deepEqual(extension.aiSettings(), {
+      base_url: 'http://127.0.0.1:8080/v1',
+      model: 'qwen3.8-flash-next-q2_0',
+      api_key: 'strata',
+    });
+  } finally {
+    vscodeMock.workspace.getConfiguration = original;
+  }
+  assert.equal(extension.aiSettings(), null);
+});
+
 test('Testing Run Profile 将 TestRunRequest 原样传给 createTestRun', async () => {
   assert.equal(typeof runProfileHandler, 'function', '未注册 Run Profile handler');
   itemMap.clear();

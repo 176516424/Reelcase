@@ -349,6 +349,42 @@ class CaseDriftTest(unittest.TestCase):
         self.assertIn("blackbox_case_drift", bridge.HANDLERS)
         self.assertIn("blackbox_coverage", bridge.HANDLERS)
 
+    def test_ai_profile_falls_back_to_vscode_settings(self):
+        """v0.10.0：配置面板无生效配置档时，reelcase.ai.* 设置兜底构造临时配置档。"""
+        import bridge  # noqa: PLC0415
+        from reelcase import aiconfig
+        # ① 完整 ai_settings → 临时 profile（分层模型生效）
+        p = bridge._profile_from_settings({
+            "ai_settings": {"base_url": "http://127.0.0.1:9/v1", "model": "m1",
+                            "api_key": "k", "planner_model": "m0"},
+        })
+        self.assertIsNotNone(p)
+        self.assertEqual(p.name, "vscode-settings")
+        self.assertEqual(p.model_for("planner"), "m0")
+        self.assertEqual(p.model_for("generator"), "m1")
+        # ② 缺 model / 缺 base_url / 没有 ai_settings → None
+        self.assertIsNone(bridge._profile_from_settings(
+            {"ai_settings": {"base_url": "http://x/v1"}}))
+        self.assertIsNone(bridge._profile_from_settings(
+            {"ai_settings": {"model": "m"}}))
+        self.assertIsNone(bridge._profile_from_settings({}))
+        self.assertIsNone(bridge._profile_from_settings({"ai_settings": "bad"}))
+        # ③ _require_ai_profile：配置面板配置档优先，设置只兜底
+        cfg = aiconfig.AIConfig(
+            active="panel",
+            profiles={"panel": aiconfig.AIProfile(
+                name="panel", base_url="http://panel/v1", model="pm")},
+        )
+        got = bridge._require_ai_profile(
+            cfg, {"ai_settings": {"base_url": "http://s/v1", "model": "sm"}})
+        self.assertEqual(got.base_url, "http://panel/v1")
+        # ④ 两边都没有 → ValueError，且报错里两种配置方式都可操作
+        with self.assertRaises(ValueError) as ctx:
+            bridge._require_ai_profile(aiconfig.AIConfig(), {})
+        msg = str(ctx.exception)
+        self.assertIn("Reelcase: 配置 AI 后端", msg)
+        self.assertIn("reelcase.ai.baseUrl", msg)
+
     def test_manifest_accepts_source_sha256_and_stub_imports(self):
         data = {
             "schema_version": workbench.SCHEMA_VERSION, "name": "wb",

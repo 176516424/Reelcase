@@ -177,7 +177,10 @@ code --install-extension reelcase-0.1.0.vsix
 
 ### 快速上手
 
-1. **配置 AI**：命令面板 → `Reelcase: 配置 AI 后端`，选预设、填 Base URL / Key / 模型，点"测试连通"。密钥存本地 `~/.reelcase/config.json`（权限 0600，界面打码）。思考型模型建议用内置 **Strata 本地引擎预设**（自动带 `chat_template_kwargs.enable_thinking=false`）。
+1. **配置 AI**：两种方式任选其一（v0.10.0 起）：
+   - **插件设置页**（快速通道）：设置 → Reelcase → 填 `reelcase.ai.baseUrl` + `reelcase.ai.model`（+ 可选 `apiKey` / `plannerModel`），填好即用。
+   - **配置面板**（多配置档）：命令面板 → `Reelcase: 配置 AI 后端`，选预设、填 Base URL / Key / 模型，点"测试连通"。密钥存本地 `~/.reelcase/config.json`（权限 0600，界面打码）。思考型模型建议用内置 **Strata 本地引擎预设**（自动带 `chat_template_kwargs.enable_thinking=false`）。
+   - 两者同时配置时**面板配置档优先**，设置只在没有生效配置档时兜底。
 2. **生成单元测试**：右键 `.py` 文件 → `Reelcase: 生成单元测试`。
 3. **为选中方法生成黑盒 Case**：光标放到方法定义上会弹提示；或右键 → `Reelcase: 为选中方法生成黑盒 Case`。生成的是草稿：含 `self/cls` 的方法可能需补 `deps` 或改 `import_call`，并补真实输入。
 4. **AI 全项目生成**：命令面板 → `Blackbox: Generate Workbench with AI (当前项目)`。扫描第一个工作区文件夹，静态剔除嵌套函数 / 复杂注解 / 依赖非字面量全局量的函数，由 AI 挑选可安全回放的函数，生成项目本地 `workbench.json` 并立即切换活动根。
