@@ -233,7 +233,7 @@ async function generateCaseForFunction(file, symbol, duplicatePolicy) {
     }, (lineText) => log(lineText));
     // v0.9.0：同目标判重命中 → 三选一（覆盖 / 变体 / 取消），不再静默堆积 _N 条目。
     if (result.duplicate) {
-      const overwriteLabel = `覆盖原条目「${result.existing.name}」`;
+      const overwriteLabel = `覆盖原条目「${result.existing.name}」（备份+回放验证）`;
       const variantLabel = `新建变体「${result.suggested_variant}」`;
       const pick = await vscode.window.showQuickPick([overwriteLabel, variantLabel], {
         placeHolder: `同源码+同方法已有 Case「${result.existing.name}」，如何处理？`,

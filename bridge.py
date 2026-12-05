@@ -578,9 +578,49 @@ def cmd_blackbox_register_ref(req: dict) -> dict:
         return _capture(workbench.cmd_register_ref, target)
 
 
+def _is_placeholder_input(value: object) -> bool:
+    """生成草稿里的占位输入值（与真实业务值区分）。"""
+    return value in ("fixture-value", "fixture-bytes", 0, False, [], {})
+
+
+def _preserve_existing_case_semantics(draft: dict, existing: dict) -> None:
+    """v0.17.5：覆盖已有 Case 时保留原 Case 能跑通的语义。
+
+    草稿生成器只会填 fixture-value / equals:null，也不会为 stub_imports
+    自动补齐 *fns factory；直接覆盖会把一条已验证通过的 Case 变成
+    `_Stub` 不支持 context manager 的坏 Case。这里在覆盖前就地修补草稿：
+      - 占位输入回退为原值；
+      - deps 先继承原 Case 再叠加草稿（保留 state_fns 等全局桩）；
+      - 草稿把具体 return.equals 改成 null 时沿用原断言；
+      - include_refs / stub_imports 取并集语义。
+    """
+    old_inputs = existing.get("inputs") or {}
+    new_inputs = draft.get("inputs") or {}
+    for key, value in list(new_inputs.items()):
+        if _is_placeholder_input(value) and key in old_inputs \
+                and not _is_placeholder_input(old_inputs[key]):
+            new_inputs[key] = old_inputs[key]
+
+    old_deps = existing.get("deps") or {}
+    if old_deps:
+        merged = dict(old_deps)
+        merged.update(draft.get("deps") or {})
+        draft["deps"] = merged
+
+    old_expect = existing.get("expect") or {}
+    new_expect = draft.get("expect") or {}
+    if ((old_expect.get("return") or {}).get("equals") is not None
+            and (new_expect.get("return") or {}).get("equals") is None):
+        draft["expect"] = json.loads(json.dumps(old_expect, ensure_ascii=False))
+    if not draft.get("include_refs") and existing.get("include_refs"):
+        draft["include_refs"] = True
+    if not draft.get("stub_imports") and existing.get("stub_imports"):
+        draft["stub_imports"] = existing["stub_imports"]
+
+
 def cmd_blackbox_generate_case(req: dict) -> dict:
     """从选中的 Python 方法生成一个 blackbox 工作台入口草稿。"""
-    _, _, workbench = _bb_context(req)
+    _, harness, workbench = _bb_context(req)
     source = req.get("path", "")
     symbol = req.get("symbol", "")
     if not source or not symbol:
@@ -735,8 +775,13 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
         }
 
     replaced = False
+    existing_snapshot = None
     if existing_index is not None and policy == "overwrite":
-        entry["name"] = entries[existing_index].get("name") or entry["name"]
+        existing_snapshot = json.loads(
+            json.dumps(entries[existing_index], ensure_ascii=False))
+        entry["name"] = existing_snapshot.get("name") or entry["name"]
+        # v0.17.5：草稿不能直接抹掉原 Case 里能跑通的 deps / expect / 输入值。
+        _preserve_existing_case_semantics(entry, existing_snapshot)
         entries[existing_index] = entry
         replaced = True
     else:
@@ -746,32 +791,18 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
             entry["name"] = f"{base_name}_{suffix}"
             suffix += 1
         entries.append(entry)
-    # validate_manifest 会把 extends 变体解析成有效条目；写盘前恢复原始结构，
-    # 避免用户清单里的变体声明被展开覆盖。
-    raw_entries = list(entries)
-    workbench.validate_manifest(data)
-    data["entries"] = raw_entries
-    manifest_guard.check()
-    _atomic_write_text(manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
-    # v0.8.0：实例方法自动生成 self factory 替身骨架（blackbox_stubs/ 目录内置放行），
-    # 默认行为足以让 Happy-Path 回放通过；用户按替身内 TODO 调整真实语义。
+    # v0.8.0：实例方法自动生成 self factory 替身骨架（blackbox_stubs/ 目录内置放行）。
     stub_record = None
     if has_self:
         stub_record = _ensure_self_stub(blackbox_paths.ROOT.resolve(), entry["name"])
-        entry["deps"] = {
-            "self": {
-                "kind": "factory",
-                "module": stub_record["module"],
-                "factory": "make_self",
-                "args": {},
-            }
+        entry.setdefault("deps", {})["self"] = {
+            "kind": "factory",
+            "module": stub_record["module"],
+            "factory": "make_self",
+            "args": {},
         }
-        manifest_guard.check()
-        _atomic_write_text(manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-
-    # v0.16.0：把匹配到的自定义类型 factory 接进 deps（与 self deps 合并）。
-    # 每个 factory 的全局引用名 = deps 键名 = 参数名，inputs 侧已填 {"$dep": 参数名}。
+    # v0.16.0：自定义类型工厂按参数名接进 deps（与 self / 继承的 deps 合并）。
     if matched_factories:
         deps = entry.setdefault("deps", {})
         for param_name, fac in matched_factories.items():
@@ -781,8 +812,40 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
                 "factory": fac["factory"],
                 "args": {},
             }
-        manifest_guard.check()
-        _atomic_write_text(manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+    # validate_manifest 会把 extends 变体解析成有效条目；写盘前恢复原始结构。
+    raw_entries = list(entries)
+    workbench.validate_manifest(data)
+    data["entries"] = raw_entries
+
+    # v0.17.5：覆盖已有 Case 属于破坏性操作——先备份，再回放验证；
+    # 草稿回放不通过就整体放弃，绝不让工作正常的 Case 被半成品替换。
+    backup = None
+    if replaced:
+        candidate = json.loads(json.dumps(data, ensure_ascii=False))
+        candidate_resolved = workbench.validate_manifest(
+            json.loads(json.dumps(candidate, ensure_ascii=False)))
+        cand_entry = next(
+            (e for e in candidate_resolved.get("entries") or []
+             if e.get("name") == entry["name"]), None)
+        failure = "修改后的清单里找不到目标入口"
+        if cand_entry is not None:
+            try:
+                with _zero_write_replay_config(harness, entry["name"]) as cfg:
+                    result = _replay_wb_entry(
+                        workbench, harness, candidate_resolved, cand_entry, cfg)
+                failure = None if result["passed"] else _wb_failure_text(result)
+            except Exception as exc:  # noqa: BLE001
+                failure = f"{type(exc).__name__}: {exc}"
+        if failure:
+            raise ValueError(
+                f"覆盖原 Case「{entry['name']}」失败：草稿回放不通过，"
+                f"原清单未改动。{failure}")
+        backup = _backup_path(manifest, "generate-case")
+        shutil.copy2(manifest, backup)
+
+    manifest_guard.check()
+    _atomic_write_text(manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
     warning_parts = []
     if has_self:
@@ -800,6 +863,10 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
             f"已识别自定义类型参数并复用现成 factory：{desc}；"
             f"inputs 已改为 $dep 引用，首跑即可拿到真实对象。"
         )
+    if replaced:
+        warning_parts.append(
+            "覆盖已通过回放验证，原清单已备份："
+            + str(backup) + "；原 Case 的 deps / expect / 非占位输入已保留。")
     warning = " ".join(warning_parts) if warning_parts else None
     return {
         "name": entry["name"],
@@ -812,6 +879,7 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
         "duplicate": False,
         "policy": policy,
         "replaced": replaced,
+        "backup": backup,
         "warning": warning,
     }
 

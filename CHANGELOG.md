@@ -8,6 +8,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.17.5] - 2026-12-06
+
+### Fixed
+- [破坏性覆盖] 「生成 Case → 覆盖原条目」此前直接把**未回放验证的草稿**写进清单，且不留备份：占位输入 `fixture-value`、`expect.return.equals=null` 会替换原有具体断言，`stub_imports:["state"]` 所需 `deps.state_fns → make_state_fns` 也会丢失，回放时在 `with acquire_local_lock(self.lock):` 抛 `TypeError: '_Stub' object does not support the context manager protocol`。现在覆盖前自动备份（`.bak-generate-case-*`）、继承原 Case 的 deps/断言/非占位输入，并先回放验证；验证不通过则整体放弃，原清单不变。按钮文案改为「覆盖原条目（备份+回放验证）」。 / Overwriting an existing entry no longer replaces a working case with an unverified draft: it now preserves critical deps/expectations, backs up the manifest, and rejects the overwrite if replay fails.
+
 ## [0.17.4] - 2026-12-05
 
 ### Fixed

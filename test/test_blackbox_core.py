@@ -1254,13 +1254,20 @@ class Version090Test(unittest.TestCase):
             self.assertFalse(variant["duplicate"])
             self.assertNotEqual(variant["name"], first["name"])
             self.assertEqual(variant["name"], first["name"] + "_2")
-            overwrite = bridge.cmd_blackbox_generate_case({
-                "root": str(root), "manifest": str(manifest),
-                "path": str(root / "service.py"), "symbol": "check",
-                "duplicate_policy": "overwrite",
-            })
+            # v0.17.5：覆盖会先回放验证草稿，这里只验证覆盖机制本身，
+            # 故把回放固定为通过；真实草稿不合格时会被拒绝且清单不变。
+            with mock.patch.object(bridge, "_zero_write_replay_config",
+                                   return_value=contextlib.nullcontext({})), \
+                 mock.patch.object(bridge, "_replay_wb_entry",
+                                   return_value={"passed": True}):
+                overwrite = bridge.cmd_blackbox_generate_case({
+                    "root": str(root), "manifest": str(manifest),
+                    "path": str(root / "service.py"), "symbol": "check",
+                    "duplicate_policy": "overwrite",
+                })
             self.assertTrue(overwrite["replaced"])
             self.assertEqual(overwrite["name"], first["name"])
+            self.assertTrue(Path(overwrite["backup"]).is_file())
             data = json.loads(manifest.read_text(encoding="utf-8"))
             self.assertEqual(len(data["entries"]), 2)
 
