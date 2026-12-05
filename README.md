@@ -119,6 +119,10 @@ This one-command script runs Python unittest, Node tests, compatibility verifica
 
 [MIT](LICENSE)
 
+### Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for the release plan (v0.2.0: AI generation closed loop; v0.3.0: Webview report, CI, marketplace).
+
 ---
 
 ## 中文说明
@@ -170,3 +174,7 @@ bash scripts/test.sh
 ### 许可证
 
 [MIT](LICENSE)
+
+### 路线图
+
+发布计划见 [ROADMAP.md](ROADMAP.md)（v0.2.0：AI 生成闭环；v0.3.0：报告面板、CI、应用市场）。
