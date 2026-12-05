@@ -29,6 +29,21 @@ class ThemeIcon {
 class TestMessage {
   constructor(message) { this.message = message; }
 }
+class Range {
+  constructor(startLine, startChar, endLine, endChar) {
+    this.start = { line: startLine, character: startChar };
+    this.end = { line: endLine, character: endChar };
+  }
+}
+class Location {
+  constructor(uri, range) { this.uri = uri; this.range = range; }
+}
+class Selection {
+  constructor(active) { this.anchor = active; this.active = active; }
+}
+class MarkdownString {
+  constructor(value) { this.value = value; }
+}
 const itemMap = new Map();
 const selectionListeners = [];
 const shownMessages = [];
@@ -66,6 +81,10 @@ const vscodeMock = {
   TreeItem,
   ThemeIcon,
   TestMessage,
+  Range,
+  Location,
+  Selection,
+  MarkdownString,
   Uri: {
     file: (fsPath) => ({ fsPath }),
     joinPath: (uri, ...parts) => ({ fsPath: path.join(uri.fsPath, ...parts) }),
@@ -89,7 +108,10 @@ const vscodeMock = {
       append: (text) => outputLines.push(text),
       replace() {}, clear() {}, show() {}, hide() {}, dispose() {},
     }),
-    createStatusBarItem: () => ({ text: '', tooltip: '', command: '', dispose() {} }),
+    createStatusBarItem: () => ({
+      text: '', tooltip: '', command: '', name: '',
+      show() {}, hide() {}, dispose() {},
+    }),
     createTreeView: () => ({ dispose() {} }),
     showInformationMessage: async (...args) => { shownMessages.push(args); return undefined; },
     showWarningMessage: async () => undefined,
@@ -111,6 +133,9 @@ const vscodeMock = {
     getCommands: async () => [...registered.keys()],
   },
   tests: { createTestController: () => testController },
+  languages: {
+    registerCodeLensProvider: () => ({ dispose() {} }),
+  },
 };
 
 const originalLoad = Module._load;

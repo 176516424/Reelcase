@@ -224,6 +224,51 @@ function latestRunDir(root, reportsDir = DEFAULT_CONFIG.reportsDir) {
   return runs.length ? runs[0].name : undefined;
 }
 
+// ------------------------------------------------------------------ editor UX
+/** 在 Python 源码里找 def/async def 的行号（1-based）；找不到返回 undefined。 */
+function findSymbolLine(sourceText, symbol) {
+  if (typeof sourceText !== 'string' || typeof symbol !== 'string' || !symbol) return undefined;
+  const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^\\s*(?:async\\s+)?def\\s+${escaped}\\s*\\(`);
+  const lines = sourceText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    if (re.test(lines[i])) return i + 1;
+  }
+  return undefined;
+}
+
+/**
+ * 报告 Webview 顶部横幅：列出失败条目并带 command: 跳源码链接。
+ * entries: [{name, path, symbol, status, detail}]（path 为绝对路径）。
+ */
+function buildReportBanner(entries) {
+  const failed = (entries || []).filter((e) => e && e.status === 'fail');
+  const total = (entries || []).length;
+  const head = `<b>Reelcase</b> · 本轮 ${total - failed.length}/${total} 通过`;
+  if (!failed.length) {
+    return `<div style="padding:6px 14px;background:#e6f4ea;border-bottom:1px solid #ccc;font-family:sans-serif;">${head} ✅</div>`;
+  }
+  const items = failed.map((e) => {
+    const label = e.symbol ? `${e.name} ← ${e.path}::${e.symbol}` : e.name;
+    let link = `<b>${label}</b>`;
+    if (e.path) {
+      const args = encodeURIComponent(JSON.stringify([e.path, e.line || 1]));
+      link = `<a href="command:blackbox.openSource?${args}">${label}</a>`;
+    }
+    const detail = e.detail ? ` · ${e.detail}` : '';
+    return `<li style="margin:2px 0;">${link}${detail}</li>`;
+  }).join('');
+  return `<div style="padding:6px 14px;background:#fdecea;border-bottom:1px solid #ccc;font-family:sans-serif;">`
+    + `${head} · 点击失败条目跳转源码：<ul style="margin:4px 0 0 16px;padding:0;">${items}</ul></div>`;
+}
+
+/** 把横幅插进报告 HTML（紧跟 <body> 开标签之后）；无 body 标签则原样返回。 */
+function injectReportBanner(html, banner) {
+  const match = /<body[^>]*>/i.exec(html);
+  if (!match) return html;
+  return html.slice(0, match.index + match[0].length) + banner + html.slice(match.index + match[0].length);
+}
+
 // ------------------------------------------------------------------- activation
 let vscode;
 
@@ -338,6 +383,26 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   let lastStatus;
   const lastReports = new Map();
   const entryData = new Map();
+  const lastRunStatus = new Map();   // entry.index -> 'pass' | 'fail'（本轮会话内）
+  const runEntriesByDir = new Map(); // runDir -> [{name,path,symbol,status,detail,line}]
+  let lastSummary;
+  const codeLensEmitter = new vscode.EventEmitter();
+
+  const normalizePath = (value) => {
+    const resolved = path.resolve(value);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+
+  /** entry -> 绝对路径 + symbol 行号；供跳转/CodeLens 共用。 */
+  const entrySource = (entry, text) => {
+    if (!entry || !entry.path || !entry.symbol) return undefined;
+    const abs = path.isAbsolute(entry.path) ? entry.path : path.join(root || '', entry.path);
+    const source = text !== undefined ? text : (() => {
+      try { return fs.readFileSync(abs, 'utf8'); } catch { return undefined; }
+    })();
+    const line = source !== undefined ? findSymbolLine(source, entry.symbol) : undefined;
+    return { abs, line };
+  };
 
   const setRunning = async (value) => {
     running = value;
@@ -368,8 +433,12 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     configSource = located.loaded.source;
     manifestPath = path.join(root, config.manifest);
     configureRedaction(root, config);
+    lastRunStatus.clear();
+    runEntriesByDir.clear();
+    lastSummary = undefined;
     output.appendLine(`Active workbench root: ${root}`);
     applyPrecheck();
+    codeLensEmitter.fire();
   };
 
   // -------------------------------------------------------- tree data providers
@@ -503,6 +572,65 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
   const bbCall = (cmd, extra = {}) => callBridge({ cmd, root, ...extra }, undefined, effectivePython());
 
+  // ------------------------------------------------------------ status bar
+  const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
+  statusBar.name = 'Reelcase';
+  statusBar.command = 'blackbox.runAll';
+  context.subscriptions.push(statusBar);
+  const updateStatusBar = () => {
+    const entries = (lastStatus && lastStatus.entries) || [];
+    const runnable = entries.filter((entry) => entry.runnable).length;
+    if (!root || !entries.length) {
+      statusBar.text = '$(beaker) Reelcase';
+      statusBar.tooltip = manifestPath || 'No workbench manifest found';
+      statusBar.show();
+      return;
+    }
+    const last = lastSummary ? ` · ${lastSummary.passed}/${lastSummary.total}` : '';
+    statusBar.text = `$(beaker) Reelcase ${runnable}/${entries.length}${last}`;
+    statusBar.tooltip = new vscode.MarkdownString(
+      `**Reelcase Workbench**\n\nManifest: \`${manifestPath}\`\n\n`
+      + `${runnable}/${entries.length} entries runnable`
+      + (lastSummary ? ` · last run: ${lastSummary.passed}/${lastSummary.total} passed` : ' · not run yet')
+      + '\n\nClick to run all entries.',
+    );
+    statusBar.show();
+  };
+
+  // -------------------------------------------------------------- code lens
+  const codeLensProvider = {
+    onDidChangeCodeLenses: codeLensEmitter.event,
+    provideCodeLenses(document) {
+      if (document.languageId !== 'python' || !root || !lastStatus || !lastStatus.manifest_ok) return [];
+      const docPath = normalizePath(document.uri.fsPath);
+      const lenses = [];
+      for (const entry of lastStatus.entries || []) {
+        if (!entry.runnable || !entry.path || !entry.symbol) continue;
+        const entryAbs = path.isAbsolute(entry.path) ? entry.path : path.join(root, entry.path);
+        if (normalizePath(entryAbs) !== docPath) continue;
+        const line = findSymbolLine(document.getText(), entry.symbol);
+        if (!line) continue;
+        const status = lastRunStatus.get(entry.index);
+        const mark = status === 'pass' ? '$(check)' : status === 'fail' ? '$(x)' : '$(play)';
+        const label = status === 'pass' ? 'passed' : status === 'fail' ? 'failed' : 'not run yet';
+        lenses.push({
+          range: new vscode.Range(line - 1, 0, line - 1, 0),
+          command: {
+            title: `${mark} Reelcase: replay ${entry.name}`,
+            command: 'blackbox.runEntryByIndex',
+            arguments: [entry.index],
+            tooltip: `Replay this blackbox case (last: ${label})`,
+          },
+        });
+      }
+      return lenses;
+    },
+  };
+  context.subscriptions.push(
+    vscode.languages.registerCodeLensProvider({ language: 'python' }, codeLensProvider),
+    codeLensEmitter,
+  );
+
   const refreshAll = async () => {
     void vscode.commands.executeCommand(
       'setContext', 'blackbox.hasManifest', Boolean(root && fs.existsSync(manifestPath)),
@@ -511,6 +639,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       refsProvider.setError('No workspace folder found');
       entriesProvider.setError('No workspace folder found');
       refreshTesting({ manifest_ok: false, entries: [] });
+      updateStatusBar();
       return;
     }
     try {
@@ -523,6 +652,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       refsProvider.update(status);
       entriesProvider.update(status);
       refreshTesting(status);
+      updateStatusBar();
+      codeLensEmitter.fire();
       output.appendLine(`Workbench loaded: ${(status.entries || []).length} entries, ${(status.refs || []).length} refs from ${manifestPath}`);
       if (!status.manifest_ok) {
         output.appendLine('Manifest validation failed; test tree and reference status may be incomplete.');
@@ -533,6 +664,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       refsProvider.setError(message);
       entriesProvider.setError(message);
       refreshTesting({ manifest_ok: false, entries: [] });
+      updateStatusBar();
       output.appendLine(`[ERROR] ${message}`);
     }
   };
@@ -564,11 +696,16 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       void vscode.window.showWarningMessage(`Report not found: ${htmlPath}`);
       return false;
     }
+    let html = fs.readFileSync(htmlPath, 'utf8');
+    const runEntries = runEntriesByDir.get(runDir);
+    if (runEntries && runEntries.length) {
+      html = injectReportBanner(html, buildReportBanner(runEntries));
+    }
     const panel = vscode.window.createWebviewPanel(
       'blackboxReport', `Report · ${runDir}`, vscode.ViewColumn.One,
-      { enableScripts: false, localResourceRoots: [] },
+      { enableScripts: false, enableCommandUris: true, localResourceRoots: [] },
     );
-    panel.webview.html = fs.readFileSync(htmlPath, 'utf8');
+    panel.webview.html = html;
     return true;
   };
 
@@ -652,24 +789,50 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       } else {
         runnable.forEach((item) => run.started(item));
         outcome = await runEntries(wholeManifest ? undefined : runnable, request, token);
+        const runEntryInfo = [];
         outcome.results.forEach((result, index) => {
           const item = runnable[index];
           if (!item) return;
           const entry = entryData.get(item);
           if (entry && result.runDir) lastReports.set(entry.index, result.runDir);
+          if (entry) {
+            const info = { name: result.name || entry.name || `entry_${entry.index + 1}`, path: undefined, symbol: entry.symbol, status: result.status, detail: undefined };
+            if (entry.path) {
+              const src = entrySource(entry);
+              info.path = src ? src.abs : undefined;
+              info.line = src ? src.line : undefined;
+            }
+            const failedCheck = (result.checks || []).find((check) => check.status === 'fail');
+            info.detail = failedCheck ? `${failedCheck.name}: ${failedCheck.detail}` : result.reason;
+            runEntryInfo.push(info);
+          }
+          lastRunStatus.set(entry.index, result.status);
           if (result.status === 'pass') {
             run.passed(item);
             return;
           }
           const failed = result.checks.find((check) => check.status === 'fail');
           const detail = failed ? `${failed.name}: ${failed.detail}` : (result.reason || `exit code ${outcome.code}`);
-          run.failed(item, new vscode.TestMessage(detail));
+          const message = new vscode.TestMessage(detail);
+          // 失败原因挂上源码位置：Testing 树点击失败项直接跳到 def 行。
+          const src = entry ? entrySource(entry) : undefined;
+          if (src && src.line && item.uri) {
+            message.location = new vscode.Location(
+              item.uri, new vscode.Range(src.line - 1, 0, src.line - 1, 0),
+            );
+          }
+          run.failed(item, message);
         });
+        for (const result of outcome.results) {
+          if (result.runDir) runEntriesByDir.set(result.runDir, runEntryInfo);
+        }
+        if (outcome.summary) lastSummary = outcome.summary;
         if (outcome.results.length < runnable.length) {
           const missing = `Workbench output is missing ${runnable.length - outcome.results.length} entry result(s)`;
           output.appendLine(`[ERROR] ${missing}`);
           runnable.slice(outcome.results.length).forEach((item) => run.errored(item, new vscode.TestMessage(missing)));
         }
+        codeLensEmitter.fire();
         await refreshAll();
       }
     } catch (error) {
@@ -873,6 +1036,19 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     vscode.commands.registerCommand('blackbox.refresh', async () => {
       await refreshAll();
     }),
+
+    vscode.commands.registerCommand('blackbox.openSource', async (fsPath, line) => {
+      if (typeof fsPath !== 'string' || !fs.existsSync(fsPath)) {
+        void vscode.window.showWarningMessage(`Source not found: ${fsPath}`);
+        return;
+      }
+      const document = await vscode.workspace.openTextDocument(vscode.Uri.file(fsPath));
+      const editor = await vscode.window.showTextDocument(document, { preview: true });
+      const lineIndex = Math.max(0, (typeof line === 'number' ? line : 1) - 1);
+      const range = document.lineAt(Math.min(lineIndex, document.lineCount - 1)).range;
+      editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+      editor.selection = new vscode.Selection(range.start, range.end);
+    }),
   );
 
   for (const fileName of [config.manifest, config.refs]) {
@@ -906,6 +1082,9 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     redactOutput,
     loadConfig,
     resolveRunDir,
+    lastRunStatus,
+    lastSummaryRef: () => lastSummary,
+    runEntriesByDirRef: () => runEntriesByDir,
   };
 }
 
@@ -920,5 +1099,8 @@ module.exports = {
   resolveRunDir,
   listRunDirs,
   findRoot,
+  findSymbolLine,
+  buildReportBanner,
+  injectReportBanner,
   activateBlackbox,
 };

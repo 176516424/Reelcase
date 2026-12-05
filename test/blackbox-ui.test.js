@@ -88,3 +88,48 @@ test('.blackboxrc.python 显式设置即使等于默认值也必须保留', () =
   assert.equal(loaded.explicit.python, true);
   assert.equal(ui.loadConfig(tempDir()).explicit.python, false);
 });
+
+test('findSymbolLine 定位 def/async def 行号，正则元字符安全', () => {
+  const source = [
+    'import re',
+    '',
+    'class Holder:',
+    '    def method(self):',
+    '        pass',
+    '',
+    'def plain(name):',
+    '    return name',
+    '',
+    'async def fetch(url):',
+    '    return url',
+  ].join('\n');
+  assert.equal(ui.findSymbolLine(source, 'plain'), 7);
+  assert.equal(ui.findSymbolLine(source, 'fetch'), 10);
+  assert.equal(ui.findSymbolLine(source, 'method'), 4); // 允许任意缩进的 def（类方法也可被覆盖）
+  assert.equal(ui.findSymbolLine(source, 'missing'), undefined);
+  assert.equal(ui.findSymbolLine(source, 'plain('), undefined);
+  assert.equal(ui.findSymbolLine('', 'x'), undefined);
+  assert.equal(ui.findSymbolLine(undefined, 'x'), undefined);
+});
+
+test('buildReportBanner：失败条目带 command 跳源码链接，全过时为绿色横幅', () => {
+  const banner = ui.buildReportBanner([
+    { name: 'ok_case', path: 'C:/p/a.py', symbol: 'fn_ok', status: 'pass' },
+    { name: 'bad_case', path: 'C:/p/b.py', symbol: 'fn_bad', status: 'fail', detail: 'return: 实际 1 != 期望 2', line: 12 },
+  ]);
+  assert.match(banner, /1\/2 通过/);
+  assert.match(banner, /command:blackbox\.openSource\?/);
+  assert.ok(banner.includes('C:/p/b.py'));
+  assert.match(banner, /12/);
+  assert.match(banner, /fn_bad/);
+  const allPass = ui.buildReportBanner([{ name: 'ok', path: 'C:/p/a.py', symbol: 'a', status: 'pass' }]);
+  assert.match(allPass, /1\/1 通过/);
+  assert.doesNotMatch(allPass, /command:/);
+});
+
+test('injectReportBanner 插入 body 开标签后；无 body 原样返回', () => {
+  const html = '<html><body class="x"><h1>report</h1></body></html>';
+  const out = ui.injectReportBanner(html, '<div>BANNER</div>');
+  assert.match(out, /^<html><body class="x"><div>BANNER<\/div><h1>/);
+  assert.equal(ui.injectReportBanner('<html>no-body</html>', '<div>B</div>'), '<html>no-body</html>');
+});

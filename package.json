@@ -112,6 +112,11 @@
         "title": "Generate Workbench with AI (当前项目)",
         "category": "Blackbox",
         "icon": "$(sparkle)"
+      },
+      {
+        "command": "blackbox.openSource",
+        "title": "Open Source at Line",
+        "category": "Blackbox"
       }
     ],
     "menus": {
@@ -185,6 +190,10 @@
         },
         {
           "command": "blackbox.generateWorkbench"
+        },
+        {
+          "command": "blackbox.openSource",
+          "when": "false"
         }
     ],
     "editor/title": [
