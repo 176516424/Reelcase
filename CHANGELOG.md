@@ -8,6 +8,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.17.3] - 2026-12-05
+
+### Fixed
+- [根因] 「按报错重新生成 Case」点了没变化：`cmd_blackbox_edit_case` 只校验 `instruction` 却从未注入 AI prompt，导致"自定义类型必须 `$dep` 引用 `make_*` factory"等规则 AI 收不到，3 轮回放全失败后自动回滚、清单保持原样。现在指令与 stub 工厂清单（`blackbox_stubs/*.py` 的 `make_*`）一并注入 prompt。 / Fixed regeneration silently reverting: the edit instruction was validated but never sent to the AI; it is now injected along with the available stub factory list.
+
 ## [0.17.2] - 2026-12-05
 
 ### Fixed

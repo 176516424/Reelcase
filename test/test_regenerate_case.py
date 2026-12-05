@@ -107,9 +107,18 @@ class RegenerateCaseTest(unittest.TestCase):
         self.assertEqual(captured["rounds"], 3)
 
     def test_edit_case_prompt_carries_error_context(self):
-        """让 editCase 的 AI 调用停在解析阶段，捕获真实 user prompt。"""
+        """让 editCase 的 AI 调用停在解析阶段，捕获真实 user prompt。
+
+        v0.17.3 回归：instruction 与 stub factory 清单必须真正注入 prompt，
+        否则「按报错重新生成」的规则 AI 收不到，3 轮失败后回滚，用户看到"还是一样"。
+        """
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            stub_dir = root / "blackbox_stubs"
+            stub_dir.mkdir()
+            (stub_dir / "self_x.py").write_text(
+                "def make_release(args):\n    return object()\n", encoding="utf-8")
+            paths.set_root(root)  # _scan_stub_factories 读的是全局 blackbox root
             manifest = root / "workbench.json"
             manifest.write_text(json.dumps({
                 "entries": [{"name": "x", "path": "x.py", "kind": "ast_function",
@@ -141,6 +150,12 @@ class RegenerateCaseTest(unittest.TestCase):
             user_prompt = captured["messages"][1]["content"]
             self.assertIn("desired_digest", user_prompt)
             self.assertIn("本次回放的真实报错", user_prompt)
+            # v0.17.3：这两条是上次"重生成还是一样"的直接根因，必须锁死。
+            self.assertIn("本次修改指令（必须严格遵守）", user_prompt)
+            self.assertIn("按报错重新生成", user_prompt)
+            self.assertIn("make_release", user_prompt)
+            self.assertIn("blackbox_stubs/self_x.py", user_prompt)
+            self.assertIn("$dep", user_prompt)
 
 
 if __name__ == "__main__":
