@@ -6,7 +6,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ## [Unreleased]
 
 ### Planned
-- v0.5.0 (candidate): pytest plugin, PyPI package, old-vs-new diff replay.
+- v0.5.0 (candidate): pytest plugin, old-vs-new diff replay.
+
+### Won't do (decision 2026-12-05)
+- Online store publishing of any kind: VS Code Marketplace, Open VSX, PyPI. Distribution stays manual VSIX + GitHub Releases; CLI usage stays git-clone / bundled with the VSIX.
 
 ## [0.4.0] - 2026-12-05
 
