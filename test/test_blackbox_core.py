@@ -385,6 +385,225 @@ class CaseDriftTest(unittest.TestCase):
         self.assertIn("Reelcase: 配置 AI 后端", msg)
         self.assertIn("reelcase.ai.baseUrl", msg)
 
+    def test_heal_stub_rewrites_broken_stub(self):
+        """v0.11.0 Mock 层自愈：坏桩回放失败 → AI 重写桩 → 备份原桩 → 重放通过。"""
+        import json
+
+        import bridge
+        from reelcase import aiconfig
+
+        broken_stub = (
+            "class _Stub:\n"
+            "    def __init__(self):\n"
+            "        self.client = self\n"
+            "    def fetch(self):\n"
+            "        return 'oops'\n"
+            "\n"
+            "def make_self(args):\n"
+            "    return _Stub()\n"
+        )
+        good_stub = (
+            "class _Stub:\n"
+            "    def __init__(self):\n"
+            "        self.client = self\n"
+            "    def fetch(self):\n"
+            "        return {'name': 'ok'}\n"
+            "\n"
+            "def make_self(args):\n"
+            "    return _Stub()\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text(
+                "class Client:\n"
+                "    def load_name(self):\n"
+                "        return self.client.fetch()['name']\n",
+                encoding="utf-8",
+            )
+            stub_dir = root / "blackbox_stubs"
+            stub_dir.mkdir()
+            stub_path = stub_dir / "self_t1.py"
+            stub_path.write_text(broken_stub, encoding="utf-8")
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "heal-stub-wb",
+                "refs": [],
+                "entries": [{
+                    "name": "t1", "path": "app.py", "kind": "ast_function",
+                    "symbol": "load_name", "inputs": {},
+                    "expect": {"logs_none": ["Traceback"]},
+                    "deps": {"self": {
+                        "kind": "factory",
+                        "module": "blackbox_stubs/self_t1.py",
+                        "factory": "make_self", "args": {},
+                    }},
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            profile = aiconfig.AIProfile(
+                name="test", base_url="http://stub.invalid", model="stub-model")
+            cfg = mock.Mock()
+            cfg.active_profile.return_value = profile
+            with mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg), \
+                    mock.patch.object(aiconfig, "chat", return_value=good_stub):
+                result = bridge.cmd_blackbox_heal_stub({
+                    "root": tmp, "manifest": str(manifest), "name": "t1",
+                })
+            self.assertTrue(result["passed"], result["final_error"])
+            self.assertGreaterEqual(result["rounds_used"], 1)
+            self.assertTrue(stub_path.read_text(encoding="utf-8").strip().startswith("class _Stub"))
+            self.assertIn("fetch", stub_path.read_text(encoding="utf-8"))
+            self.assertTrue(result["backup"] and Path(result["backup"]).is_file())
+            self.assertIn("'oops'", Path(result["backup"]).read_text(encoding="utf-8"))
+
+    def test_heal_stub_requires_factory_stub(self):
+        """没有 deps.self.factory 的 Case 不适用桩自愈，报错可操作。"""
+        import bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "wb", "refs": [],
+                "entries": [{
+                    "name": "plain", "path": "calc.py", "kind": "ast_function",
+                    "symbol": "add", "inputs": {"a": 1, "b": 2},
+                }],
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                bridge.cmd_blackbox_heal_stub({
+                    "root": tmp, "manifest": str(manifest), "name": "plain",
+                })
+            self.assertIn("没有 self 替身桩", str(ctx.exception))
+
+    def test_drift_analyze_returns_ai_verdicts(self):
+        """v0.11.0 漂移智能分析：drifted 条目交 AI 判行为是否变更并给建议动作。"""
+        import json
+
+        import bridge
+        from reelcase import aiconfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b + 1\n",
+                encoding="utf-8",
+            )
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "wb", "refs": [],
+                "entries": [{
+                    "name": "t1", "path": "calc.py", "kind": "ast_function",
+                    "symbol": "add", "inputs": {"a": 1, "b": 2},
+                    "source_sha256": "a" * 64,
+                }],
+            }), encoding="utf-8")
+            profile = aiconfig.AIProfile(
+                name="test", base_url="http://stub.invalid", model="stub-model")
+            cfg = mock.Mock()
+            cfg.active_profile.return_value = profile
+            chat_reply = json.dumps({"analyses": [{
+                "name": "t1", "verdict": "behavior-changed",
+                "reason": "加法多加了 1，返回值断言会失败", "action": "regenerate",
+            }]})
+            with mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg), \
+                    mock.patch.object(aiconfig, "chat", return_value=chat_reply):
+                result = bridge.cmd_blackbox_drift_analyze({
+                    "root": tmp, "manifest": str(manifest),
+                })
+            self.assertEqual(result["drifted"], ["t1"])
+            self.assertEqual(result["analyses"][0]["verdict"], "behavior-changed")
+            self.assertEqual(result["analyses"][0]["action"], "regenerate")
+            self.assertIn("regenerate 1 条", result["summary"])
+
+    def test_drift_analyze_no_drift_short_circuits(self):
+        """没有漂移时不调 AI，直接给出无需分析的结论。"""
+        import bridge
+        from reelcase import aiconfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n",
+                encoding="utf-8",
+            )
+            from reelcase.blackbox import workbench as wb
+            entry_sha = wb._sha256(root / "calc.py")
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": wb.SCHEMA_VERSION,
+                "name": "wb", "refs": [],
+                "entries": [{
+                    "name": "t1", "path": "calc.py", "kind": "ast_function",
+                    "symbol": "add", "inputs": {"a": 1, "b": 2},
+                    "source_sha256": entry_sha,
+                }],
+            }), encoding="utf-8")
+            with mock.patch.object(aiconfig, "chat") as chat_mock:
+                result = bridge.cmd_blackbox_drift_analyze({
+                    "root": tmp, "manifest": str(manifest),
+                })
+            chat_mock.assert_not_called()
+            self.assertEqual(result["analyses"], [])
+            self.assertIn("无需分析", result["summary"])
+
+    def test_triage_failures_returns_categorized_advice(self):
+        """v0.11.0 失败一键分诊：失败明细交 AI 归类根因并给建议动作。"""
+        import json
+
+        import bridge
+        from reelcase import aiconfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n",
+                encoding="utf-8",
+            )
+            profile = aiconfig.AIProfile(
+                name="test", base_url="http://stub.invalid", model="stub-model")
+            cfg = mock.Mock()
+            cfg.active_profile.return_value = profile
+            chat_reply = json.dumps({
+                "summary": "两条失败都属替身语义问题，建议先跑桩自愈。",
+                "per_case": [
+                    {"name": "t1", "category": "stub", "cause": "make_self 返回类型不对",
+                     "suggested_action": "用桩自愈（AI Heal Case Stub）修 make_self 后重放"},
+                    {"name": "t2", "category": "input", "cause": "输入含 None 但源码不受理",
+                     "suggested_action": "重生成 Case 输入"},
+                ],
+            })
+            with mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg), \
+                    mock.patch.object(aiconfig, "chat", return_value=chat_reply):
+                result = bridge.cmd_blackbox_triage_failures({
+                    "root": tmp,
+                    "failures": [
+                        {"name": "t1", "path": "calc.py", "symbol": "add",
+                         "detail": "TypeError: unsupported operand"},
+                        {"name": "t2", "path": "calc.py", "symbol": "add",
+                         "detail": "assert 3 == 5"},
+                    ],
+                })
+            self.assertEqual(result["count"], 2)
+            self.assertEqual(result["per_case"][0]["category"], "stub")
+            self.assertIn("桩自愈", result["per_case"][0]["suggested_action"])
+
+    def test_triage_failures_requires_failure_details(self):
+        """没有失败明细时报错可操作。"""
+        import bridge
+
+        with self.assertRaises(ValueError) as ctx:
+            bridge.cmd_blackbox_triage_failures({"failures": []})
+        self.assertIn("failures", str(ctx.exception))
+
+    def test_ai_heal_drift_triage_registered_in_handlers(self):
+        """回归：三个 v0.11.0 AI 命令必须注册进 HANDLERS。"""
+        import bridge  # noqa: PLC0415
+        self.assertIn("blackbox_heal_stub", bridge.HANDLERS)
+        self.assertIn("blackbox_drift_analyze", bridge.HANDLERS)
+        self.assertIn("blackbox_triage_failures", bridge.HANDLERS)
+
     def test_manifest_accepts_source_sha256_and_stub_imports(self):
         data = {
             "schema_version": workbench.SCHEMA_VERSION, "name": "wb",

@@ -124,12 +124,27 @@ remaining two require real time-arithmetic semantics in the stub (by design).
 真实 GLB 项目验证：12/14 通过（含五个类方法）；其余两条需在替身中补真实时间
 算术语义（设计如此）。
 
-## v0.10.0 (planned) / 计划中
+## v0.11.0 — Shipped ✅ (2026-12-05)
 
-- Stub healing: on TypeError/AttributeError during replay, feed the real error back to the AI to rewrite `make_self` semantics (reuses the v0.2.0 heal loop; three-layer self-healing — case, assertion, mock). / 桩自愈：回放报 TypeError/AttributeError 时把真实报错回喂 AI 重写 `make_self` 语义（复用 v0.2.0 自愈闭环；形成 Case/断言/Mock 三层自愈）。
-- Re-bless command (`Blackbox: Approve Current Output`): set the actual return value as the expectation (ApprovalTests style) for derived assertions. / re-bless 命令：把本次实际返回值设为期望（ApprovalTests 模式），派生断言不再手动同步。
+**Status: shipped (mock-layer self-healing, AI drift analysis, AI failure triage).**
+**状态：已发布（桩自愈、漂移智能分析、失败一键分诊）。**
+
+| # | Item / 条目 | Detail / 说明 |
+|---|---|---|
+| 1 | Stub healing / 桩自愈 ✅ | On stub-semantics failures the real error + target source + current stub are fed back to the AI to rewrite `deps.self.factory` stub file (backup + replay each round). Three-layer self-healing complete: case / assertion / mock. / 回放报桩语义错误时把真实报错+目标源码+当前桩回喂 AI 重写替身文件（备份+逐轮重放）；三层自愈闭环（Case/断言/Mock）补齐。 |
+| 2 | AI drift analysis / 漂移智能分析 ✅ | For drifted cases the AI verdicts behavior-changed/same/uncertain with a suggested action (regenerate/resync/re-record/review). / 对 drifted Case，AI 判定行为是否真变更并给建议动作。 |
+| 3 | AI failure triage / 失败一键分诊 ✅ | Failed replay results are categorized (env/input/stub/assertion/code-bug/timeout/other) with actionable suggestions. / 回放失败项 AI 归类根因并给可执行建议；Run All 结束通知一键触发。 |
+
+## v0.10.0 — Shipped ✅ (2026-12-05)
+
+AI quick-start settings in the plugin configuration page: `reelcase.ai.baseUrl/model/apiKey/plannerModel` as an out-of-the-box channel; config-panel profiles still win, settings only as fallback (bridge `_require_ai_profile`).
+
+插件设置页 AI 快速通道：`reelcase.ai.*` 四项填好即用；配置面板配置档优先，设置仅兜底。
 
 ## Backlog (unscheduled) / 远期待定
+
+- Re-bless command (`Blackbox: Approve Current Output`): set the actual return value as the expectation (ApprovalTests style) for derived assertions. / re-bless 命令：把本次实际返回值设为期望（ApprovalTests 模式），派生断言不再手动同步。
+- Natural-language case editing: chat-driven `deps`/`extends` edits ("把 clock 返回改成 2026-01-01"、"加一个超时变体"). / 自然语言改 Case：聊天式编辑 deps/生成 extends 变体。
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。
 - Configurable isolation backends beyond subprocess/net-guard. / 除子进程与 net_guard 外的更多隔离后端。

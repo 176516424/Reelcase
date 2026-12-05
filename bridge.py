@@ -1484,6 +1484,289 @@ def cmd_blackbox_coverage(req: dict) -> dict:
     )
 
 
+# ---------------- AI 深度联动（v0.11.0）----------------
+
+def _wb_symbol_source(root: Path, entry: dict, limit: int = 1800) -> str:
+    """抽取 entry 目标符号的源码片段；类方法带出所在类（AI 修桩/分诊都需要上下文）。"""
+    src_path = Path(entry.get("path") or "")
+    if not src_path.is_absolute():
+        src_path = root / src_path
+    try:
+        text = src_path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(text, filename=str(src_path))
+    except (OSError, SyntaxError, ValueError):
+        return ""
+    symbol = entry.get("symbol") or ""
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == symbol:
+            return (ast.get_source_segment(text, node) or "")[:limit]
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name == symbol:
+                    return (ast.get_source_segment(text, node) or "")[:limit]
+    return ""
+
+
+def _resolve_manifest(req: dict) -> Path:
+    manifest = Path(req.get("manifest") or "workbench.json")
+    if not manifest.is_absolute():
+        manifest = blackbox_paths.ROOT / manifest
+    if not manifest.is_file():
+        raise ValueError(f"工作台清单不存在：{manifest}")
+    return manifest
+
+
+def cmd_blackbox_heal_stub(req: dict) -> dict:
+    """Mock 层自愈（v0.11.0）：回放报 TypeError/AttributeError 时，把真实报错
+    连同目标源码回喂 AI 重写 self 替身桩（deps.self.factory），备份原桩后重放，
+    直到通过或用完轮数。三层自愈闭环的第三层（Case/断言/Mock）。
+    """
+    _, harness, workbench = _bb_context(req)
+    manifest = _resolve_manifest(req)
+    name = str(req.get("name") or "")
+    if not name:
+        raise ValueError("缺少 name（要修复的 Case 名）")
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    try:
+        resolved = workbench.validate_manifest(
+            json.loads(json.dumps(raw, ensure_ascii=False)))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"清单校验失败：{exc}") from exc
+    entry = next(
+        (e for e in resolved.get("entries") or [] if e.get("name") == name), None)
+    if entry is None:
+        raise ValueError(f"清单中没有 Case「{name}」")
+    deps_self = (entry.get("deps") or {}).get("self") or {}
+    module = str(deps_self.get("module") or "")
+    if not module:
+        raise ValueError(
+            f"Case「{name}」没有 self 替身桩（deps.self.factory），桩自愈不适用；"
+            "只回放失败请先用生成自愈，Mock 语义问题手工改桩。")
+    root = Path(blackbox_paths.ROOT).resolve()
+    stub_path = Path(module) if Path(module).is_absolute() else root / module
+    if not stub_path.is_file():
+        raise ValueError(f"替身桩文件不存在：{stub_path}")
+    factory = str(deps_self.get("factory") or "make_self")
+    rounds = max(0, min(int(req.get("rounds", 2) or 2), 5))
+    profile = _require_ai_profile(aiconfig.AIConfig.load(), req)
+
+    attempts = []
+    backup = None
+    passed = False
+    final_error = None
+    for attempt in range(rounds + 1):
+        try:
+            result = _replay_wb_entry(workbench, harness, resolved, entry)
+        except Exception as exc:  # noqa: BLE001
+            error = f"{type(exc).__name__}: {exc}"
+        else:
+            if result["passed"]:
+                passed = True
+                final_error = None
+                break
+            error = _wb_failure_text(result)
+        attempts.append({"round": attempt + 1, "error": error})
+        final_error = error
+        if attempt >= rounds:  # 最后一轮失败不再调 AI
+            break
+        stub_source = stub_path.read_text(encoding="utf-8", errors="replace")
+        fix_prompt = (
+            "你是 Reelcase 替身桩修复器。回放一个 ast_function Case 时，其 self 替身"
+            "（deps.self.factory）语义不对导致失败。请重写完整的替身 Python 文件。\n"
+            "严格规则：\n"
+            "1. 返回整个文件的完整 Python 源码，不要解释、不要 Markdown 围栏。\n"
+            f"2. 必须保留 factory 函数 def {factory}(args)（args 是清单里的 JSON 声明，"
+            "可为空字典）。\n"
+            "3. 只改替身的语义（属性、方法返回值、时间等），不要改目标函数源码与断言。\n"
+            "4. 让回放通过失败明细里指出的问题；保持零第三方依赖。\n\n"
+            f"目标函数源码：\n{_wb_symbol_source(root, entry) or '(抽取失败)'}\n\n"
+            f"当前替身文件：\n{stub_source}\n\n"
+            f"Case 定义（inputs/expect/deps）：\n"
+            + json.dumps({k: entry.get(k) for k in ("inputs", "expect", "deps")},
+                         ensure_ascii=False, indent=1)
+            + "\n\n失败明细：\n" + (error or "")
+        )
+        try:
+            reply = aiconfig.chat(
+                profile,
+                [
+                    {"role": "system", "content": "你是 Reelcase 桩修复器，只输出 Python 源码。"},
+                    {"role": "user", "content": fix_prompt},
+                ],
+                stage="generator",
+                temperature=0.1,
+                max_tokens=4096,
+            )
+            new_source = aiconfig.strip_code_fence(reply)
+            compile(new_source, str(stub_path), "exec")  # 语法自检
+            if f"def {factory}" not in new_source:
+                raise ValueError(f"返回源码缺少 factory 函数 def {factory}")
+        except Exception as exc:  # noqa: BLE001
+            attempts.append({"round": attempt + 1, "error": f"AI 重写桩失败：{exc}"})
+            break
+        if backup is None:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup = f"{stub_path}.bak-{stamp}"
+            shutil.copy2(stub_path, backup)
+        stub_path.write_text(
+            new_source if new_source.endswith("\n") else new_source + "\n",
+            encoding="utf-8")
+
+    return {
+        "name": name,
+        "passed": passed,
+        "rounds_used": len(attempts),
+        "attempts": attempts,
+        "stub_path": str(stub_path),
+        "backup": backup,
+        "final_error": final_error,
+    }
+
+
+def cmd_blackbox_drift_analyze(req: dict) -> dict:
+    """AI 漂移智能分析（v0.11.0）：对 drifted 状态的 Case，让 AI 对比源码变更与
+    录制时的输入/断言，判断行为是否真的变了（behavior-changed/same/uncertain），
+    并给出建议动作（regenerate/resync/re-record/review）。resync 一键在已有命令里。
+    """
+    drift = cmd_blackbox_case_drift(
+        {k: req[k] for k in ("root", "manifest") if k in req})
+    drifted = [i for i in drift["entries"] if i["status"] == "drifted"]
+    result = {
+        "manifest": drift["manifest"],
+        "drifted": [i["name"] for i in drifted],
+        "analyses": [],
+        "summary": "",
+    }
+    if not drifted:
+        result["summary"] = "没有 drifted 状态的 Case，无需分析。"
+        return result
+    _, _, workbench = _bb_context(req)
+    manifest = Path(drift["manifest"])
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    try:
+        refs = workbench.effective_refs(workbench.validate_manifest(raw))
+    except Exception:  # noqa: BLE001 - 与漂移分类同口径，未过校验也能分析
+        refs = []
+    root = Path(blackbox_paths.ROOT).resolve()
+    by_name = {}
+    for entry in raw.get("entries") or []:
+        if isinstance(entry, dict) and entry.get("name"):
+            by_name[entry["name"]] = entry
+    items = []
+    for item in drifted:
+        entry = by_name.get(item["name"], {})
+        src = Path(item["path"])
+        source = _wb_symbol_source(root, entry)
+        if not source and src.is_file():
+            source = src.read_text(encoding="utf-8", errors="replace")[:1200]
+        items.append({
+            "name": item["name"], "file": item["path"],
+            "symbol": entry.get("symbol"),
+            "source": source,
+            "inputs": entry.get("inputs"),
+            "expect": entry.get("expect"),
+            "deps": entry.get("deps"),
+        })
+    profile = _require_ai_profile(aiconfig.AIConfig.load(), req)
+    prompt = (
+        "你是 Reelcase 漂移分析器。每个 Case 登记了源码 SHA256 基线，现在源码变了"
+        "（drifted）。请根据当前源码与 Case 的输入/断言/替身声明，判断回放行为是否"
+        "会因此改变。\n"
+        "verdict 必须取：behavior-changed（行为确实变了）/ behavior-same（只是注释、"
+        "命名或实现细节变化，行为不变）/ uncertain。\n"
+        "action 必须取：regenerate（重新生成 Case）/ resync（仅重登记基线）/ "
+        "re-record（重新录制真实调用）/ review（需要人工看）。\n"
+        "reason 用一句中文说明依据。只返回 JSON：\n"
+        "{\"analyses\":[{\"name\":\"...\",\"verdict\":\"...\",\"reason\":\"...\","
+        "\"action\":\"...\"}]}\n\n"
+        "漂移 Case（JSON）：\n" + json.dumps(items, ensure_ascii=False, indent=1)
+    )
+    reply = aiconfig.chat(
+        profile,
+        [
+            {"role": "system", "content": "你是 Reelcase 漂移分析器，只输出 JSON。"},
+            {"role": "user", "content": prompt},
+        ],
+        stage="planner",
+        temperature=0.1,
+        max_tokens=4096,
+        response_format={"type": "json_object"},
+    )
+    payload = aiconfig.extract_json(reply)
+    analyses = payload.get("analyses") if isinstance(payload, dict) else None
+    if not isinstance(analyses, list) or not analyses:
+        raise ValueError(f"AI 没有返回可用的分析结果：{reply[:200]}")
+    result["analyses"] = [a for a in analyses if isinstance(a, dict)]
+    counts: dict = {}
+    for a in result["analyses"]:
+        counts[a.get("action") or "?"] = counts.get(a.get("action") or "?", 0) + 1
+    result["summary"] = "；".join(f"{k} {v} 条" for k, v in counts.items())
+    return result
+
+
+def cmd_blackbox_triage_failures(req: dict) -> dict:
+    """失败一键分诊（v0.11.0）：把最近一次回放的失败 Case 交 AI 归类根因
+    （env/input/stub/assertion/code-bug/timeout/other）并给可执行建议。
+    """
+    failures = req.get("failures")
+    if not isinstance(failures, list) or not failures:
+        raise ValueError("缺少 failures（最近一次回放的失败明细，含 name/detail）")
+    root = Path(blackbox_paths.ROOT).resolve()
+    items = []
+    for item in failures:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        probe = {
+            "name": str(item["name"]),
+            "path": str(item.get("path") or ""),
+            "symbol": item.get("symbol"),
+        }
+        source = _wb_symbol_source(root, probe) if probe["path"] else ""
+        items.append({
+            "name": probe["name"],
+            "file": probe["path"],
+            "symbol": probe["symbol"],
+            "source": source[:1500],
+            "detail": str(item.get("detail") or "")[:1200],
+        })
+    if not items:
+        raise ValueError("failures 里没有可分诊的条目（每条需要 name 字段）")
+    profile = _require_ai_profile(aiconfig.AIConfig.load(), req)
+    prompt = (
+        "你是 Reelcase 回放失败分诊器。对每个失败 Case 归类根因并给建议动作。\n"
+        "category 必须取：env（环境/依赖缺失）/ input（输入不真实或越界）/ "
+        "stub（替身语义不对）/ assertion（断言过严或过期）/ code-bug（源码真有问题）/ "
+        "timeout（超时）/ other。\n"
+        "cause 一句中文说明根因；suggested_action 给可执行建议（如：重录真实调用 / "
+        "重生成 Case / 用桩自愈修 make_self / 放宽或更新断言 / 提交缺陷）。\n"
+        "只返回 JSON：{\"summary\":\"一段总体结论（中文）\",\"per_case\":"
+        "[{\"name\":\"...\",\"category\":\"...\",\"cause\":\"...\","
+        "\"suggested_action\":\"...\"}]}\n\n"
+        "失败明细（JSON）：\n" + json.dumps(items, ensure_ascii=False, indent=1)
+    )
+    reply = aiconfig.chat(
+        profile,
+        [
+            {"role": "system", "content": "你是 Reelcase 分诊器，只输出 JSON。"},
+            {"role": "user", "content": prompt},
+        ],
+        stage="triage",
+        temperature=0.1,
+        max_tokens=4096,
+        response_format={"type": "json_object"},
+    )
+    payload = aiconfig.extract_json(reply)
+    per_case = payload.get("per_case") if isinstance(payload, dict) else None
+    if not isinstance(per_case, list) or not per_case:
+        raise ValueError(f"AI 没有返回可用的分诊结果：{reply[:200]}")
+    return {
+        "summary": str(payload.get("summary") or ""),
+        "per_case": [c for c in per_case if isinstance(c, dict)],
+        "count": len(items),
+    }
+
+
 HANDLERS = {
     "ping": cmd_ping,
     "config_get": cmd_config_get,
@@ -1506,6 +1789,9 @@ HANDLERS = {
     "blackbox_record_case": cmd_blackbox_record_case,
     "blackbox_case_drift": cmd_blackbox_case_drift,
     "blackbox_coverage": cmd_blackbox_coverage,
+    "blackbox_heal_stub": cmd_blackbox_heal_stub,
+    "blackbox_drift_analyze": cmd_blackbox_drift_analyze,
+    "blackbox_triage_failures": cmd_blackbox_triage_failures,
     "blackbox_snapshot": cmd_blackbox_snapshot,
 }
 

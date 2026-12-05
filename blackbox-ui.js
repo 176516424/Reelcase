@@ -479,6 +479,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   const runEntriesByDir = new Map(); // runDir -> [{name,path,symbol,status,detail,line}]
   const lastCoverage = new Map();    // entry.index -> {percent, covered, total}（v0.7.0 覆盖率）
   const lastDrift = new Map();       // entry.index -> 'ok'|'drifted'|'no-baseline'|'missing'（v0.7.0 Case diffing）
+  const lastFailures = [];           // 最近一次回放的失败明细（name/path/symbol/status/detail），供 AI 分诊（v0.11.0）
   let lastSummary;
   const codeLensEmitter = new vscode.EventEmitter();
 
@@ -908,6 +909,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       const wholeManifest = runnable.length === allItems.length && targets.length === allItems.length;
       if (!runnable.length) {
         noRunnable = true;
+        lastFailures.length = 0;
         output.appendLine('No runnable entries (unregistered / SHA256 mismatch / missing file).');
       } else {
         runnable.forEach((item) => run.started(item));
@@ -946,6 +948,11 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
           }
           run.failed(item, message);
         });
+        // v0.11.0：记录失败明细，供「AI 分诊失败 Case」命令使用
+        lastFailures.length = 0;
+        for (const info of runEntryInfo) {
+          if (info.status && info.status !== 'pass') lastFailures.push(info);
+        }
         for (const result of outcome.results) {
           if (result.runDir) runEntriesByDir.set(result.runDir, runEntryInfo);
         }
@@ -957,6 +964,16 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         }
         codeLensEmitter.fire();
         await refreshAll();
+        if (lastFailures.length) {
+          void vscode.window.showInformationMessage(
+            `本次回放 ${lastFailures.length} 个 Case 失败。`,
+            'AI 分诊失败项', '忽略',
+          ).then((picked) => {
+            if (picked === 'AI 分诊失败项') {
+              void vscode.commands.executeCommand('blackbox.triageFailures');
+            }
+          });
+        }
       }
     } catch (error) {
       failure = errorText(error);
@@ -1223,6 +1240,122 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         output.appendLine(`[ERROR] ${message}`);
         output.show(true);
         void vscode.window.showErrorMessage(`重登记失败：${message}`);
+      }
+    }),
+
+    // v0.11.0：Mock 层自愈——把回放真实报错回喂 AI 重写 self 替身桩后重放。
+    vscode.commands.registerCommand('blackbox.healStub', async (node) => {
+      const base = requireRoot();
+      if (!base) return;
+      let entry;
+      if (node && entryData.has(node)) {
+        entry = entryData.get(node);
+      } else {
+        const entries = (lastStatus && lastStatus.entries) || [];
+        if (!entries.length) {
+          void vscode.window.showWarningMessage('The manifest has no entries.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          entries.map((e) => ({
+            label: e.name || `entry_${e.index + 1}`,
+            description: [e.kind, e.path].filter(Boolean).join(' · '),
+            entry: e,
+          })),
+          { placeHolder: '选择要自愈替身桩的 Case（deps.self.factory）' },
+        );
+        if (!picked) return;
+        entry = picked.entry;
+      }
+      output.show(true);
+      output.appendLine(`AI Mock 自愈 → ${entry.name}`);
+      try {
+        const result = await bbCall('blackbox_heal_stub', { manifest: manifestPath, name: entry.name });
+        for (const attempt of result.attempts || []) {
+          output.appendLine(`  [round ${attempt.round}] ${String(attempt.error || '').slice(0, 300)}`);
+        }
+        if (result.passed) {
+          output.appendLine(`✅ 桩自愈通过（${result.rounds_used} 轮）；原桩备份：${result.backup || '(未改动)'}`);
+          await refreshAll();
+          const choice = await vscode.window.showInformationMessage(
+            `Reelcase：Case「${result.name}」的替身桩已由 AI 修复并通过回放。`,
+            '打开桩文件',
+          );
+          if (choice === '打开桩文件' && vscode.workspace.openTextDocument) {
+            const doc = await vscode.workspace.openTextDocument(result.stub_path);
+            await vscode.window.showTextDocument(doc);
+          }
+        } else {
+          output.appendLine(`❌ 桩自愈未通过：${result.final_error || ''}`);
+          void vscode.window.showWarningMessage(
+            `Reelcase：桩自愈 ${result.rounds_used} 轮后仍未通过，详见输出面板。`,
+          );
+        }
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`桩自愈失败：${message}`);
+      }
+    }),
+
+    // v0.11.0：漂移智能分析——AI 判断源码变更是否影响回放行为并给建议动作。
+    vscode.commands.registerCommand('blackbox.driftAnalyze', async () => {
+      const base = requireRoot();
+      if (!base) return;
+      output.show(true);
+      output.appendLine('AI 漂移分析中…');
+      try {
+        const result = await bbCall('blackbox_drift_analyze', { manifest: manifestPath });
+        output.appendLine(`【漂移分析】${result.summary}`);
+        for (const item of result.analyses || []) {
+          output.appendLine(`  [${item.verdict || '?'}] ${item.name}：${item.reason || ''}`);
+          output.appendLine(`      建议动作：${item.action || 'review'}（resync 重登记 / regenerate 重生成 / re-record 重录 / review 人工看）`);
+        }
+        void vscode.window.showInformationMessage(
+          `AI 漂移分析完成：${(result.analyses || []).length} 条 drifted，详见输出面板。`,
+          'Resync 全部重登记',
+        ).then((picked) => {
+          if (picked === 'Resync 全部重登记') {
+            void vscode.commands.executeCommand('blackbox.resyncCases');
+          }
+        });
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`漂移分析失败：${message}`);
+      }
+    }),
+
+    // v0.11.0：失败一键分诊——最近一次回放的失败明细交 AI 归类根因并给建议。
+    vscode.commands.registerCommand('blackbox.triageFailures', async () => {
+      const base = requireRoot();
+      if (!base) return;
+      if (!lastFailures.length) {
+        void vscode.window.showInformationMessage('最近一次回放没有失败项（或还没跑过）。');
+        return;
+      }
+      output.show(true);
+      output.appendLine(`AI 分诊 ${lastFailures.length} 个失败 Case…`);
+      try {
+        const result = await bbCall('blackbox_triage_failures', {
+          manifest: manifestPath,
+          failures: lastFailures,
+        });
+        output.appendLine(`【总体结论】${result.summary}`);
+        for (const item of result.per_case || []) {
+          output.appendLine(`  [${item.category || 'other'}] ${item.name}：${item.cause || ''}`);
+          output.appendLine(`      建议：${item.suggested_action || ''}`);
+        }
+        void vscode.window.showInformationMessage(
+          `AI 分诊完成（${(result.per_case || []).length} 条），详见输出面板。`,
+        );
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`AI 分诊失败：${message}`);
       }
     }),
 

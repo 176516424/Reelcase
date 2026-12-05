@@ -3,6 +3,16 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.11.0] - 2026-12-05
+
+Theme: deep AI integration — the AI now closes the loop on mocks, source drift, and failed replays, not just generation.
+
+### Added
+- Mock-layer self-healing (`blackbox_heal_stub` / `Blackbox: AI Heal Case Stub`): when a case fails with stub-semantics errors (TypeError/AttributeError…), the real failure text plus the target source and the current stub are fed back to the AI, which rewrites the full stub file (`deps.self.factory`); the original is backed up (`.bak-<stamp>`) and the case is replayed each round until green or the round budget (default 2, max 5) runs out. Completes the three-layer self-healing loop: case inputs → assertions → mocks. Available from the Testing tree inline icon, or palette with a case picker.
+- AI drift analysis (`blackbox_drift_analyze` / `Blackbox: AI Analyze Drifted Cases`): for each `drifted` case the AI reads the current source together with the recorded inputs/expectations and returns a verdict (`behavior-changed` / `behavior-same` / `uncertain`), a reason, and a suggested action (`regenerate` / `resync` / `re-record` / `review`). Offers one-click hand-off to Resync.
+- AI failure triage (`blackbox_triage_failures` / `Blackbox: AI Triage Failed Cases`): after a replay run, failed cases (name/path/symbol/detail) are sent to the AI and returned with a category (`env` / `input` / `stub` / `assertion` / `code-bug` / `timeout` / `other`), a cause, and an actionable suggestion, plus one overall summary. Run All now offers "AI 分诊失败项" directly in the completion notification.
+- All three commands honor the v0.10.0 AI settings fallback (config-panel profile wins, `reelcase.ai.*` settings as fallback).
+
 ## [0.10.0] - 2026-12-05
 
 Theme: AI settings discoverability — the plugin settings page now offers an AI quick-start channel, next to the existing config panel.

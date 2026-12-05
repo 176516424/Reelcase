@@ -2,7 +2,7 @@
   "name": "reelcase",
   "displayName": "Reelcase — 可配置 AI 的单元测试生成器 + 黑盒回放工作台",
   "description": "净室复刻 KeelTest 的 agentic 验证闭环（AST 分析 → AI 规划 → 生成 → 静态校验 → 真实跑 pytest → 失败分诊 → 自愈重试），并内置通用 Python 黑盒回放工作台（场景清单、引用指纹、离线报告）。AI 后端完全由你配置。",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "publisher": "reelcase",
   "license": "MIT",
   "engines": {
@@ -38,6 +38,9 @@
     "onCommand:blackbox.generateWorkbench",
     "onCommand:blackbox.runCoverage",
     "onCommand:blackbox.resyncCases",
+    "onCommand:blackbox.healStub",
+    "onCommand:blackbox.driftAnalyze",
+    "onCommand:blackbox.triageFailures",
     "workspaceContains:workbench.json",
     "workspaceContains:.blackboxrc"
   ],
@@ -142,6 +145,24 @@
         "title": "Resync Drifted Cases (Case diffing)",
         "category": "Blackbox",
         "icon": "$(git-compare)"
+      },
+      {
+        "command": "blackbox.healStub",
+        "title": "AI Heal Case Stub (Mock 自愈)",
+        "category": "Blackbox",
+        "icon": "$(wand)"
+      },
+      {
+        "command": "blackbox.driftAnalyze",
+        "title": "AI Analyze Drifted Cases (漂移智能分析)",
+        "category": "Blackbox",
+        "icon": "$(diff-review)"
+      },
+      {
+        "command": "blackbox.triageFailures",
+        "title": "AI Triage Failed Cases (失败一键分诊)",
+        "category": "Blackbox",
+        "icon": "$(stethoscope)"
       }
     ],
     "menus": {
@@ -232,6 +253,15 @@
         },
         {
           "command": "blackbox.resyncCases"
+        },
+        {
+          "command": "blackbox.healStub"
+        },
+        {
+          "command": "blackbox.driftAnalyze"
+        },
+        {
+          "command": "blackbox.triageFailures"
         }
     ],
     "editor/title": [
@@ -263,6 +293,16 @@
           "group": "navigation@1"
         },
         {
+          "command": "blackbox.driftAnalyze",
+          "when": "view == blackboxEntries",
+          "group": "navigation@1"
+        },
+        {
+          "command": "blackbox.triageFailures",
+          "when": "view == blackboxEntries",
+          "group": "navigation@1"
+        },
+        {
           "command": "blackbox.refresh",
           "when": "view == blackboxEntries || view == blackboxRefs",
           "group": "navigation@2"
@@ -274,6 +314,11 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "blackbox.healStub",
+          "when": "view == blackboxEntries && viewItem =~ /^blackboxEntry\\.runnable/",
+          "group": "inline"
+        },
         {
           "command": "blackbox.registerRef",
           "when": "view == blackboxRefs && viewItem == blackboxRef.unregistered",
