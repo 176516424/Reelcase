@@ -25,6 +25,13 @@ class BlackboxCoreTest(unittest.TestCase):
 
     def tearDown(self):
         paths.set_root(ROOT)
+        # _bb_context 会把 workbench 模块的 ROOT/REFS_FILE 快照重绑到测试 tmp；
+        # 测试结束后必须复位，避免污染同进程内的 verify 等检查。
+        import bridge  # noqa: PLC0415
+        workbench.ROOT = ROOT
+        workbench.REFS_FILE = ROOT / "refs.json"
+        workbench.DEFAULT_MANIFEST = ROOT / "workbench.json"
+        paths.set_root(ROOT)
 
     def test_core(self):
         for check in verify_compat.CHECKS:
@@ -145,6 +152,109 @@ class BlackboxCoreTest(unittest.TestCase):
             self.assertEqual(rc, 1)
         finally:
             cli._scenario_files, cli.is_private_scenario, cli.include_private = original
+
+    def test_heal_loop_fixes_failed_case_with_ai(self):
+        """生成自愈：首轮回放失败后应回喂 AI 修复 inputs 并重放通过。"""
+        import json
+
+        import bridge
+        from reelcase import aiconfig
+
+        replies = [
+            json.dumps({"cases": [{
+                "name": "smoke_add", "file": "calc.py", "symbol": "add",
+                "inputs": {"a": "not-a-number", "b": 3},
+                "expect": {"logs_none": ["Traceback"]},
+            }]}),
+            json.dumps({"fixes": [{"name": "smoke_add", "inputs": {"a": 2, "b": 3}}],
+                        "drop": []}),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "calc.py"
+            source.write_text("def add(a: int, b: int) -> int:\n    return a + b\n",
+                              encoding="utf-8")
+            profile = aiconfig.AIProfile(
+                name="test", base_url="http://stub.invalid", model="stub-model"
+            )
+            cfg = mock.Mock()
+            cfg.active_profile.return_value = profile
+            with mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg), \
+                    mock.patch.object(aiconfig, "chat", side_effect=replies):
+                result = bridge.cmd_blackbox_generate_workbench({"root": tmp})
+            self.assertTrue(result["verified"])
+            self.assertEqual(result["entries"], ["smoke_add"])
+            self.assertEqual(result["heal"]["rounds_used"], 1)
+            per_case = {item["name"]: item for item in result["heal"]["per_case"]}
+            self.assertTrue(per_case["smoke_add"]["passed"])
+            self.assertEqual(per_case["smoke_add"]["rounds"], 1)
+            self.assertEqual(result["heal"]["dropped"], [])
+            data = json.loads(Path(result["manifest"]).read_text(encoding="utf-8"))
+            self.assertEqual(data["entries"][0]["inputs"], {"a": 2, "b": 3})
+
+    def test_heal_loop_drops_unfixable_case(self):
+        """自愈轮数用尽仍失败、且 AI 无法给出修复时，Case 应被放弃且不写盘。"""
+        import json
+
+        import bridge
+        from reelcase import aiconfig
+
+        replies = [
+            json.dumps({"cases": [{
+                "name": "smoke_add", "file": "calc.py", "symbol": "add",
+                "inputs": {"a": "not-a-number", "b": 3},
+                "expect": {"logs_none": ["Traceback"]},
+            }]}),
+            json.dumps({"fixes": [], "drop": []}),
+            json.dumps({"fixes": [], "drop": []}),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "calc.py"
+            source.write_text("def add(a: int, b: int) -> int:\n    return a + b\n",
+                              encoding="utf-8")
+            profile = aiconfig.AIProfile(
+                name="test", base_url="http://stub.invalid", model="stub-model"
+            )
+            cfg = mock.Mock()
+            cfg.active_profile.return_value = profile
+            with mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg), \
+                    mock.patch.object(aiconfig, "chat", side_effect=replies):
+                with self.assertRaises(ValueError) as ctx:
+                    bridge.cmd_blackbox_generate_workbench({"root": tmp})
+            self.assertIn("全部未通过", str(ctx.exception))
+            self.assertFalse((Path(tmp) / "workbench.json").is_file())
+
+    def test_generate_case_auto_includes_refs_for_module_globals(self):
+        """选中方法草稿：函数引用模块级符号时应自动补 include_refs。"""
+        import json
+
+        import bridge
+
+        source_code = (
+            "PREFIX = 'reelcase-'" + chr(10)
+            + "def tag(name: str) -> str:" + chr(10)
+            + "    return PREFIX + name" + chr(10)
+        )
+        manifest_data = {
+            "schema_version": workbench.SCHEMA_VERSION,
+            "name": "auto refs test",
+            "refs": [],
+            "entries": [{
+                "name": "seed", "path": "calc.py", "kind": "ast_function",
+                "symbol": "add", "inputs": {"a": 1}, "input_order": ["a"],
+                "expect": {"logs_none": ["Traceback"]},
+            }],
+            "options": {"timeout": 30},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "calc.py").write_text(source_code, encoding="utf-8")
+            manifest = Path(tmp) / "workbench.json"
+            manifest.write_text(json.dumps(manifest_data), encoding="utf-8")
+            result = bridge.cmd_blackbox_generate_case({
+                "root": tmp, "path": str(Path(tmp) / "calc.py"),
+                "symbol": "tag", "manifest": str(manifest),
+            })
+        self.assertTrue(result["auto_included_refs"])
+        self.assertTrue(result["entry"]["include_refs"])
 
 
 if __name__ == "__main__":

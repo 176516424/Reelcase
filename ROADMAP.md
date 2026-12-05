@@ -24,6 +24,9 @@ draft generation ends with a verified, green manifest.
 v0.1.0 的 AI 生成只产出"草稿"：需要人工补 `include_refs`、编造真实输入、反复回
 放才能全绿。v0.2.0 把这一圈闭环自动化，生成结束时交付的就是已验证通过的清单。
 
+**Status: implemented (self-healing loop + auto include_refs shipped).**
+**状态：已实现（生成自愈 + include_refs 自动补全已发布）。**
+
 | # | Item / 条目 | Detail / 说明 |
 |---|---|---|
 | 1 | Self-healing generation / 生成自愈 | After generation, auto-replay the draft; failed cases are fed back to the AI with the actual error, asserting type and inputs for N rounds (reuse the CLI `--rounds` mechanism). Target: zero manual fixes on clean functions. / 生成后自动回放草稿，失败 Case 连同真实报错回喂 AI 修复 N 轮（复用 CLI `--rounds`）。目标：干净函数零人工修补。 |

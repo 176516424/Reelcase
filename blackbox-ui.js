@@ -837,6 +837,19 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
           return bbCall('blackbox_generate_workbench', { root: target, manifest: targetManifest });
         });
         output.appendLine(`AI 生成完成：${(result.entries || []).length} 个 Case（模型 ${result.model || '?'}）`);
+        const heal = result.heal || {};
+        if (result.verified) {
+          output.appendLine(`自愈闭环：全部 Case 已回放验证（AI 修复 ${heal.rounds_used || 0} 轮）`);
+          for (const item of heal.per_case || []) {
+            const flag = item.passed ? 'PASS' : 'DROPPED';
+            const rounds = item.rounds ? `（第 ${item.rounds} 轮修复后通过）` : '';
+            output.appendLine(`  [${flag}] ${item.name} ← ${item.file}::${item.symbol}${rounds}${item.note ? ` · ${item.note}` : ''}`);
+            if (!item.passed && item.error) output.appendLine(`        原因: ${item.error}`);
+          }
+          for (const name of heal.auto_included_refs || []) {
+            output.appendLine(`  [AUTO] ${name} 因 NameError 自动补 include_refs`);
+          }
+        }
         for (const name of result.entries || []) output.appendLine(`  - ${name}`);
         if (result.backup) output.appendLine(`原清单已备份：${result.backup}`);
         if (result.framework_config_copied) output.appendLine('已自动补齐 framework_config.json');

@@ -178,6 +178,12 @@ def _bb_context(req: dict):
             sys.path.insert(0, str(path))
     from reelcase.blackbox import cli, harness, workbench  # noqa: PLC0415
 
+    # workbench 模块把 ROOT/REFS_FILE 绑定为 import 时的快照；同一进程内多次
+    # set_root（单元测试）会拿到过期路径，这里按当前根重新对齐。
+    workbench.ROOT = blackbox_paths.ROOT
+    workbench.REFS_FILE = blackbox_paths.ROOT / "refs.json"
+    workbench.DEFAULT_MANIFEST = blackbox_paths.ROOT / "workbench.json"
+
     return cli, harness, workbench
 
 
@@ -303,6 +309,22 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
         },
     }
 
+    # 静态检测：函数引用了任何同文件模块级名字（字面量常量、类、顶层 import）
+    # 时自动补 include_refs，避免草稿首跑 NameError（v0.2.0，不再依赖人工编辑）。
+    auto_included_refs = False
+    try:
+        src_tree = ast.parse(src.read_text(encoding="utf-8", errors="replace"))
+        top_level = {
+            node.name: node for node in src_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        fn_node = top_level.get(symbol)
+        if fn_node is not None and not _function_is_self_contained(fn_node, set()):
+            entry["include_refs"] = True
+            auto_included_refs = True
+    except (OSError, SyntaxError, ValueError):
+        pass
+
     root = blackbox_paths.ROOT.resolve()
     ref_record = None
     try:
@@ -337,6 +359,7 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
         "manifest": str(manifest),
         "entry": entry,
         "ref": ref_record,
+        "auto_included_refs": auto_included_refs,
         "warning": warning,
     }
 
@@ -415,14 +438,222 @@ def _function_is_self_contained(fn: ast.AST, safe_globals: set[str]) -> bool:
     return not (used - local)
 
 
+def _replay_wb_entry(workbench, harness, data: dict, entry: dict) -> dict:
+    """进程内回放清单 data 中的单条入口；返回 harness 结果字典（含 report）。"""
+    single = {
+        "schema_version": data["schema_version"],
+        "name": data.get("name") or "heal",
+        "refs": data.get("refs") or [],
+        "entries": [entry],
+        "options": dict(data.get("options") or {}),
+    }
+    refs = workbench.effective_refs(single)
+    allow = bool(single["options"].get("allow_sha256_mismatch", False))
+    scene_path, ref_check, tmp_dir = workbench._scene_for_entry(
+        entry, 1, single["options"], refs, allow
+    )
+    try:
+        return harness.run_scenario(
+            str(scene_path), root=blackbox_paths.ROOT, ref_check=ref_check
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _wb_failure_text(result: dict) -> str:
+    """抽取失败原因（异常、断言明细、stderr 尾部），用于回喂 AI 修复。"""
+    report = result.get("report") or {}
+    parts = []
+    exc = report.get("exception") or {}
+    if exc.get("type"):
+        parts.append(f"异常: {exc['type']}: {exc.get('message')}")
+    for check in result.get("checks") or []:
+        if not check.get("passed"):
+            parts.append(f"断言失败 {check.get('name')}: {check.get('detail')}")
+    stderr = (report.get("stderr") or "").strip()
+    if stderr:
+        parts.append("stderr 尾部:\n" + "\n".join(stderr.splitlines()[-6:]))
+    return "\n".join(parts)[:1600] or "未知失败原因"
+
+
+def _blackbox_heal(workbench, harness, root: Path, data: dict, entries: list,
+                   profile, heal_rounds: int, lookup: dict, warnings: list) -> dict:
+    """生成自愈闭环：回放 → 失败回喂 AI 修 inputs → 再回放。
+
+    返回 heal 汇总；直接就地修改 entries（被放弃的 Case 会从列表移除），
+    保证结束时清单里只剩通过回放的 Case。
+    """
+    heal = {"rounds_used": 0, "auto_included_refs": [], "dropped": [], "per_case": []}
+    statuses: dict[str, dict] = {}
+
+    def record(entry: dict, passed: bool, rounds: int, error: str | None,
+               note: str | None = None) -> None:
+        item = {"name": entry["name"], "file": entry["path"],
+                "symbol": entry["symbol"], "passed": passed,
+                "rounds": rounds, "error": error}
+        if note:
+            item["note"] = note
+        statuses[entry["name"]] = item
+
+    def classify(pending: list) -> list:
+        """回放 pending 里的每条入口；返回仍失败的 [(entry, error)]。"""
+        still_failed = []
+        for entry in pending:
+            try:
+                result = _replay_wb_entry(workbench, harness, data, entry)
+            except Exception as exc:  # noqa: BLE001 - 框架级失败也要进入修复循环
+                error = f"{type(exc).__name__}: {exc}"
+                record(entry, False, 0, error)
+                still_failed.append((entry, error))
+                continue
+            if result["passed"]:
+                record(entry, True, 0, None)
+                continue
+            error = _wb_failure_text(result)
+            # NameError 说明函数引用了同文件模块级符号：自动补 include_refs 重放。
+            if "NameError" in error and not entry.get("include_refs"):
+                entry["include_refs"] = True
+                heal["auto_included_refs"].append(entry["name"])
+                try:
+                    result = _replay_wb_entry(workbench, harness, data, entry)
+                except Exception as exc:  # noqa: BLE001
+                    error = f"{type(exc).__name__}: {exc}"
+                else:
+                    if result["passed"]:
+                        record(entry, True, 0, None, note="auto include_refs")
+                        continue
+                    error = _wb_failure_text(result)
+            record(entry, False, 0, error)
+            still_failed.append((entry, error))
+        return still_failed
+
+    failed = classify(list(entries))
+    round_no = 0
+    while failed and round_no < heal_rounds:
+        round_no += 1
+        heal["rounds_used"] = round_no
+        fix_items = []
+        for entry, error in failed:
+            source = ""
+            try:
+                src_text = (root / entry["path"]).read_text(
+                    encoding="utf-8", errors="replace")
+                tree = ast.parse(src_text, filename=entry["path"])
+                seg = next(
+                    (ast.get_source_segment(src_text, node)
+                     for node in tree.body
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and node.name == entry["symbol"]),
+                    None,
+                )
+                source = (seg or "")[:1500]
+            except (OSError, SyntaxError, ValueError):
+                pass
+            fix_items.append({
+                "name": entry["name"], "file": entry["path"],
+                "symbol": entry["symbol"], "source": source,
+                "inputs": entry["inputs"], "error": error,
+            })
+        fix_prompt = (
+            "你是 Reelcase 工作台修复器。以下 ast_function 回放入口失败了，"
+            "请根据函数源码与报错修正 inputs（JSON 可序列化的参数值），"
+            "让回放不再抛错；确实无法用输入值修复的函数放进 drop。\n"
+            "严格规则：\n"
+            "1. inputs 的键必须是函数真实参数名，值必须是 JSON 可序列化字面量。\n"
+            "2. 不要修改断言，不要编造新函数，不要改 name/file/symbol。\n"
+            "3. 只返回 JSON：{\"fixes\":[{\"name\":\"...\",\"inputs\":{...}}],"
+            "\"drop\":[\"...\"]}\n\n"
+            "失败入口（JSON）：\n" + json.dumps(fix_items, ensure_ascii=False, indent=1)
+        )
+        try:
+            reply = aiconfig.chat(
+                profile,
+                [
+                    {"role": "system", "content": "你是 Reelcase 修复器，只输出 JSON。"},
+                    {"role": "user", "content": fix_prompt},
+                ],
+                stage="planner",
+                temperature=0.1,
+                max_tokens=2048,
+                response_format={"type": "json_object"},
+            )
+            payload = aiconfig.extract_json(reply)
+        except Exception as exc:  # noqa: BLE001 - AI 不可用时停止修复，保留失败明细
+            warnings.append(f"自愈第 {round_no} 轮 AI 调用失败，停止修复：{exc}")
+            break
+        fixes = payload.get("fixes") if isinstance(payload, dict) else None
+        drops = payload.get("drop") if isinstance(payload, dict) else None
+        fix_map = {}
+        if isinstance(fixes, list):
+            for item in fixes:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    fix_map[item["name"]] = item
+        drop_set = {d for d in (drops or []) if isinstance(d, str)}
+
+        next_pending = []
+        for entry, _error in failed:
+            name = entry["name"]
+            if name in drop_set or name not in fix_map:
+                heal["dropped"].append(name)
+                statuses[name]["error"] = statuses[name]["error"] + "（已放弃）"
+                continue
+            fix = fix_map[name]
+            new_inputs = {}
+            for key, value in (fix.get("inputs") or {}).items():
+                try:
+                    json.dumps(value)
+                except (TypeError, ValueError):
+                    continue
+                new_inputs[key] = value
+            if not new_inputs:
+                heal["dropped"].append(name)
+                continue
+            entry["inputs"] = new_inputs
+            cand = lookup.get((entry["path"], entry["symbol"]))
+            if cand:
+                entry["input_order"] = [
+                    p["name"] for p in cand["params"]
+                    if p["name"] in new_inputs
+                    and p.get("kind") in ("positional", "positional-only")
+                ]
+            next_pending.append(entry)
+        if not next_pending:
+            break
+        # 修复后逐条重放；本轮通过的记录 rounds，仍失败的进入下一轮。
+        still_failed = []
+        for entry in next_pending:
+            try:
+                result = _replay_wb_entry(workbench, harness, data, entry)
+            except Exception as exc:  # noqa: BLE001
+                error = f"{type(exc).__name__}: {exc}"
+            else:
+                if result["passed"]:
+                    record(entry, True, round_no, None, note="healed")
+                    continue
+                error = _wb_failure_text(result)
+            record(entry, False, round_no, error)
+            still_failed.append((entry, error))
+        failed = still_failed
+
+    # 自愈结束仍失败的 Case 一并放弃，保证交付的清单全绿。
+    for entry, error in failed:
+        heal["dropped"].append(entry["name"])
+        statuses[entry["name"]]["error"] = error + "（自愈后仍失败，已放弃）"
+    heal["per_case"] = list(statuses.values())
+    entries[:] = [e for e in entries if e["name"] not in set(heal["dropped"])]
+    return heal
+
+
 def cmd_blackbox_generate_workbench(req: dict) -> dict:
     """让当前 AI 后端为项目生成项目本地 workbench.json（Case 清单）。
 
     与 blackbox_generate_case（人工选中某个方法）不同，这里扫描整个项目，
     由 AI 挑出适合无副作用回放的函数并一次性生成清单。生成物落在项目根，
     插件随后把活动根切到该项目，不再依赖外部框架目录的 workbench.json。
+    生成后自动进入自愈闭环：逐条回放草稿，失败 Case 带真实报错回喂 AI 修复
+    （healRounds 控制，默认 2 轮），交付的清单只含通过回放的 Case。
     """
-    _, _, workbench = _bb_context(req)
+    _, harness, workbench = _bb_context(req)
     root_arg = req.get("root") or ""
     if not root_arg:
         raise ValueError("缺少 root")
@@ -654,6 +885,21 @@ def cmd_blackbox_generate_workbench(req: dict) -> dict:
     }
     workbench.validate_manifest(data)
 
+    # 生成自愈闭环（v0.2.0）：先逐条回放草稿；失败 Case 带真实报错回喂 AI 修
+    # inputs 重放；NameError 自动补 include_refs；自愈结束仍失败的 Case 放弃，
+    # 保证写盘清单全绿。healRounds=0 时只做首轮验证回放，不调 AI。
+    heal_rounds = max(0, min(int(req.get("healRounds", 2) or 2), 5))
+    heal = _blackbox_heal(
+        workbench, harness, root, data, entries,
+        profile, heal_rounds, lookup, warnings,
+    )
+    if not entries:
+        detail = "；".join(
+            f"{item['name']}: {item['error']}" for item in heal["per_case"]
+        )[:800]
+        raise ValueError(f"AI 生成的 Case 全部未通过回放自愈，未写入清单。明细：{detail}")
+    workbench.validate_manifest(data)
+
     backup = None
     if manifest.exists():
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -675,6 +921,8 @@ def cmd_blackbox_generate_workbench(req: dict) -> dict:
         "root": str(root),
         "entries": [e["name"] for e in entries],
         "cases": entries,
+        "verified": True,
+        "heal": heal,
         "scanned_files": len(source_files),
         "candidates": len(candidates),
         "skipped": skipped,

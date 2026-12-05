@@ -49,6 +49,8 @@ Requirements: VS Code ≥ 1.85, Python 3.8+ on PATH (or configured via `reelcase
 
 **4. Let AI generate Cases for a whole project** — Command Palette → `Blackbox: Generate Workbench with AI (current project)`. Reelcase scans the first workspace folder, statically filters out unsuitable candidates (nested functions, complex annotations, functions relying on non-literal module globals), then asks your configured AI to pick functions that replay safely and writes a project-local `workbench.json`. The active root switches to the project immediately and the Testing tree refreshes. The previous manifest is backed up automatically; a missing `framework_config.json` is restored from the bundled copy. Add `"preview": true` to the bridge command to list candidates without calling the AI.
 
+**Generation is self-healing (v0.2.0)** — after the AI drafts cases, Reelcase replays each one in-process; failures are fed back to the AI together with the real error (exception, failed assertions, stderr tail) for up to `healRounds` rounds (default 2, pass `"healRounds": N` in the bridge command; `0` verifies only). `NameError` failures auto-enable `include_refs` without an AI call. Cases still failing after the last round are dropped, so the written manifest only contains replay-verified entries; the bridge response carries a per-case `heal` summary. The single-case draft from `Blackbox: Generate Case for Selected Method` also auto-enables `include_refs` when the function references module-level symbols.
+
 **5. Black-box workbench commands**
 
 | Command | Behavior |
@@ -149,6 +151,8 @@ code --install-extension reelcase-0.1.0.vsix
 2. **生成单元测试**：右键 `.py` 文件 → `Reelcase: 生成单元测试`。
 3. **为选中方法生成黑盒 Case**：光标放到方法定义上会弹提示；或右键 → `Reelcase: 为选中方法生成黑盒 Case`。生成的是草稿：含 `self/cls` 的方法可能需补 `deps` 或改 `import_call`，并补真实输入。
 4. **AI 全项目生成**：命令面板 → `Blackbox: Generate Workbench with AI (当前项目)`。扫描第一个工作区文件夹，静态剔除嵌套函数 / 复杂注解 / 依赖非字面量全局量的函数，由 AI 挑选可安全回放的函数，生成项目本地 `workbench.json` 并立即切换活动根。
+
+   **生成自愈闭环（v0.2.0）**：AI 起草后逐条进程内回放，失败 Case 连同真实报错（异常、断言明细、stderr 尾部）回喂 AI 修复，最多 `healRounds` 轮（默认 2，bridge 命令传 `"healRounds": N`；`0` 表示只验证不修复）。`NameError` 失败自动补 `include_refs`，不消耗 AI 轮次。自愈结束仍失败的 Case 会被放弃，写盘清单只含回放通过的 Case，bridge 响应带逐 Case 的 `heal` 汇总。`Blackbox: 为选中方法生成黑盒 Case` 的单条草稿也会在函数引用模块级符号时自动补 `include_refs`。
 5. **黑盒工作台**：打开含 `workbench.json` 的工作区即自动激活，左侧出现 Blackbox Workbench 面板；命令见上方英文表格。
 
 ### 回放执行语义
