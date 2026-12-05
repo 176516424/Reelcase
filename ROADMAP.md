@@ -175,6 +175,19 @@ Together with v0.11.0 triage the maintenance path is now closed: failure → AI 
 | 2 | Lightbulb quick fixes / 灯泡 Quick Fix ✅ | CodeActionProvider offers Re-bless / AI heal stub / AI edit / AI triage directly on a failure line, carrying the entry name. / 诊断行灯泡一键触发 v0.11/v0.12 的修复命令，直接携带 Case 名。 |
 | 3 | Native snapshot diff / 原生快照对比 ✅ | `blackbox_snapshot_preview` returns baseline & scrubbed actual text read-only; UI opens a native `vscode.diff` via virtual documents. / 只读回放提取基线与实际文本，原生左右分栏 diff 打开。 |
 
+## v0.14.0 — Shipped ✅ (2026-12-05)
+
+**Status: shipped (stability wave W2 — runtime isolation, atomic writes, AI timeouts, UI async/state).**
+**状态：已发布（稳定性专项 W2 —— 运行时隔离、原子写盘、AI 超时、前端异步与状态）。**
+
+| # | Item / 条目 | Detail / 说明 |
+|---|---|---|
+| 1 | Runtime hardening / 运行时加固 ✅ | Replay timeouts no longer pollute bridge stdout or outlive their isolation context; target `SystemExit`/`KeyboardInterrupt` and Windows grandchild pipe handles are contained; factory/top-level exec are time-bounded. / 回放超时不再污染 JSON 协议或穿透隔离上下文；捕获 SystemExit/KeyboardInterrupt；Windows 孙进程句柄不再拖死超时；factory 与顶层执行纳入超时。 |
+| 2 | Atomic data writes / 数据原子写盘 ✅ | Preview replays never create baselines; `config.json` writes atomically with verifiable load; manifests/refs/snapshots/cassettes use tmp+fsync+replace with locking; recordings and bless commits are crash-consistent. / 预览不建基线；配置原子写盘；清单/引用/快照/cassette 原子替换+锁；录制与 bless 提交崩溃一致。 |
+| 3 | AI deadline & key safety / AI 超时与密钥安全 ✅ | `chat()` has an overall deadline + cancel channel; generated sources are verified before write; Windows config ACL protects keys. / chat 全局超时与取消；生成源码验证后落盘；Windows 显式 ACL 保护密钥。 |
+| 4 | VS Code UI async/state / 前端异步与状态 ✅ | Cancellation resets `running` and suppresses late results; watcher refreshes during replay are queued and results use a local entry snapshot; write commands guarded; stable name-based state keys; stale state cleared on broken manifest; CodeLens single-pass, report panel reuse, focused coverage. / 取消复位并丢弃迟到结果；回放期间 watcher 入队+局部快照；写命令守卫；稳定 name 状态键；坏清单清旧状态；CodeLens 单次扫描、报告面板复用、单点覆盖率不清全量。 |
+| 5 | Stability test infra / 稳定性测试基建 ✅ | Watcher mock fires during an in-flight replay; cancellation case asserts no late writes; independent TestItem children; noisy `callBridge` stdout parsing. / watcher 在回放 await 期间触发；取消用例断言无迟到写入；独立 children；噪音 stdout 解析。 |
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。

@@ -8,6 +8,33 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.14.0] - 2026-12-05
+
+Stability wave W2: every P0 and P1 finding from the cross-area stability review
+(runtime / data / AI / VS Code UI) is addressed; the VS Code UI side also closes
+P2 items S-UI-5/7/8/9/10. Version aligned to 0.14.0 in `package.json`.
+稳定性专项 W2：跨领域稳定性审查的 P0×2 + P1×16 全部落实，前端另含 P2 的 S-UI-5/7/8/9/10。
+
+### Fixed (P0 ×2)
+- [S-Data-1] Preview/verification replays no longer create snapshot baselines silently: only an explicit refresh writes the golden master. / 预览/验证类回放不再静默新建快照基线，只有显式 refresh 才写金母版。
+- [S-Data-2] `config.json` is written atomically (tmp + fsync + replace) and load errors are no longer swallowed, so a crash cannot lose keys or let an empty config overwrite the profile. / 配置写盘改为原子替换且加载错误不再吞掉，避免崩溃丢密钥或被空配置覆盖。
+
+### Fixed (P1 ×16)
+- Data [S-Data-3..6]: atomic tmp+fsync+replace for manifests/refs/snapshots/redacted cassettes; recordings survive a failed case write; bless commits return + snapshot consistently; read-modify-write is locked and version-checked. / 清单/引用/快照/脱敏 cassette 原子写盘；录制写盘确认前不删原录制；bless 跨文件一致提交；读-改-写加锁与版本校验。
+- Runtime [S-Run-1..5]: replay timeouts no longer leak daemon output into bridge stdout or keep executing with the real network; `SystemExit`/`KeyboardInterrupt` from target top-level code return a JSON error instead of killing bridge; Windows subprocess timeouts are not held open by grandchild pipe handles; factory expansion and top-level exec are bounded by the same timeout. / 超时守护不再污染 JSON 协议/绕过隔离；SystemExit/KeyboardInterrupt 被捕获；Windows 孙进程句柄不再拖死超时；factory/顶层执行纳入超时。
+- AI [S-AI-1..3]: `chat()` has an overall deadline plus a cancel channel; generated test sources are write-verified and backed up before landing; Windows config files get an explicit ACL so API keys are not world-readable. / chat 全局超时+取消通道；生成测试先验证后落盘并备份；Windows 显式 ACL 保护密钥。
+- VS Code UI [S-UI-1..4]: cancellation tokens now set a cancelled flag, mark TestItems errored and always reset `blackbox.running` (bridge kill tracked separately); watcher refreshes during a replay are queued and results use a local `runnable → entry` snapshot; generate-register-coverage commands share the `!blackbox.running` guard; last-status/report/coverage/drift maps key by stable Case name instead of mutable `entry.index`. / 取消令牌生效且 running 必复位；回放期间 watcher 入队+结果用局部快照；三个写命令补守卫；状态键改用 Case 名。
+
+### Fixed (P2, VS Code UI)
+- [S-UI-5] Broken-manifest refresh clears stale diagnostics/failures/status/coverage/reports and the CodeAction provider returns no actions without a valid manifest. / 清单损坏时清旧状态，灯泡不再作用于已失效 Case。
+- [S-UI-7] CodeLens reads `document.getText()` once and reuses a prebuilt `symbol → line` index. / CodeLens 全文只读一次并复用符号行索引。
+- [S-UI-8] Report webview is a reused/subscribed singleton and is disposed on relocate. / 报告面板复用并订阅，切根时 dispose。
+- [S-UI-9] Focused coverage updates only that Case's key, preserving the rest. / 单点覆盖率不清空其它 Case。
+- [S-UI-10] Test watcher mock exposes `fire(kind)`; new cases cover fire-during-await, cancellation, independent TestItem children and noisy `callBridge` stdout parsing. / 测试基建补 watcher fire、取消、独立 children 与噪音 JSON 解析用例。
+
+### Tests
+- Node: `node --test test/blackbox-activation.test.js test/blackbox-ui.test.js` — 41/41 green (7 new stability cases).
+
 ## [0.13.1] - 2026-12-05
 
 Maintenance wave: every P0/P1 finding from the full review is addressed across bridge, Python core, VS Code UI, and tests/docs/CI. Version aligned to 0.13.1 in `package.json`, `reelcase.__version__` and the docs.

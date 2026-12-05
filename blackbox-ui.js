@@ -256,6 +256,12 @@ function listDefs(sourceText) {
   return defs;
 }
 
+/** 稳定状态键：Case 名优先（S-UI-4），无名字时回退到 index。 */
+function entryStateKey(entry) {
+  if (entry && typeof entry.name === 'string' && entry.name) return entry.name;
+  return `entry_${entry && typeof entry.index === 'number' ? entry.index : 0}`;
+}
+
 /** 测试文件（test_*.py / *_test.py / conftest.py / tests 目录）不提供"生成"CodeLens。 */
 function isTestLikeFile(filePath) {
   const base = path.basename(filePath || '');
@@ -273,8 +279,8 @@ function uncoveredDefs(sourceText, coveredNames) {
  * 构建 CodeLens（纯函数，供测试）：已覆盖函数 → 回放透镜（带上次结果标记、
  * 覆盖率与漂移标记）；未覆盖公开函数 → 生成透镜（测试文件除外）。
  * deps: { vscode, root, lastStatus, lastRunStatus, lastCoverage?, lastDrift? }
- *   lastCoverage: Map<entry.index, {percent, covered, total}>（回放覆盖率，v0.7.0）
- *   lastDrift:    Map<entry.index, status>（'ok'|'drifted'|'no-baseline'|'missing'，v0.7.0）
+ *   lastCoverage: Map<entryStateKey, {percent, covered, total}>（回放覆盖率，v0.7.0）
+ *   lastDrift:    Map<entryStateKey, status>（'ok'|'drifted'|'no-baseline'|'missing'，v0.7.0）
  */
 function buildCodeLenses(document, deps) {
   const { vscode, root, lastStatus, lastRunStatus, lastCoverage, lastDrift } = deps;
@@ -282,22 +288,30 @@ function buildCodeLenses(document, deps) {
   const covMap = lastCoverage instanceof Map ? lastCoverage : new Map();
   const driftMap = lastDrift instanceof Map ? lastDrift : new Map();
   const docPath = normalizePath(document.uri.fsPath);
+  // S-UI-7：全文只取一次，def -> line 索引预建后复用，避免每条 Case 重复 split。
+  const sourceText = typeof document.getText === 'function' ? document.getText() : '';
+  const defs = listDefs(sourceText);
+  const lineBySymbol = new Map();
+  for (const def of defs) {
+    if (!lineBySymbol.has(def.name)) lineBySymbol.set(def.name, def.line);
+  }
   const lenses = [];
   const covered = new Set();
   for (const entry of lastStatus.entries || []) {
     if (!entry.runnable || !entry.path || !entry.symbol) continue;
     const entryAbs = path.isAbsolute(entry.path) ? entry.path : path.join(root, entry.path);
     if (normalizePath(entryAbs) !== docPath) continue;
-    const line = findSymbolLine(document.getText(), entry.symbol);
+    const line = typeof entry.symbol === 'string' ? lineBySymbol.get(entry.symbol) : undefined;
     if (!line) continue;
     covered.add(entry.symbol);
-    const status = lastRunStatus.get(entry.index);
-    const drift = driftMap.get(entry.index);
+    const key = entryStateKey(entry);
+    const status = lastRunStatus.get(key);
+    const drift = driftMap.get(key);
     const mark = status === 'pass' ? '$(check)'
       : status === 'fail' ? '$(x)'
         : drift === 'drifted' ? '$(warning)' : '$(play)';
     const label = status === 'pass' ? 'passed' : status === 'fail' ? 'failed' : 'not run yet';
-    const cov = covMap.get(entry.index);
+    const cov = covMap.get(key);
     const covLabel = cov && typeof cov.percent === 'number' ? ` · ${cov.percent}%` : '';
     let tooltip = `Replay this blackbox case (last: ${label})`;
     if (drift === 'drifted') tooltip += ' · source changed since the case was registered (resync via "Resync Drifted Cases")';
@@ -314,7 +328,8 @@ function buildCodeLenses(document, deps) {
   }
   // v0.6：未被清单覆盖的公开函数提供一键生成 CodeLens（测试文件除外）。
   if (!isTestLikeFile(document.uri.fsPath)) {
-    for (const def of uncoveredDefs(document.getText(), covered)) {
+    for (const def of defs) {
+      if (def.name.startsWith('_') || covered.has(def.name)) continue;
       lenses.push({
         range: new vscode.Range(def.line - 1, 0, def.line - 1, 0),
         command: {
@@ -488,12 +503,14 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   let lastStatus;
   const lastReports = new Map();
   const entryData = new Map();
-  const lastRunStatus = new Map();   // entry.index -> 'pass' | 'fail'（本轮会话内）
+  // S-UI-4：状态键统一用 entryStateKey(entry)（Case 名优先），index 会被清单重排改变。
+  const lastRunStatus = new Map();   // entryStateKey -> 'pass' | 'fail'（本轮会话内）
   const runEntriesByDir = new Map(); // runDir -> [{name,path,symbol,status,detail,line}]
-  const lastCoverage = new Map();    // entry.index -> {percent, covered, total}（v0.7.0 覆盖率）
-  const lastDrift = new Map();       // entry.index -> 'ok'|'drifted'|'no-baseline'|'missing'（v0.7.0 Case diffing）
+  const lastCoverage = new Map();    // entryStateKey -> {percent, covered, total}（v0.7.0 覆盖率）
+  const lastDrift = new Map();       // entryStateKey -> 'ok'|'drifted'|'no-baseline'|'missing'（v0.7.0 Case diffing）
   const lastFailures = [];           // 最近一次回放的失败明细（name/path/symbol/status/detail），供 AI 分诊（v0.11.0）
   let lastSummary;
+  let currentReportPanel;            // S-UI-8：报告 Webview 单例，复用 + relocate 时 dispose
   const codeLensEmitter = new vscode.EventEmitter();
 
   /** entry -> 绝对路径 + symbol 行号；供跳转/CodeLens 共用。 */
@@ -545,6 +562,11 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     lastFailures.length = 0;
     lastReports.clear();
     snapshotDiffs.clear();
+    // S-UI-8：切根后旧项目的报告面板不能继续复用。
+    if (currentReportPanel) {
+      currentReportPanel.dispose();
+      currentReportPanel = undefined;
+    }
     rebuildWatchers();
     output.appendLine(`Active workbench root: ${root}`);
     applyPrecheck();
@@ -606,7 +628,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
             }));
           } else {
             this.records = (status.entries || []).map((e) => {
-              const drift = lastDrift.get(e.index);
+              const drift = lastDrift.get(entryStateKey(e));
               const driftNote = drift === 'drifted' ? ' · ⚠ source changed' : '';
               return {
                 ...e,
@@ -673,7 +695,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       );
       item.description = [entry.kind || 'scenario', entry.path_type].filter(Boolean).join(' · ')
         + (entry.extends ? ` · ↳ ${entry.extends}` : '');
-      if (lastDrift.get(entry.index) === 'drifted') {
+      if (lastDrift.get(entryStateKey(entry)) === 'drifted') {
         item.description += ' · ⚠ source changed';
       }
       entryData.set(item, entry);
@@ -729,12 +751,21 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
   /** 清单/引用文件 watcher：relocate 换根后按新 config 重建。 */
   let watchers = [];
+  let pendingRefresh = false;
   const rebuildWatchers = () => {
     for (const watcher of watchers) watcher.dispose();
     watchers = [];
     for (const fileName of [config.manifest, config.refs]) {
       const watcher = vscode.workspace.createFileSystemWatcher(`**/${fileName}`);
-      const refresh = () => void refreshAll();
+      // S-UI-2：回放期间刷新会重建 entryData，先把请求入队，回放结束后统一刷新一次。
+      const refresh = () => {
+        if (running) {
+          pendingRefresh = true;
+          output.appendLine('Manifest changed during replay; refresh queued until the run finishes.');
+          return;
+        }
+        void refreshAll();
+      };
       watchers.push(watcher);
       context.subscriptions.push(
         watcher,
@@ -756,6 +787,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
   /** CodeLens/命令入口：为指定文件的函数生成黑盒 Case（生成闭环：草稿→include_refs→自愈→写盘）。 */
   const generateCaseForSymbol = async (uriArg, symbol) => {
+    if (!guardNotRunning()) return;
     const target = uriArg && uriArg.fsPath ? uriArg.fsPath : uriArg;
     if (!target || !symbol) {
       void vscode.window.showWarningMessage('Reelcase：请从 CodeLens 或命令面板触发生成。');
@@ -879,6 +911,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       { language: 'python' },
       {
         provideCodeActions(document, range, codeActionContext) {
+          // S-UI-5：清单坏掉时不再对已失效的 Case 给出灯泡动作。
+          if (!lastStatus) return [];
           const actions = [];
           for (const diag of codeActionContext.diagnostics || []) {
             if (diag.source !== 'Reelcase' || !diag.code) continue;
@@ -931,7 +965,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       lastDrift.clear();
       try {
         const drift = await bbCall('blackbox_case_drift', { manifest: manifestPath });
-        for (const item of drift.entries || []) lastDrift.set(item.index, item.status);
+        for (const item of drift.entries || []) lastDrift.set(entryStateKey(item), item.status);
       } catch (driftError) {
         output.appendLine(`[WARN] drift check failed: ${errorText(driftError)}`);
       }
@@ -946,6 +980,13 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
     } catch (error) {
       lastStatus = undefined;
+      // S-UI-5：清单坏掉时同步清掉旧诊断/失败明细/状态键，避免灯泡与分诊作用在已删 Case 上。
+      clearDiagnostics();
+      lastFailures.length = 0;
+      lastRunStatus.clear();
+      lastCoverage.clear();
+      lastReports.clear();
+      runEntriesByDir.clear();
       const message = errorText(error);
       refsProvider.setError(message);
       entriesProvider.setError(message);
@@ -987,11 +1028,21 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     if (runEntries && runEntries.length) {
       html = injectReportBanner(html, buildReportBanner(runEntries));
     }
-    const panel = vscode.window.createWebviewPanel(
-      'blackboxReport', `Report · ${runDir}`, vscode.ViewColumn.One,
-      { enableScripts: false, enableCommandUris: true, localResourceRoots: [] },
-    );
-    panel.webview.html = html;
+    // S-UI-8：复用同一个报告面板（reveal + 换 html），不再每次新建标签页。
+    if (!currentReportPanel) {
+      currentReportPanel = vscode.window.createWebviewPanel(
+        'blackboxReport', `Report · ${runDir}`, vscode.ViewColumn.One,
+        { enableScripts: false, enableCommandUris: true, localResourceRoots: [] },
+      );
+      context.subscriptions.push(currentReportPanel);
+      if (typeof currentReportPanel.onDidDispose === 'function') {
+        currentReportPanel.onDidDispose(() => { currentReportPanel = undefined; });
+      }
+    } else {
+      currentReportPanel.reveal(vscode.ViewColumn.One);
+      if ('title' in currentReportPanel) currentReportPanel.title = `Report · ${runDir}`;
+    }
+    currentReportPanel.webview.html = html;
     return true;
   };
 
@@ -1059,18 +1110,44 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     let outcome;
     let failure;
     let noRunnable = false;
+    let cancelled = false;
+    let cancellationReported = false;
+    let cancelSubscription;
+    const CANCEL_MESSAGE = '已请求取消，等待 bridge 命令结束（需 bridge 路配合 kill 子进程）';
+    // S-UI-1：取消时置标志、给 TestItem 报错并清理 running；子进程 kill 需 bridge 路配合。
+    const reportCancellation = () => {
+      if (cancellationReported || !run) return;
+      cancellationReported = true;
+      targets.forEach((item) => run.errored(item, new vscode.TestMessage(CANCEL_MESSAGE)));
+    };
+    const requestCancel = () => {
+      if (cancelled) return;
+      cancelled = true;
+      output.appendLine(CANCEL_MESSAGE);
+      reportCancellation();
+    };
+    if (token && token.isCancellationRequested) requestCancel();
+    else if (token && typeof token.onCancellationRequested === 'function') {
+      cancelSubscription = token.onCancellationRequested(requestCancel);
+    }
     try {
       run = controller.createTestRun(request || new vscode.TestRunRequest(targets));
-      const runnable = [];
+      if (cancelled) {
+        reportCancellation();
+        return;
+      }
+      // S-UI-2：runnable 与其 entry 做局部强引用快照，watcher 重建 entryData 也不丢本轮结果。
+      const runSnapshot = [];
       for (const item of targets) {
         run.enqueued(item);
         const entry = entryData.get(item);
-        if (entry && entry.runnable) runnable.push(item);
+        if (entry && entry.runnable) runSnapshot.push({ item, entry });
         else {
           run.skipped(item);
           output.appendLine(`[SKIP] ${item.label}: ${entry ? entry.reason : 'entry not runnable'}`);
         }
       }
+      const runnable = runSnapshot.map((record) => record.item);
       const wholeManifest = runnable.length === allItems.length && targets.length === allItems.length;
       if (!runnable.length) {
         noRunnable = true;
@@ -1078,97 +1155,113 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       } else {
         runnable.forEach((item) => run.started(item));
         outcome = await runEntries(wholeManifest ? undefined : runnable, request, token);
-        const runEntryInfo = [];
-        const infoByResult = new Map(); // 每条 result 单独关联 info，报告横幅只列本 run 的条目
-        const matched = new Set();
-        outcome.results.forEach((result, index) => {
-          // bridge 输出顺序不保证与清单一致：优先按 result.name 匹配，缺名时回退下标。
-          let item = typeof result.name === 'string' && result.name
-            ? runnable.find((candidate, i) => !matched.has(i)
-              && (entryData.get(candidate) || {}).name === result.name)
-            : undefined;
-          let matchedIndex = item ? runnable.indexOf(item) : -1;
-          if (!item && index < runnable.length && !matched.has(index)) {
-            item = runnable[index];
-            matchedIndex = index;
-          }
-          if (!item) return;
-          matched.add(matchedIndex);
-          const entry = entryData.get(item);
-          if (!entry) return;
-          if (result.runDir) lastReports.set(entry.index, result.runDir);
-          const info = { name: result.name || entry.name || `entry_${entry.index + 1}`, path: undefined, symbol: entry.symbol, status: result.status, detail: undefined };
-          if (entry.path) {
-            const src = entrySource(entry);
-            info.path = src ? src.abs : undefined;
-            info.line = src ? src.line : undefined;
-          }
-          const failedCheck = (result.checks || []).find((check) => check.status === 'fail');
-          info.detail = failedCheck ? `${failedCheck.name}: ${failedCheck.detail}` : result.reason;
-          runEntryInfo.push(info);
-          infoByResult.set(result, info);
-          lastRunStatus.set(entry.index, result.status);
-          if (result.status === 'pass') {
-            run.passed(item);
-            return;
-          }
-          const failed = result.checks.find((check) => check.status === 'fail');
-          const detail = failed ? `${failed.name}: ${failed.detail}` : (result.reason || `exit code ${outcome.code}`);
-          const message = new vscode.TestMessage(detail);
-          // 失败原因挂上源码位置：Testing 树点击失败项直接跳到 def 行。
-          const src = entrySource(entry);
-          if (src && src.line && item.uri) {
-            message.location = new vscode.Location(
-              item.uri, new vscode.Range(src.line - 1, 0, src.line - 1, 0),
-            );
-          }
-          run.failed(item, message);
-        });
-        // v0.11.0：记录失败明细，供「AI 分诊失败 Case」命令使用
-        for (const info of runEntryInfo) {
-          if (info.status && info.status !== 'pass') lastFailures.push(info);
-        }
-        // v0.13.0：失败断言注册为 Problems 诊断（红波浪线 + 面板汇总 + 灯泡 Quick Fix）
-        setDiagnosticsFromRun(runEntryInfo);
-        const infosByDir = new Map();
-        for (const result of outcome.results) {
-          if (!result.runDir) continue;
-          const info = infoByResult.get(result);
-          if (!info) continue;
-          if (!infosByDir.has(result.runDir)) infosByDir.set(result.runDir, []);
-          infosByDir.get(result.runDir).push(info);
-        }
-        for (const [dir, infos] of infosByDir) runEntriesByDir.set(dir, infos);
-        if (outcome.summary) lastSummary = outcome.summary;
-        if (outcome.results.length < runnable.length) {
-          const missing = `Workbench output is missing ${runnable.length - outcome.results.length} entry result(s)`;
-          output.appendLine(`[ERROR] ${missing}`);
-          runnable.slice(outcome.results.length).forEach((item) => run.errored(item, new vscode.TestMessage(missing)));
-        }
-        codeLensEmitter.fire();
-        await refreshAll();
-        if (lastFailures.length) {
-          void vscode.window.showInformationMessage(
-            `本次回放 ${lastFailures.length} 个 Case 失败。`,
-            'AI 分诊失败项', '忽略',
-          ).then((picked) => {
-            if (picked === 'AI 分诊失败项') {
-              void vscode.commands.executeCommand('blackbox.triageFailures');
+        if (cancelled) output.appendLine('回放已取消：本轮结果不会写入状态、诊断或报告。');
+        else {
+          const runEntryInfo = [];
+          const infoByResult = new Map(); // 每条 result 单独关联 info，报告横幅只列本 run 的条目
+          const matched = new Set();
+          outcome.results.forEach((result, index) => {
+            // bridge 输出顺序不保证与清单一致：优先按 result.name 匹配，缺名时回退下标。
+            let item = typeof result.name === 'string' && result.name
+              ? runnable.find((candidate, i) => !matched.has(i)
+                && (runSnapshot[i] && runSnapshot[i].entry.name) === result.name)
+              : undefined;
+            let matchedIndex = item ? runnable.indexOf(item) : -1;
+            if (!item && index < runnable.length && !matched.has(index)) {
+              item = runnable[index];
+              matchedIndex = index;
             }
+            if (!item) return;
+            matched.add(matchedIndex);
+            // 用局部快照而非全局 entryData：回放期间 watcher 刷新也不会丢结果。
+            const snapshot = runSnapshot[matchedIndex];
+            const entry = snapshot ? snapshot.entry : entryData.get(item);
+            if (!entry) return;
+            if (result.runDir) lastReports.set(entryStateKey(entry), result.runDir);
+            const info = { name: result.name || entry.name || `entry_${entry.index + 1}`, path: undefined, symbol: entry.symbol, status: result.status, detail: undefined };
+            if (entry.path) {
+              const src = entrySource(entry);
+              info.path = src ? src.abs : undefined;
+              info.line = src ? src.line : undefined;
+            }
+            const failedCheck = (result.checks || []).find((check) => check.status === 'fail');
+            info.detail = failedCheck ? `${failedCheck.name}: ${failedCheck.detail}` : result.reason;
+            runEntryInfo.push(info);
+            infoByResult.set(result, info);
+            lastRunStatus.set(entryStateKey(entry), result.status);
+            if (result.status === 'pass') {
+              run.passed(item);
+              return;
+            }
+            const failed = result.checks.find((check) => check.status === 'fail');
+            const detail = failed ? `${failed.name}: ${failed.detail}` : (result.reason || `exit code ${outcome.code}`);
+            const message = new vscode.TestMessage(detail);
+            // 失败原因挂上源码位置：Testing 树点击失败项直接跳到 def 行。
+            const src = entrySource(entry);
+            if (src && src.line && item.uri) {
+              message.location = new vscode.Location(
+                item.uri, new vscode.Range(src.line - 1, 0, src.line - 1, 0),
+              );
+            }
+            run.failed(item, message);
           });
+          // v0.11.0：记录失败明细，供「AI 分诊失败 Case」命令使用
+          for (const info of runEntryInfo) {
+            if (info.status && info.status !== 'pass') lastFailures.push(info);
+          }
+          // v0.13.0：失败断言注册为 Problems 诊断（红波浪线 + 面板汇总 + 灯泡 Quick Fix）
+          setDiagnosticsFromRun(runEntryInfo);
+          const infosByDir = new Map();
+          for (const result of outcome.results) {
+            if (!result.runDir) continue;
+            const info = infoByResult.get(result);
+            if (!info) continue;
+            if (!infosByDir.has(result.runDir)) infosByDir.set(result.runDir, []);
+            infosByDir.get(result.runDir).push(info);
+          }
+          for (const [dir, infos] of infosByDir) runEntriesByDir.set(dir, infos);
+          if (outcome.summary) lastSummary = outcome.summary;
+          if (outcome.results.length < runnable.length) {
+            const missing = `Workbench output is missing ${runnable.length - outcome.results.length} entry result(s)`;
+            output.appendLine(`[ERROR] ${missing}`);
+            runnable.slice(outcome.results.length).forEach((item) => run.errored(item, new vscode.TestMessage(missing)));
+          }
+          codeLensEmitter.fire();
+          await refreshAll();
+          if (lastFailures.length) {
+            void vscode.window.showInformationMessage(
+              `本次回放 ${lastFailures.length} 个 Case 失败。`,
+              'AI 分诊失败项', '忽略',
+            ).then((picked) => {
+              if (picked === 'AI 分诊失败项') {
+                void vscode.commands.executeCommand('blackbox.triageFailures');
+              }
+            });
+          }
         }
       }
     } catch (error) {
-      failure = errorText(error);
-      output.appendLine(`[ERROR] ${failure}`);
-      if (run) targets.forEach((item) => run.errored(item, new vscode.TestMessage(failure)));
-      output.show(true);
-      await refreshAll();
+      if (!cancelled) {
+        failure = errorText(error);
+        output.appendLine(`[ERROR] ${failure}`);
+        if (run) targets.forEach((item) => run.errored(item, new vscode.TestMessage(failure)));
+        output.show(true);
+        await refreshAll();
+      }
     } finally {
+      if (cancelSubscription && typeof cancelSubscription.dispose === 'function') cancelSubscription.dispose();
       if (run) run.end();
+      // S-UI-1：无论成功/失败/取消，running 都在 finally 无条件复位。
       await setRunning(false);
+      // S-UI-2：回放期间入队的 watcher 刷新，结束后统一补一次。
+      if (pendingRefresh) {
+        pendingRefresh = false;
+        await refreshAll();
+      }
     }
-    if (outcome) await showRunOutcome(outcome);
+    if (cancelled) {
+      void vscode.window.showWarningMessage('回放已取消；bridge 命令可能仍在运行，需 bridge 路配合 kill 子进程。');
+    } else if (outcome) await showRunOutcome(outcome);
     else if (noRunnable) void vscode.window.showWarningMessage('No runnable entries; resolve the reference status first.');
     else if (failure) void vscode.window.showErrorMessage(`Run failed: ${failure}`);
   };
@@ -1250,6 +1343,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     vscode.commands.registerCommand('blackbox.registerRef', async (node) => {
+      if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
       let target = node && node._record && node._record.status === 'unregistered' ? node._record.path : undefined;
@@ -1286,7 +1380,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       const base = requireRoot();
       if (!base) return;
       const entry = resolveEntryNode(node);
-      const nodeRunDir = entry ? lastReports.get(entry.index) : undefined;
+      const nodeRunDir = entry ? lastReports.get(entryStateKey(entry)) : undefined;
       const runDir = nodeRunDir || latestRunDir(root, config.reportsDir);
       if (!runDir) {
         void vscode.window.showWarningMessage(`No openable report under ${config.reportsDir}/ yet.`);
@@ -1364,6 +1458,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     vscode.commands.registerCommand('blackbox.runCoverage', async (node) => {
+      if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
       const focused = resolveEntryNode(node);
@@ -1371,10 +1466,14 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       output.appendLine(`Measuring replay line coverage (per entry): ${manifestPath}`);
       try {
         const result = await bbCall('blackbox_coverage', { manifest: manifestPath });
-        lastCoverage.clear();
-        for (const item of (result.entries || []).filter((e) => !focused || e.name === focused.name)) {
+        // S-UI-9：单点执行只更新 focused 的键，保留其余 Case 的覆盖率（键已改为稳定 name）。
+        const focusedKey = focused ? entryStateKey(focused) : undefined;
+        if (!focused) lastCoverage.clear();
+        else lastCoverage.delete(focusedKey);
+        for (const item of (result.entries || []).filter((e) => !focused || entryStateKey(e) === focusedKey)) {
+          const key = entryStateKey(item);
           if (item.status === 'measured') {
-            lastCoverage.set(item.index, item);
+            lastCoverage.set(key, item);
             const missing = item.missing_lines && item.missing_lines.length
               ? ` · missing: ${item.missing_lines.join(', ')}`
               : '';
@@ -1563,7 +1662,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         const picked = await vscode.window.showQuickPick(
           entries.map((e) => ({
             label: e.name || `entry_${e.index + 1}`,
-            description: [lastRunStatus.get(e.index), e.kind].filter(Boolean).join(' · '),
+            description: [lastRunStatus.get(entryStateKey(e)), e.kind].filter(Boolean).join(' · '),
             entry: e,
           })),
           { placeHolder: '选择要采纳实际输出的 Case（回放异常/超时时不可采纳）' },
@@ -1826,6 +1925,7 @@ module.exports = {
   listRunDirs,
   findRoot,
   findSymbolLine,
+  entryStateKey,
   listDefs,
   isTestLikeFile,
   uncoveredDefs,

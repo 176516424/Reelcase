@@ -7,13 +7,18 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const EXT_ROOT = path.resolve(__dirname, '..');
 const registered = new Map();
 const outputLines = [];
 const diagnosticSets = [];
+let diagnosticClears = 0;
 const watchersCreated = [];
+const runEvents = [];
+const commandCalls = [];
+const panelsCreated = [];
 let codeActionsProvider;
 
 class EventEmitter {
@@ -70,12 +75,20 @@ const itemsCollection = {
 };
 const testController = {
   items: itemsCollection,
-  createTestItem(id, label) { return { id, label, children: itemsCollection }; },
+  // S-UI-10：children 必须是每个 TestItem 自己的数组，不能等于全局 itemsCollection
+  // （否则带 include 的用例会把整棵树当成一个节点递归）。
+  createTestItem(id, label) { return { id, label, children: [] }; },
   createTestRun(request) {
     lastRunRequest = request;
+    const record = (kind, item, message) => runEvents.push({ kind, item, message });
     return {
-      enqueued() {}, started() {}, skipped() {}, passed() {}, failed() {},
-      errored() {}, end() {},
+      enqueued(item) { record('enqueued', item); },
+      started(item) { record('started', item); },
+      skipped(item) { record('skipped', item); },
+      passed(item) { record('passed', item); },
+      failed(item, message) { record('failed', item, message); },
+      errored(item, message) { record('errored', item, message); },
+      end() { record('end'); },
     };
   },
   createRunProfile(label, kind, handler) {
@@ -119,13 +132,21 @@ const vscodeMock = {
     getConfiguration: () => ({
       get: (key, fallback) => (key === 'pythonPath' ? 'python' : fallback),
     }),
+    // S-UI-10：暴露 fire(kind)，测试可在回放 await 期间真实触发 watcher 回调。
     createFileSystemWatcher: (glob) => {
+      const listeners = { change: [], create: [], delete: [] };
+      const bind = (kind) => (fn) => {
+        listeners[kind].push(fn);
+        return { dispose() { const i = listeners[kind].indexOf(fn); if (i >= 0) listeners[kind].splice(i, 1); } };
+      };
       const watcher = {
         glob,
         disposed: false,
-        onDidChange: () => ({ dispose() {} }),
-        onDidCreate: () => ({ dispose() {} }),
-        onDidDelete: () => ({ dispose() {} }),
+        listeners,
+        onDidChange: bind('change'),
+        onDidCreate: bind('create'),
+        onDidDelete: bind('delete'),
+        fire(kind = 'change') { (listeners[kind] || []).slice().forEach((fn) => fn()); },
         dispose() { this.disposed = true; },
       };
       watchersCreated.push(watcher);
@@ -152,7 +173,17 @@ const vscodeMock = {
     showOpenDialog: async () => undefined,
     showInputBox: async () => '把 tag 改成 2026-01-01',
     withProgress: async (options, task) => task({ report() {} }),
-    createWebviewPanel: () => ({ webview: {}, reveal() {}, dispose() {} }),
+    createWebviewPanel: (type, title) => {
+      const panel = {
+        type, title, reveals: 0, disposes: 0,
+        webview: {},
+        reveal() { this.reveals += 1; },
+        onDidDispose(fn) { this.disposeListener = fn; return { dispose() {} }; },
+        dispose() { this.disposes += 1; if (this.disposeListener) this.disposeListener(); },
+      };
+      panelsCreated.push(panel);
+      return panel;
+    },
     onDidChangeTextEditorSelection: (fn) => {
       selectionListeners.push(fn);
       return { dispose() {} };
@@ -163,7 +194,7 @@ const vscodeMock = {
       registered.set(id, fn);
       return { dispose() {} };
     },
-    executeCommand: async () => undefined,
+    executeCommand: async (id, ...args) => { commandCalls.push({ id, args }); return undefined; },
     getCommands: async () => [...registered.keys()],
   },
   tests: { createTestController: () => testController },
@@ -173,7 +204,7 @@ const vscodeMock = {
       diagnosticCollections.push(name);
       return {
         name,
-        clear() {},
+        clear() { diagnosticClears += 1; },
         set(uri, diags) { diagnosticSets.push({ uri, diags: [...diags] }); },
         delete() {},
         dispose() {},
@@ -186,9 +217,36 @@ const vscodeMock = {
   },
 };
 
+// S-UI-10：用哨兵解释器模拟「stdout 前置业务 print 噪音」的 bridge 响应。
+// 解析本身在 extension.js 的 callBridge（bridge 路负责），本测试按预期 API 验证。
+const NOISY_INTERPRETER = '<noisy-bridge-fixture>';
+const realChildProcess = require('node:child_process');
+function noisyChild() {
+  const EventEmitter = require('node:events');
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = { write() {}, end() {}, on() {} };
+  setImmediate(() => {
+    child.stdout.emit('data', Buffer.from('业务 print 噪音\nDEBUG something\n'));
+    child.stdout.emit('data', Buffer.from(JSON.stringify({
+      ok: true, data: { cmd: 'noisy', parsed_last_line: true },
+    }) + '\n'));
+    child.emit('close', 0);
+  });
+  return child;
+}
 const originalLoad = Module._load;
 Module._load = function (request, parent, isMain) {
   if (request === 'vscode') return vscodeMock;
+  if (request === 'child_process' && parent && /[\\/]extension\.js$/.test(parent.filename)) {
+    return {
+      ...realChildProcess,
+      spawn: (py, args, opts) => (py === NOISY_INTERPRETER
+        ? noisyChild()
+        : realChildProcess.spawn(py, args, opts)),
+    };
+  }
   return originalLoad.call(this, request, parent, isMain);
 };
 const extension = require('../extension');
@@ -383,6 +441,7 @@ const ACTIVE_ENTRIES = [
 /** 用可控的 callBridge 激活 Blackbox，不依赖真实 Python 子进程。 */
 async function activateWithBridge(responder) {
   const calls = [];
+  const watcherStart = watchersCreated.length;
   const api = await ui.activateBlackbox(
     { subscriptions: [] },
     async (req) => {
@@ -409,7 +468,7 @@ async function activateWithBridge(responder) {
     vscodeMock,
     () => 'python',
   );
-  return { api, calls };
+  return { api, calls, watchers: watchersCreated.slice(watcherStart) };
 }
 
 const runAllFromProfile = () => runProfileHandler(
@@ -565,13 +624,14 @@ test('快照 diff URI 编码 Case 名；relocate 清空旧状态并重建 watche
   }
 });
 
-test('package.json：版本 0.13.1、命令激活事件与 running 守卫声明齐全', () => {
+test('package.json：版本 0.14.0、命令激活事件与 running 守卫声明齐全', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.13.1');
+  assert.equal(pkg.version, '0.14.0');
   for (const cmd of [
     'blackbox.generateWorkbench', 'blackbox.resyncCases', 'blackbox.healStub',
     'blackbox.driftAnalyze', 'blackbox.triageFailures', 'blackbox.blessCase',
     'blackbox.editCase', 'blackbox.showSnapshotDiff', 'blackbox.recordFromRecordings',
+    'blackbox.generateCaseForSymbol', 'blackbox.registerRef', 'blackbox.runCoverage',
   ]) {
     const def = pkg.contributes.commands.find((c) => c.command === cmd);
     assert.ok(def, `缺少命令定义 ${cmd}`);
@@ -583,4 +643,194 @@ test('package.json：版本 0.13.1、命令激活事件与 running 守卫声明�
   ]) {
     assert(pkg.activationEvents.includes(`onCommand:${cmd}`), `缺少 onCommand:${cmd}`);
   }
+});
+
+// ---------------------------------------------------------------- S-UI W2 稳定性回归
+
+test('回放 await 期间 watcher fire：结果仍写入诊断与 TestItem（S-UI-2）', async () => {
+  diagnosticSets.length = 0;
+  runEvents.length = 0;
+  let release;
+  let fired = false;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const { api, watchers } = await activateWithBridge((req) => {
+    if (req.cmd === 'blackbox_run_workbench') {
+      return gate.then(() => {
+        assert.equal(fired, true, 'watcher fire 必须发生在回放 await 期间');
+        return {
+          code: 1,
+          stdout: [
+            '[FAIL] case_alpha  run_dir=run_alpha',
+            '[FAIL] case_beta  run_dir=run_beta',
+            '汇总: 0/2 通过',
+          ].join('\n'),
+          stderr: '',
+        };
+      });
+    }
+    return undefined;
+  });
+  assert.equal(watchers.length, 2, '应为 manifest/refs 各建一个 watcher');
+  const pending = runAllFromProfile();
+  await new Promise((resolve) => setImmediate(resolve)); // 确保已进入 runEntries 的 await
+  fired = true;
+  watchers.forEach((watcher) => watcher.fire('change'));
+  release();
+  await pending;
+
+  const grouped = diagnosticSets.filter((set) => set.diags.length > 0);
+  assert.equal(grouped.length, 1, '同文件两条失败应落在一个 Uri');
+  assert.deepEqual(grouped[0].diags.map((d) => d.code).sort(), ['case_alpha', 'case_beta']);
+  assert.ok(runEvents.some((e) => e.kind === 'failed' && e.item.label === 'case_beta'),
+    '失败结果必须写回 TestItem');
+  assert.equal(api.lastRunStatus.get('case_alpha'), 'fail');
+  assert.equal(api.lastRunStatus.get('case_beta'), 'fail');
+  assert.equal(api.lastFailuresRef().length, 2);
+  assert.ok(outputLines.some((line) => line.includes('refresh queued')),
+    '回放期间的刷新应入队而不是立即执行');
+});
+
+test('取消令牌生效：running 复位且取消后不写入任何结果（S-UI-1）', async () => {
+  diagnosticSets.length = 0;
+  runEvents.length = 0;
+  commandCalls.length = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let cancelFn;
+  const token = {
+    isCancellationRequested: false,
+    onCancellationRequested(fn) { cancelFn = fn; return { dispose() {} }; },
+  };
+  const { api } = await activateWithBridge((req) => {
+    if (req.cmd === 'blackbox_run_workbench') {
+      return gate.then(() => ({
+        code: 0,
+        stdout: [
+          '[PASS] case_alpha  run_dir=run_alpha',
+          '[PASS] case_beta  run_dir=run_beta',
+          '汇总: 2/2 通过',
+        ].join('\n'),
+        stderr: '',
+      }));
+    }
+    return undefined;
+  });
+  const pending = runProfileHandler({ include: undefined, exclude: undefined }, token);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(typeof cancelFn, 'function', '未注册 onCancellationRequested');
+  cancelFn();
+  release();
+  await pending;
+
+  const runningCalls = commandCalls.filter((c) => c.id === 'setContext' && c.args[0] === 'blackbox.running');
+  assert.ok(runningCalls.length >= 2);
+  assert.equal(runningCalls[runningCalls.length - 1].args[1], false, 'running 未复位');
+  assert.equal(api.lastRunStatus.size, 0, '取消后不应写 lastRunStatus');
+  assert.equal(api.lastFailuresRef().length, 0, '取消后不应写失败明细');
+  assert.equal(diagnosticSets.filter((set) => set.diags.length > 0).length, 0, '取消后不应写诊断');
+  assert.ok(runEvents.some((e) => e.kind === 'errored' && String(e.message && e.message.message).includes('已请求取消')));
+  assert.ok(outputLines.some((line) => line.includes('已请求取消')));
+});
+
+test('写类命令在回放期间被 guardNotRunning 拦住（S-UI-3）', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const { calls } = await activateWithBridge((req) => {
+    if (req.cmd === 'blackbox_run_workbench') {
+      return gate.then(() => ({ code: 0, stdout: '汇总: 2/2 通过', stderr: '' }));
+    }
+    return undefined;
+  });
+  const pending = runAllFromProfile();
+  await new Promise((resolve) => setImmediate(resolve));
+  const before = calls.length;
+  await registered.get('blackbox.generateCaseForSymbol')({ fsPath: 'C:/p/a.py' }, 'fn');
+  await registered.get('blackbox.registerRef')();
+  await registered.get('blackbox.runCoverage')();
+  assert.equal(calls.length, before, '回放期间不应发起写类 bridge 调用');
+  release();
+  await pending;
+});
+
+test('单点覆盖率不清空其它 Case 的覆盖率（S-UI-9）', async () => {
+  const { api } = await activateWithBridge((req) => {
+    if (req.cmd === 'blackbox_coverage') {
+      return {
+        entries: [
+          { index: 0, name: 'case_alpha', status: 'measured', percent: 100, covered: 2, total: 2 },
+          { index: 1, name: 'case_beta', status: 'measured', percent: 50, covered: 1, total: 2 },
+        ],
+        summary: { average_percent: 75, measured: 2 },
+      };
+    }
+    return undefined;
+  });
+  await registered.get('blackbox.runCoverage')();
+  assert.equal(api.lastCoverageRef().size, 2);
+  await registered.get('blackbox.runCoverage')({ name: 'case_alpha', index: 0 });
+  const cov = api.lastCoverageRef();
+  assert.equal(cov.size, 2, '单点执行不应清空全量覆盖率');
+  assert.equal(cov.get('case_beta').percent, 50);
+  assert.equal(cov.get('case_alpha').percent, 100);
+});
+
+test('报告 Webview 复用并在 relocate 时 dispose（S-UI-8）', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-report-'));
+  fs.mkdirSync(path.join(tmp, 'runs', 'demo'), { recursive: true });
+  fs.writeFileSync(path.join(tmp, 'runs', 'demo', 'report.html'), '<html><body>REPORT_BODY</body></html>');
+  fs.writeFileSync(path.join(tmp, 'workbench.json'), JSON.stringify({ schema_version: 'workbench-v1', entries: [] }));
+  const oldFolders = vscodeMock.workspace.workspaceFolders;
+  const oldQuickPick = vscodeMock.window.showQuickPick;
+  panelsCreated.length = 0;
+  vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: tmp } }];
+  vscodeMock.window.showQuickPick = async () => '覆盖原清单（自动备份）';
+  try {
+    await activateWithBridge();
+    await registered.get('blackbox.openReport')();
+    assert.equal(panelsCreated.length, 1);
+    assert.match(panelsCreated[0].webview.html, /REPORT_BODY/);
+    await registered.get('blackbox.openReport')();
+    assert.equal(panelsCreated.length, 1, '重复打开不应新建面板');
+    assert.equal(panelsCreated[0].reveals, 1, '应复用并 reveal 旧面板');
+    await registered.get('blackbox.generateWorkbench')();
+    assert.equal(panelsCreated[0].disposes, 1, 'relocate 应 dispose 旧面板');
+  } finally {
+    vscodeMock.workspace.workspaceFolders = oldFolders;
+    vscodeMock.window.showQuickPick = oldQuickPick;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('清单损坏时清旧状态且 CodeAction 返回空（S-UI-5）', async () => {
+  let broken = false;
+  const { api } = await activateWithBridge((req) => {
+    if (broken && req.cmd === 'blackbox_refs_status') {
+      return { code: 1, stdout: '', stderr: 'manifest is broken' };
+    }
+    return undefined;
+  });
+  api.lastRunStatus.set('case_alpha', 'fail');
+  api.lastCoverageRef().set('case_alpha', { percent: 10 });
+  api.lastReportsRef().set('case_alpha', 'run_a');
+  api.runEntriesByDirRef().set('run_a', [{ name: 'case_alpha' }]);
+  api.lastFailuresRef().push({ name: 'case_alpha' });
+  const clearsBefore = diagnosticClears;
+  broken = true;
+  await registered.get('blackbox.refresh')();
+  assert.ok(diagnosticClears > clearsBefore, '应清理旧诊断');
+  assert.equal(api.lastRunStatus.size, 0);
+  assert.equal(api.lastCoverageRef().size, 0);
+  assert.equal(api.lastReportsRef().size, 0);
+  assert.equal(api.runEntriesByDirRef().size, 0);
+  assert.equal(api.lastFailuresRef().length, 0);
+  const actions = codeActionsProvider.provideCodeActions({}, {}, {
+    diagnostics: [{ source: 'Reelcase', code: 'case_alpha', message: '失败', range: {} }],
+  });
+  assert.deepEqual(actions, []);
+});
+
+test('callBridge 解析 stdout 前置业务 print 噪音，取最后一行 JSON（S-UI-10）', async () => {
+  // 依赖 bridge 路在 extension.js 中实现的「最后一行 JSON」解析。
+  const data = await extension.callBridge({ cmd: 'probe' }, undefined, NOISY_INTERPRETER);
+  assert.deepEqual(data, { cmd: 'noisy', parsed_last_line: true });
 });

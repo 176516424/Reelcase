@@ -117,6 +117,7 @@ python -m reelcase.blackbox.workbench run
 python -m reelcase.blackbox.verify_compat        # migration self-check
 ```
 
+**Stability note (v0.14.0):** read-only replays (including snapshot preview/diff) never modify the golden-master baseline — only an explicit refresh does; on timeout the isolated context is torn down before results are emitted, and cancelling a Testing run marks the items errored, suppresses late results and resets `blackbox.running` (the bridge subprocess kill is coordinated on the bridge side).
 ### Replay executor semantics (important)
 
 - `ast_function` — reads a single source file only; safe for pure functions.
@@ -246,6 +247,8 @@ record_once("src/main.py", "_env_int", args=("TEST_PORT",), kwargs={"default": 8
 
 17. **生成自愈闭环（v0.2.0）**：AI 起草后逐条进程内回放，失败 Case 连同真实报错（异常、断言明细、stderr 尾部）回喂 AI 修复，最多 `healRounds` 轮（默认 2，bridge 命令传 `"healRounds": N`；`0` 表示只验证不修复）。`NameError` 失败自动补 `include_refs`，不消耗 AI 轮次。自愈结束仍失败的 Case 会被放弃，写盘清单只含回放通过的 Case，bridge 响应带逐 Case 的 `heal` 汇总。`Blackbox: 为选中方法生成黑盒 Case` 的单条草稿也会在函数引用模块级符号时自动补 `include_refs`。
 18. **黑盒工作台**：打开含 `workbench.json` 的工作区即自动激活，左侧出现 Blackbox Workbench 面板。常用命令：`Blackbox: Run All`、`Blackbox: Validate Manifest`、`Blackbox: Run Replay Coverage`、`Blackbox: AI Triage Failed Cases (失败一键分诊)`、`Blackbox: AI Edit Case in Natural Language (自然语言改 Case)`、`Blackbox: Show Snapshot Diff (快照基线对比)`；含 v0.10–v0.13 完整命令与设置的表见上方「Black-box workbench commands / Settings」。
+
+**稳定性说明（v0.14.0）：** 只读回放（含快照预览/对比）不改金母版基线，只有显式 refresh 才重建；超时会先拆掉隔离上下文再出结果；在 Testing 视图取消回放会把测试项标为错误、丢弃迟到结果并复位 `blackbox.running`（bridge 子进程 kill 由 bridge 侧配合）。
 
 ### 回放执行语义
 
