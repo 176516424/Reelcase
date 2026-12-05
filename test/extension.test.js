@@ -49,7 +49,8 @@ async function run() {
       'reelcase.generateCaseForSelection',
       'blackbox.validateManifest', 'blackbox.runAll', 'blackbox.runEntry',
       'blackbox.runEntryByIndex', 'blackbox.registerRef', 'blackbox.openReport',
-      'blackbox.refresh', 'blackbox.generateWorkbench', 'blackbox.openSource']) {
+      'blackbox.refresh', 'blackbox.generateWorkbench', 'blackbox.openSource',
+      'blackbox.generateCaseForSymbol']) {
       assert(cmds.includes(c), `命令未注册：${c}`);
     }
   });

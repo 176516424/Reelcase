@@ -133,3 +133,98 @@ test('injectReportBanner 插入 body 开标签后；无 body 原样返回', () =
   assert.match(out, /^<html><body class="x"><div>BANNER<\/div><h1>/);
   assert.equal(ui.injectReportBanner('<html>no-body</html>', '<div>B</div>'), '<html>no-body</html>');
 });
+
+test('listDefs 列出全部 def（含缩进/async），isTestLikeFile 识别测试文件', () => {
+  const source = [
+    'import os',
+    'def top(a, b):',
+    '    return a + b',
+    '',
+    'class K:',
+    '    def method(self):',
+    '        pass',
+    '',
+    'async def fetch(url):',
+    '    return url',
+  ].join('\n');
+  const defs = ui.listDefs(source);
+  assert.deepEqual(defs.map((d) => d.name), ['top', 'method', 'fetch']);
+  assert.deepEqual(defs.map((d) => d.line), [2, 6, 9]);
+  assert.equal(defs[0].params, 'a, b');
+  assert.equal(defs[2].params, 'url');
+  assert.deepEqual(ui.listDefs(''), []);
+  assert.deepEqual(ui.listDefs(undefined), []);
+
+  assert.equal(ui.isTestLikeFile('C:/p/test_calc.py'), true);
+  assert.equal(ui.isTestLikeFile('C:/p/calc_test.py'), true);
+  assert.equal(ui.isTestLikeFile('C:/p/conftest.py'), true);
+  assert.equal(ui.isTestLikeFile('C:/p/tests/util.py'), true);
+  assert.equal(ui.isTestLikeFile('C:/p/src/main.py'), false);
+  assert.equal(ui.isTestLikeFile('C:/p/tests_dir/main.py'), false);
+});
+
+test('uncoveredDefs 剔除下划线与已覆盖符号', () => {
+  const source = [
+    'def covered_one(x):',
+    '    return x',
+    'def _helper(y):',
+    '    return y',
+    'def fresh(z):',
+    '    return z',
+  ].join('\n');
+  assert.deepEqual(
+    ui.uncoveredDefs(source, new Set(['covered_one'])).map((d) => d.name),
+    ['fresh'],
+  );
+  assert.deepEqual(
+    ui.uncoveredDefs(source, []).map((d) => d.name),
+    ['covered_one', 'fresh'],
+  );
+});
+
+test('buildCodeLenses：已覆盖显示回放，未覆盖公开函数显示生成，_ 函数与测试文件不显示', () => {
+  const src = [
+    'def covered_fn(x):',
+    '    return x',
+    'def fresh_fn(y):',
+    '    return y',
+    'def _hidden(z):',
+    '    return z',
+  ].join('\n');
+  const mockVscode = { Range: function Range(a, b, c, d) { this.startLine = a; this.startChar = b; this.endLine = c; this.endChar = d; } };
+  const makeDoc = (fsPath) => ({
+    languageId: 'python',
+    uri: { fsPath },
+    getText: () => src,
+  });
+  const deps = {
+    vscode: mockVscode,
+    root: 'C:/proj',
+    lastRunStatus: new Map([[7, 'pass']]),
+    lastStatus: {
+      manifest_ok: true,
+      entries: [
+        { runnable: true, path: 'src/main.py', symbol: 'covered_fn', name: 'case_covered', index: 7 },
+        { runnable: true, path: 'src/other.py', symbol: 'elsewhere_fn', name: 'case_other', index: 8 },
+      ],
+    },
+  };
+  const lenses = ui.buildCodeLenses(makeDoc('C:/proj/src/main.py'), deps);
+  const titles = lenses.map((l) => l.command.title);
+  assert.ok(titles.some((t) => t.includes('replay case_covered') && t.includes('$(check)')), titles.join('|'));
+  assert.ok(titles.some((t) => t.includes('生成 Case fresh_fn') && t.includes('$(add)')), titles.join('|'));
+  assert.ok(!titles.some((t) => t.includes('_hidden')), titles.join('|'));
+  assert.ok(!titles.some((t) => t.includes('elsewhere_fn')), titles.join('|'));
+  const genLens = lenses.find((l) => l.command.command === 'blackbox.generateCaseForSymbol');
+  assert.equal(genLens.command.arguments[0].fsPath, 'C:/proj/src/main.py');
+  assert.equal(genLens.command.arguments[1], 'fresh_fn');
+
+  // 测试文件：不提供生成透镜
+  const testLenses = ui.buildCodeLenses(makeDoc('C:/proj/tests/test_main.py'), deps);
+  assert.ok(!testLenses.some((l) => l.command.title.includes('生成 Case')));
+  // 非法清单：无任何透镜
+  assert.deepEqual(
+    ui.buildCodeLenses(makeDoc('C:/proj/src/main.py'), { ...deps, lastStatus: { manifest_ok: false, entries: [] } }),
+    [],
+  );
+});

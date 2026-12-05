@@ -73,6 +73,15 @@ record-first 且断言更丰富。v0.4.0 补齐两个最大差距。
 | 2 | ~~PyPI package / PyPI 发布~~ | ~~`pip install reelcase`~~ — won't do: no online package store publishing; CLI usage stays git-clone / VSIX-bundled. / 不做 PyPI 等线上包发布；CLI 用法保持 git clone / 随 VSIX 内置。（决策 2026-12-05） | ❌ Won't do |
 | 3 | Old-vs-new diff replay / 新旧代码对比回放 ✅ Shipped | 同一份清单分别跑新旧两版代码，报告行为差异（workbench `diff` 子命令 / `blackbox_replay_diff`；changed/unchanged/failed 汇总，SHA 漂移放行）。 |
 
+## v0.6.0 — Theme: editor closed loop / 主题：编辑器闭环
+
+**Status: shipped (one-click generate CodeLens).**
+**状态：已发布（一键生成 CodeLens）。**
+
+| # | Item / 条目 | Detail / 说明 |
+|---|---|---|
+| 1 | Generate CodeLens / 一键生成透镜 ✅ Shipped | Uncovered public functions show `$(add) 生成 Case` above the def; one click runs draft → include_refs → self-healing replay → manifest write. / 未覆盖公开函数 def 上方常驻一键生成；点击即走草稿→include_refs→自愈回放→写盘闭环。测试文件与 `_*` 函数排除。 |
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。

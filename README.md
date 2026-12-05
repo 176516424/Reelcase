@@ -69,6 +69,8 @@ or decorate the function (`@record()`) while you run a real flow. Then Command P
 
 **9. Smarter selection hints** — selecting a method only prompts for generation in real source files: test files (`test_*.py`, `*_test.py`, `conftest.py`, `tests/` directories) and `_*` helper functions never trigger the hint, and the prompt previews the proposed inputs from the signature.
 
+**10. One-click generate CodeLens** — public functions not yet covered by the manifest show a persistent `$(add) Reelcase: 生成 Case <name>` CodeLens above the `def` (replay lenses cover the already-registered ones). One click runs the full closed loop: AI draft → static `include_refs` → self-healing replay verification → manifest update. Test files are excluded.
+
 **Generation is self-healing (v0.2.0)** — after the AI drafts cases, Reelcase replays each one in-process; failures are fed back to the AI together with the real error (exception, failed assertions, stderr tail) for up to `healRounds` rounds (default 2, pass `"healRounds": N` in the bridge command; `0` verifies only). `NameError` failures auto-enable `include_refs` without an AI call. Cases still failing after the last round are dropped, so the written manifest only contains replay-verified entries; the bridge response carries a per-case `heal` summary. The single-case draft from `Blackbox: Generate Case for Selected Method` also auto-enables `include_refs` when the function references module-level symbols.
 
 **5. Black-box workbench commands**
@@ -188,6 +190,8 @@ record_once("src/main.py", "_env_int", args=("TEST_PORT",), kwargs={"default": 8
 8. **pytest 集成**：清单 Case 直接变成 pytest 测试项。在项目 `conftest.py` 写 `pytest_plugins = ["reelcase.pytest_plugin"]`，然后 `pytest --reelcase-manifest=workbench.json`。每条 Case 是 `reelcase::<name>`，失败输出逐条断言明细；条目无 expect 时仅做冒烟回放。
 
 9. **更聪明的选中提示**：只有真实源码文件里的公开函数才弹生成提示——测试文件（`test_*.py`、`*_test.py`、`conftest.py`、`tests/` 目录）与 `_*` 辅助函数不再打扰，提示里还会按函数签名展示拟生成的输入。
+
+10. **一键生成 CodeLens**：未被清单覆盖的公开函数，`def` 行上方常驻 `$(add) Reelcase: 生成 Case <名>`（已覆盖函数则显示回放透镜）。点一下即走完整闭环：AI 草稿 → 静态补 `include_refs` → 自愈回放验证 → 写入清单。测试文件不显示。
 
    **生成自愈闭环（v0.2.0）**：AI 起草后逐条进程内回放，失败 Case 连同真实报错（异常、断言明细、stderr 尾部）回喂 AI 修复，最多 `healRounds` 轮（默认 2，bridge 命令传 `"healRounds": N`；`0` 表示只验证不修复）。`NameError` 失败自动补 `include_refs`，不消耗 AI 轮次。自愈结束仍失败的 Case 会被放弃，写盘清单只含回放通过的 Case，bridge 响应带逐 Case 的 `heal` 汇总。`Blackbox: 为选中方法生成黑盒 Case` 的单条草稿也会在函数引用模块级符号时自动补 `include_refs`。
 5. **黑盒工作台**：打开含 `workbench.json` 的工作区即自动激活，左侧出现 Blackbox Workbench 面板；命令见上方英文表格。

@@ -237,6 +237,86 @@ function findSymbolLine(sourceText, symbol) {
   return undefined;
 }
 
+const DEF_LINE_RE = /^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)[ \t]*\(([^)]*)/;
+
+/** 路径归一化（Windows 大小写不敏感），供 CodeLens 匹配文档与清单条目。 */
+function normalizePath(value) {
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/** 列出源码中全部 def 定义：[{name, params, line}]（含任意缩进，行号从 1 起）。 */
+function listDefs(sourceText) {
+  const defs = [];
+  if (typeof sourceText !== 'string') return defs;
+  sourceText.split(/\r?\n/).forEach((text, idx) => {
+    const match = DEF_LINE_RE.exec(text);
+    if (match) defs.push({ name: match[1], params: (match[2] || '').trim(), line: idx + 1 });
+  });
+  return defs;
+}
+
+/** 测试文件（test_*.py / *_test.py / conftest.py / tests 目录）不提供"生成"CodeLens。 */
+function isTestLikeFile(filePath) {
+  const base = path.basename(filePath || '');
+  if (/^(test_.*|.*_test|conftest)\.py$/.test(base)) return true;
+  return /(?:^|[\\/])tests?[\\/]/.test(filePath || '');
+}
+
+/** 未被清单覆盖的公开函数（下划线辅助函数与已覆盖符号剔除）。 */
+function uncoveredDefs(sourceText, coveredNames) {
+  const covered = coveredNames instanceof Set ? coveredNames : new Set(coveredNames || []);
+  return listDefs(sourceText).filter((def) => !def.name.startsWith('_') && !covered.has(def.name));
+}
+
+/**
+ * 构建 CodeLens（纯函数，供测试）：已覆盖函数 → 回放透镜（带上次结果标记）；
+ * 未覆盖公开函数 → 生成透镜（测试文件除外）。
+ * deps: { vscode, root, lastStatus, lastRunStatus }
+ */
+function buildCodeLenses(document, deps) {
+  const { vscode, root, lastStatus, lastRunStatus } = deps;
+  if (document.languageId !== 'python' || !root || !lastStatus || !lastStatus.manifest_ok) return [];
+  const docPath = normalizePath(document.uri.fsPath);
+  const lenses = [];
+  const covered = new Set();
+  for (const entry of lastStatus.entries || []) {
+    if (!entry.runnable || !entry.path || !entry.symbol) continue;
+    const entryAbs = path.isAbsolute(entry.path) ? entry.path : path.join(root, entry.path);
+    if (normalizePath(entryAbs) !== docPath) continue;
+    const line = findSymbolLine(document.getText(), entry.symbol);
+    if (!line) continue;
+    covered.add(entry.symbol);
+    const status = lastRunStatus.get(entry.index);
+    const mark = status === 'pass' ? '$(check)' : status === 'fail' ? '$(x)' : '$(play)';
+    const label = status === 'pass' ? 'passed' : status === 'fail' ? 'failed' : 'not run yet';
+    lenses.push({
+      range: new vscode.Range(line - 1, 0, line - 1, 0),
+      command: {
+        title: `${mark} Reelcase: replay ${entry.name}`,
+        command: 'blackbox.runEntryByIndex',
+        arguments: [entry.index],
+        tooltip: `Replay this blackbox case (last: ${label})`,
+      },
+    });
+  }
+  // v0.6：未被清单覆盖的公开函数提供一键生成 CodeLens（测试文件除外）。
+  if (!isTestLikeFile(document.uri.fsPath)) {
+    for (const def of uncoveredDefs(document.getText(), covered)) {
+      lenses.push({
+        range: new vscode.Range(def.line - 1, 0, def.line - 1, 0),
+        command: {
+          title: `$(add) Reelcase: 生成 Case ${def.name}`,
+          command: 'blackbox.generateCaseForSymbol',
+          arguments: [document.uri, def.name],
+          tooltip: 'AI 生成黑盒 Case 草稿 → 静态补 include_refs → 自动回放验证',
+        },
+      });
+    }
+  }
+  return lenses;
+}
+
 /**
  * 报告 Webview 顶部横幅：列出失败条目并带 command: 跳源码链接。
  * entries: [{name, path, symbol, status, detail}]（path 为绝对路径）。
@@ -387,11 +467,6 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   const runEntriesByDir = new Map(); // runDir -> [{name,path,symbol,status,detail,line}]
   let lastSummary;
   const codeLensEmitter = new vscode.EventEmitter();
-
-  const normalizePath = (value) => {
-    const resolved = path.resolve(value);
-    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-  };
 
   /** entry -> 绝对路径 + symbol 行号；供跳转/CodeLens 共用。 */
   const entrySource = (entry, text) => {
@@ -572,6 +647,44 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
   const bbCall = (cmd, extra = {}) => callBridge({ cmd, root, ...extra }, undefined, effectivePython());
 
+  /** CodeLens/命令入口：为指定文件的函数生成黑盒 Case（生成闭环：草稿→include_refs→自愈→写盘）。 */
+  const generateCaseForSymbol = async (uriArg, symbol) => {
+    const target = uriArg && uriArg.fsPath ? uriArg.fsPath : uriArg;
+    if (!target || !symbol) {
+      void vscode.window.showWarningMessage('Reelcase：请从 CodeLens 或命令面板触发生成。');
+      return;
+    }
+    if (!requireRoot()) return;
+    output.show(true);
+    output.appendLine(`AI 为 ${path.basename(target)}::${symbol} 生成黑盒 Case 草稿`);
+    try {
+      const result = await bbCall('blackbox_generate_case', {
+        manifest: manifestPath,
+        path: target,
+        symbol,
+      });
+      output.appendLine(`已生成 Case「${result.name}」→ ${result.manifest}`);
+      if (result.warning) output.appendLine(`⚠ ${result.warning}`);
+      if (result.entry && result.entry.include_refs) {
+        output.appendLine('静态检测到模块级符号引用，已自动补 include_refs');
+      }
+      await refreshAll();
+      const choice = await vscode.window.showInformationMessage(
+        `Reelcase：已生成黑盒 Case「${result.name}」并回放验证后写入清单。`,
+        '打开 workbench.json',
+      );
+      if (choice === '打开 workbench.json' && vscode.workspace.openTextDocument) {
+        const doc = await vscode.workspace.openTextDocument(result.manifest);
+        await vscode.window.showTextDocument(doc);
+      }
+    } catch (error) {
+      const message = errorText(error);
+      output.appendLine(`[ERROR] ${message}`);
+      output.show(true);
+      void vscode.window.showErrorMessage(`生成 Case 失败：${message}`);
+    }
+  };
+
   // ------------------------------------------------------------ status bar
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
   statusBar.name = 'Reelcase';
@@ -601,29 +714,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   const codeLensProvider = {
     onDidChangeCodeLenses: codeLensEmitter.event,
     provideCodeLenses(document) {
-      if (document.languageId !== 'python' || !root || !lastStatus || !lastStatus.manifest_ok) return [];
-      const docPath = normalizePath(document.uri.fsPath);
-      const lenses = [];
-      for (const entry of lastStatus.entries || []) {
-        if (!entry.runnable || !entry.path || !entry.symbol) continue;
-        const entryAbs = path.isAbsolute(entry.path) ? entry.path : path.join(root, entry.path);
-        if (normalizePath(entryAbs) !== docPath) continue;
-        const line = findSymbolLine(document.getText(), entry.symbol);
-        if (!line) continue;
-        const status = lastRunStatus.get(entry.index);
-        const mark = status === 'pass' ? '$(check)' : status === 'fail' ? '$(x)' : '$(play)';
-        const label = status === 'pass' ? 'passed' : status === 'fail' ? 'failed' : 'not run yet';
-        lenses.push({
-          range: new vscode.Range(line - 1, 0, line - 1, 0),
-          command: {
-            title: `${mark} Reelcase: replay ${entry.name}`,
-            command: 'blackbox.runEntryByIndex',
-            arguments: [entry.index],
-            tooltip: `Replay this blackbox case (last: ${label})`,
-          },
-        });
-      }
-      return lenses;
+      return buildCodeLenses(document, { vscode, root, lastStatus, lastRunStatus });
     },
   };
   context.subscriptions.push(
@@ -877,6 +968,10 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     vscode.commands.registerCommand('blackbox.runAll', async () => {
       const base = requireRoot();
       if (base) await execute();
+    }),
+
+    vscode.commands.registerCommand('blackbox.generateCaseForSymbol', async (uriArg, symbol) => {
+      await generateCaseForSymbol(uriArg, symbol);
     }),
 
     vscode.commands.registerCommand('blackbox.runEntry', async (node) => {
@@ -1137,6 +1232,10 @@ module.exports = {
   listRunDirs,
   findRoot,
   findSymbolLine,
+  listDefs,
+  isTestLikeFile,
+  uncoveredDefs,
+  buildCodeLenses,
   buildReportBanner,
   injectReportBanner,
   activateBlackbox,

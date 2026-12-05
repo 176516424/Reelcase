@@ -3,6 +3,12 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.6.0] - 2026-12-05
+
+### Added
+- One-click generate CodeLens: public functions not yet covered by the manifest show a persistent `$(add) Reelcase: 生成 Case <name>` lens above the `def` (replay lenses cover already-registered functions); one click runs the AI draft → static `include_refs` → self-healing replay verification → manifest update loop. Test files (`test_*`, `*_test.py`, `conftest.py`, `tests/` dirs) are excluded; new command `blackbox.generateCaseForSymbol`.
+- New testable helpers in the UI module: `listDefs`, `isTestLikeFile`, `uncoveredDefs`, `buildCodeLenses`.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
