@@ -52,7 +52,9 @@ class BridgeStabilityTest(unittest.TestCase):
             target = Path(tmp) / "workbench.json"
             original = b'{"keep": true}\n'
             target.write_bytes(original)
-            with mock.patch.object(bridge, "_stage_text", side_effect=OSError("disk full")):
+            # 合并后走 core 的 atomic_io；未合并时走本地 _stage_text，两者都覆盖
+            with mock.patch.object(bridge, "_atomic_write_core",
+                                   side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
                     bridge._atomic_write_text(target, "{}")
             self.assertEqual(target.read_bytes(), original)
