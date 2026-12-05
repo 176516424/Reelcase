@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+# Windows runners default stdout to cp1252; the CLIs print CJK text and
+# ✅/⚠️ markers. Force UTF-8 for every Python invocation on every OS.
+env:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
 jobs:
   test:
     name: ${{ matrix.os }} · py${{ matrix.python }}
