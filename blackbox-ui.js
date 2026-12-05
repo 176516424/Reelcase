@@ -1865,6 +1865,46 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       await refreshAll();
     }),
 
+    // v0.15.0：一键清空所有 Case——只清清单 entries，清空前整份备份（可逆）。
+    // 必须二次确认（modal），并显式告知不会删除场景/快照/运行记录。
+    vscode.commands.registerCommand('blackbox.clearAllCases', async () => {
+      if (!guardNotRunning()) return;
+      const base = requireRoot();
+      if (!base) return;
+      const entries = (lastStatus && lastStatus.entries) || [];
+      if (!entries.length) {
+        void vscode.window.showInformationMessage('Reelcase：当前清单没有 Case，无需清空。');
+        return;
+      }
+      const confirmed = await vscode.window.showWarningMessage(
+        `确定清空全部 ${entries.length} 个 Case 吗？\n\n`
+        + `只会清空 ${config.manifest} 的 entries 数组；原清单会自动备份，`
+        + `场景文件、快照基线与运行记录均保留，可用备份完整回滚。`,
+        { modal: true },
+        '确认清空',
+      );
+      if (confirmed !== '确认清空') return;
+      output.show(true);
+      output.appendLine(`清空所有 Case（共 ${entries.length} 个）…`);
+      try {
+        const result = await bbCall('blackbox_clear_all_cases', { manifest: manifestPath });
+        if (result.already_empty) {
+          void vscode.window.showInformationMessage('Reelcase：清单已是空的。');
+          return;
+        }
+        output.appendLine(`已清空 ${result.cleared} 个 Case。`);
+        if (result.backup) output.appendLine(`原清单备份：${result.backup}`);
+        await refreshAll();
+        void vscode.window.showInformationMessage(
+          `Reelcase：已清空 ${result.cleared} 个 Case；原清单已备份，可随时回滚。`);
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] 清空失败：${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`清空 Case 失败：${message}`);
+      }
+    }),
+
     vscode.commands.registerCommand('blackbox.openSource', async (fsPath, line) => {
       if (typeof fsPath !== 'string' || !fs.existsSync(fsPath)) {
         void vscode.window.showWarningMessage(`Source not found: ${fsPath}`);

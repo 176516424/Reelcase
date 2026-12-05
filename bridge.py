@@ -2165,6 +2165,55 @@ def _bless_backup(manifest: Path) -> str:
     return str(_backup_path(manifest, "bless"))
 
 
+def cmd_blackbox_clear_all_cases(req: dict) -> dict:
+    """一键清空所有 Case（v0.15.0）：只清 workbench.json 的 entries 数组。
+
+    清空前把原清单整份备份到同目录（.bak-clear-<stamp>），走原子写 + 文件
+    守卫，避免并发覆盖。refs / options / 场景文件 / 快照 / 运行记录一律保留，
+    因此可用备份文件完整回滚；UI 侧必须先弹二次确认再调本命令。
+    """
+    _, harness, workbench = _bb_context(req)
+    manifest = _resolve_manifest(req)
+    guard = _FileGuard(manifest)
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"清单格式不是 JSON 对象：{manifest}")
+    entries = raw.get("entries")
+    if not isinstance(entries, list):
+        raise ValueError(f"清单缺少 entries 数组：{manifest}")
+    removed = len(entries)
+    if removed == 0:
+        return {"cleared": 0, "backup": None, "manifest": str(manifest),
+                "already_empty": True}
+
+    # 先校验清单本身可解析，避免把坏清单清空后留下无效的回滚点。
+    try:
+        workbench.validate_manifest(
+            json.loads(json.dumps(raw, ensure_ascii=False)))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"清单校验失败，拒绝清空：{exc}") from exc
+
+    backup = str(_backup_path(manifest, "clear"))
+    shutil.copy2(manifest, backup)
+    try:
+        guard.check()
+        cleared = dict(raw)
+        cleared["entries"] = []
+        _atomic_write_text(
+            manifest, json.dumps(cleared, ensure_ascii=False, indent=2) + "\n")
+    except BaseException:
+        # 只在清单仍是我们读入时的原样（写失败未落盘）才回滚；若并发冲突
+        # 已让外部修改落盘，绝不覆盖别人的更新，只清掉孤儿备份。
+        try:
+            if guard._token(manifest) == guard.token:
+                shutil.copy2(backup, manifest)
+        finally:
+            Path(backup).unlink(missing_ok=True)
+        raise
+    return {"cleared": removed, "backup": backup, "manifest": str(manifest),
+            "already_empty": False}
+
+
 def _snapshot_baseline_path(harness, entry: dict) -> Path:
     """按 harness 同口径算出 Case 的快照基线真实路径。"""
     config = harness.load_config()
@@ -2583,6 +2632,7 @@ HANDLERS = {
     "blackbox_drift_analyze": cmd_blackbox_drift_analyze,
     "blackbox_triage_failures": cmd_blackbox_triage_failures,
     "blackbox_bless_case": cmd_blackbox_bless_case,
+    "blackbox_clear_all_cases": cmd_blackbox_clear_all_cases,
     "blackbox_edit_case": cmd_blackbox_edit_case,
     "blackbox_snapshot_preview": cmd_blackbox_snapshot_preview,
     "blackbox_snapshot": cmd_blackbox_snapshot,

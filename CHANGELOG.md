@@ -8,6 +8,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.15.0] - 2026-12-05
+
+### Added
+- [Clear All Cases] 一键清空所有 Case：命令面板 `Blackbox: Clear All Cases` 与 Test Entries 视图工具栏的垃圾桶按钮，二次确认（modal）后清空 `workbench.json` 的 `entries` 数组。 / One-click clear of all cases from the command palette and the Test Entries view title, with a modal confirmation before wiping the manifest `entries` array.
+- 清空前整份备份原清单到同目录（`.bak-clear-<stamp>`），走原子写 + mtime/size 文件守卫防并发覆盖；并发冲突时保留外部修改、只清孤儿备份。 / Full manifest backup before wipe (`.bak-clear-<stamp>`), atomic write plus mtime/size guard against lost updates; external edits are preserved on conflict.
+- `refs` / `options` / 场景文件 / 快照基线 / `runs/` 运行记录一律保留，可用备份文件完整回滚。 / refs, options, scenario files, snapshot baselines and run records are left untouched; full rollback via the backup file.
+- 新 bridge 命令 `blackbox_clear_all_cases` + 3 条回归测试（清空+备份+字段保留、空清单幂等、并发写拒绝）。 / New bridge command plus 3 regression tests.
+
 ## [0.14.0] - 2026-12-05
 
 Stability wave W2: every P0 and P1 finding from the cross-area stability review
