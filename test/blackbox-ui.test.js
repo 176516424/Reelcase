@@ -200,7 +200,7 @@ test('buildCodeLenses：已覆盖显示回放，未覆盖公开函数显示生�
   const deps = {
     vscode: mockVscode,
     root: 'C:/proj',
-    lastRunStatus: new Map([[7, 'pass']]),
+    lastRunStatus: new Map([['case_covered', 'pass']]),
     lastStatus: {
       manifest_ok: true,
       entries: [
@@ -251,7 +251,7 @@ test('buildCodeLenses：回放透镜带覆盖率标签与漂移标记（v0.7.0�
   // 覆盖率标签
   const withCov = ui.buildCodeLenses(makeDoc(), {
     ...base,
-    lastCoverage: new Map([[7, { percent: 100, covered: 2, total: 2 }]]),
+    lastCoverage: new Map([['case_cov', { percent: 100, covered: 2, total: 2 }]]),
   });
   const covLens = withCov.find((l) => l.command.command === 'blackbox.runEntryByIndex');
   assert.match(covLens.command.title, /· 100%/);
@@ -259,7 +259,7 @@ test('buildCodeLenses：回放透镜带覆盖率标签与漂移标记（v0.7.0�
   // 漂移：未跑过时用 $(warning) 标记，tooltip 说明
   const withDrift = ui.buildCodeLenses(makeDoc(), {
     ...base,
-    lastDrift: new Map([[7, 'drifted']]),
+    lastDrift: new Map([['case_cov', 'drifted']]),
   });
   const driftLens = withDrift.find((l) => l.command.command === 'blackbox.runEntryByIndex');
   assert.match(driftLens.command.title, /\$\(warning\)/);
@@ -267,8 +267,8 @@ test('buildCodeLenses：回放透镜带覆盖率标签与漂移标记（v0.7.0�
   // 两者叠加
   const both = ui.buildCodeLenses(makeDoc(), {
     ...base,
-    lastCoverage: new Map([[7, { percent: 75, covered: 3, total: 4 }]]),
-    lastDrift: new Map([[7, 'drifted']]),
+    lastCoverage: new Map([['case_cov', { percent: 75, covered: 3, total: 4 }]]),
+    lastDrift: new Map([['case_cov', 'drifted']]),
   });
   const bothLens = both.find((l) => l.command.command === 'blackbox.runEntryByIndex');
   assert.match(bothLens.command.title, /· 75%/);
@@ -277,4 +277,43 @@ test('buildCodeLenses：回放透镜带覆盖率标签与漂移标记（v0.7.0�
   const plain = ui.buildCodeLenses(makeDoc(), base);
   const plainLens = plain.find((l) => l.command.command === 'blackbox.runEntryByIndex');
   assert.match(plainLens.command.title, /\$\(play\) Reelcase: replay case_cov$/);
+});
+
+test('entryStateKey 用 Case 名做稳定键，index 重排后仍指向同一 Case', () => {
+  assert.equal(ui.entryStateKey({ name: 'case_beta', index: 0 }), 'case_beta');
+  assert.equal(ui.entryStateKey({ name: 'case_beta', index: 1 }), 'case_beta');
+  assert.equal(ui.entryStateKey({ index: 3 }), 'entry_3');
+  assert.equal(ui.entryStateKey(undefined), 'entry_0');
+});
+
+test('buildCodeLenses 全文只取一次；状态键按 Case 名而非 index 读取（S-UI-4/7）', () => {
+  const src = 'def covered_fn(x):\n    return x\n';
+  let getTextCalls = 0;
+  const mockVscode = { Range: function Range(a, b, c, d) { this.startLine = a; this.startChar = b; this.endLine = c; this.endChar = d; } };
+  const doc = {
+    languageId: 'python',
+    uri: { fsPath: 'C:/proj/src/main.py' },
+    getText: () => { getTextCalls += 1; return src; },
+  };
+  // 大量条目 + 一次状态查询：旧实现每条 Case 都会再取一次全文并 split。
+  const entries = Array.from({ length: 50 }, (_, i) => ({
+    runnable: true, path: 'src/main.py', symbol: 'covered_fn', name: `case_${i}`, index: i,
+  }));
+  const lenses = ui.buildCodeLenses(doc, {
+    vscode: mockVscode,
+    root: 'C:/proj',
+    lastStatus: { manifest_ok: true, entries },
+    lastRunStatus: new Map([['case_7', 'fail'], [7, 'pass']]),
+    lastCoverage: new Map([['case_7', { percent: 80, covered: 4, total: 5 }]]),
+    lastDrift: new Map([['case_7', 'drifted']]),
+  });
+  assert.equal(getTextCalls, 1, 'provideCodeLenses 只能调用一次 document.getText()');
+  const lens7 = lenses.find((l) => l.command.title.includes('case_7'));
+  assert.ok(lens7, 'case_7 透镜缺失');
+  assert.match(lens7.command.title, /\$\(x\)/);
+  assert.match(lens7.command.title, /· 80%/);
+  assert.match(lens7.command.tooltip, /source changed/);
+  // 旧 index 键不应被误读为 case_7 的状态
+  const lens6 = lenses.find((l) => l.command.title.includes('case_6'));
+  assert.match(lens6.command.title, /\$\(play\)/);
 });
