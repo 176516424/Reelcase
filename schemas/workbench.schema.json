@@ -184,6 +184,18 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "description": "Timeout in seconds for this entry, overriding options.timeout."
+        },
+        "source_sha256": {
+          "type": "string",
+          "minLength": 1,
+          "description": "SHA256 of the target source recorded when the case was created (v0.7.0 Case diffing); compared against the current file to detect drift. Old manifests without this field fall back to the registered refs fingerprint."
+        },
+        "stub_imports": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Root module names stubbed during recording (v0.7.0 tolerant recording); the same stubs are preinstalled before replay so recording and replay behave identically."
         }
       },
       "allOf": [

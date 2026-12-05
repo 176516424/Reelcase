@@ -259,6 +259,258 @@ class BlackboxCoreTest(unittest.TestCase):
         self.assertTrue(result["entry"]["include_refs"])
 
 
+class CaseDriftTest(unittest.TestCase):
+    """v0.7.0 Case diffing：源码 SHA 基线漂移检测与重登记。"""
+
+    def tearDown(self):
+        paths.set_root(ROOT)
+        from reelcase.blackbox import workbench as wb_mod
+        wb_mod.ROOT = ROOT
+        wb_mod.REFS_FILE = ROOT / "refs.json"
+        wb_mod.DEFAULT_MANIFEST = ROOT / "workbench.json"
+
+    def _make_project(self, root: Path, body: str = "    return n * 2") -> Path:
+        import bridge  # noqa: PLC0415
+
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "lib.py").write_text(
+            f"def scale(n):\n{body}\n", encoding="utf-8"
+        )
+        manifest = root / "workbench.json"
+        manifest.write_text(json.dumps({
+            "schema_version": workbench.SCHEMA_VERSION,
+            "name": "drift-wb",
+            "refs": [],
+            "entries": [{
+                "name": "scale", "path": "lib.py", "kind": "ast_function",
+                "symbol": "scale", "inputs": {"n": 4},
+                "source_sha256": bridge._file_sha256(root / "lib.py"),
+            }],
+            "options": {"timeout": 30},
+        }, ensure_ascii=False), encoding="utf-8")
+        return manifest
+
+    def test_drift_status_ok_then_drifted_then_resync(self):
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._make_project(root)
+            result = bridge.cmd_blackbox_case_drift({"root": str(root)})
+            self.assertEqual(result["entries"][0]["status"], "ok")
+            self.assertEqual(result["updated"], [])
+
+            (root / "lib.py").write_text("def scale(n):\n    return n * 3\n", encoding="utf-8")
+            result = bridge.cmd_blackbox_case_drift({"root": str(root)})
+            self.assertEqual(result["entries"][0]["status"], "drifted")
+            self.assertEqual(result["updated"], [])
+            self.assertNotEqual(
+                result["entries"][0]["current"], result["entries"][0]["baseline"]
+            )
+
+            result = bridge.cmd_blackbox_case_drift({"root": str(root), "resync": True})
+            self.assertEqual(result["updated"], ["scale"])
+            self.assertTrue(result["backup"])
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(
+                data["entries"][0]["source_sha256"],
+                bridge._file_sha256(root / "lib.py"),
+            )
+            result = bridge.cmd_blackbox_case_drift({"root": str(root)})
+            self.assertEqual(result["entries"][0]["status"], "ok")
+
+    def test_no_baseline_and_missing_statuses(self):
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "present.py").write_text("def a():\n    return 1\n", encoding="utf-8")
+            root.mkdir(exist_ok=True)
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "drift-wb",
+                "refs": [],
+                "entries": [
+                    {"name": "old_case", "path": "present.py", "kind": "ast_function",
+                     "symbol": "a", "inputs": {}},
+                    {"name": "gone_case", "path": "absent.py", "kind": "ast_function",
+                     "symbol": "a", "inputs": {}},
+                ],
+                "options": {"timeout": 30},
+            }, ensure_ascii=False), encoding="utf-8")
+            result = bridge.cmd_blackbox_case_drift({"root": str(root)})
+            statuses = {e["name"]: e["status"] for e in result["entries"]}
+            self.assertEqual(statuses["old_case"], "no-baseline")
+            self.assertEqual(statuses["gone_case"], "missing")
+
+    def test_record_case_registered_in_handlers(self):
+        """回归：blackbox_record_case 必须注册进 HANDLERS（v0.4.0 曾漏注册导致 UI 报未知命令）。"""
+        import bridge  # noqa: PLC0415
+        self.assertIn("blackbox_record_case", bridge.HANDLERS)
+        self.assertIn("blackbox_case_drift", bridge.HANDLERS)
+        self.assertIn("blackbox_coverage", bridge.HANDLERS)
+
+    def test_manifest_accepts_source_sha256_and_stub_imports(self):
+        data = {
+            "schema_version": workbench.SCHEMA_VERSION, "name": "wb",
+            "refs": [],
+            "entries": [{
+                "name": "e", "path": "a.py", "kind": "ast_function", "symbol": "f",
+                "inputs": {}, "expect": {},
+                "source_sha256": "a" * 64, "stub_imports": ["flask"],
+            }],
+        }
+        workbench.validate_manifest(data)
+        bad = {**data, "entries": [{**data["entries"][0], "stub_imports": [1]}]}
+        with self.assertRaises(workbench.ManifestError):
+            workbench.validate_manifest(bad)
+        scene = scene_loader.validate({
+            "schema_version": "v1", "name": "s",
+            "target": {"path": "a.py", "kind": "ast_function", "symbol": "f",
+                       "stub_imports": ["flask"]},
+        })
+        self.assertEqual(scene["target"]["stub_imports"], ["flask"])
+        with self.assertRaises(scene_loader.SchemaError):
+            scene_loader.validate({
+                "schema_version": "v1", "name": "s",
+                "target": {"path": "a.py", "kind": "subprocess", "stub_imports": ["flask"]},
+            })
+
+
+class CoverageTest(unittest.TestCase):
+    """v0.7.0 覆盖率闭环：sys.settrace 进程内统计目标函数行覆盖。"""
+
+    def tearDown(self):
+        paths.set_root(ROOT)
+        from reelcase.blackbox import workbench as wb_mod
+        wb_mod.ROOT = ROOT
+        wb_mod.REFS_FILE = ROOT / "refs.json"
+        wb_mod.DEFAULT_MANIFEST = ROOT / "workbench.json"
+
+    def test_bridge_coverage_measures_line_coverage(self):
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lib.py").write_text(
+                "def scale(n):\n"
+                "    return n * 2\n"
+                "\n"
+                "def grade(score):\n"
+                "    if score >= 90:\n"
+                "        return 'A'\n"
+                "    return 'B'\n",
+                encoding="utf-8",
+            )
+            (root / "framework_config.json").write_text(json.dumps({
+                "runs_dir": "runs", "redact_patterns": [], "redaction_placeholder": "<REDACTED>",
+                "default_timeout": 30, "factory_allowlist": [],
+                "vcr": {"py_deps_dir": "", "default_mode": "replay", "cassettes_dir": "cassettes"},
+            }), encoding="utf-8")
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "cov-wb",
+                "refs": [],
+                "entries": [
+                    {"name": "scale", "path": "lib.py", "kind": "ast_function",
+                     "symbol": "scale", "inputs": {"n": 4}},
+                    {"name": "grade", "path": "lib.py", "kind": "ast_function",
+                     "symbol": "grade", "inputs": {"score": 50}},
+                ],
+                "options": {"timeout": 30},
+            }, ensure_ascii=False), encoding="utf-8")
+            result = bridge.cmd_blackbox_coverage({"root": str(root)})
+            self.assertEqual(result["schema_version"], "coverage-v1")
+            items = {e["name"]: e for e in result["entries"]}
+            self.assertEqual(items["scale"]["status"], "measured")
+            self.assertEqual(items["scale"]["percent"], 100)
+            self.assertEqual(items["grade"]["percent"], 75, json.dumps(items["grade"]))
+            self.assertEqual(items["grade"]["missing_lines"], [6])
+            self.assertEqual(result["summary"]["measured"], 2)
+            self.assertEqual(result["summary"]["average_percent"], 88)
+
+    def test_coverage_skips_scenario_backend(self):
+        import bridge  # noqa: PLC0415
+        from reelcase.blackbox import coverage_run
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "cov-skip",
+                "refs": [],
+                "entries": [
+                    {"name": "sub", "path": "gone.py", "kind": "subprocess", "argv": []},
+                ],
+                "options": {"timeout": 30},
+            }, ensure_ascii=False), encoding="utf-8")
+            result = coverage_run.run_manifest_coverage(str(manifest), str(root))
+            self.assertEqual(result["entries"][0]["status"], "skipped")
+            self.assertIn("不统计", result["entries"][0]["reason"])
+            self.assertIsNone(result["summary"]["average_percent"])
+
+
+class TolerantRecordingTest(unittest.TestCase):
+    """v0.7.0 录制去侵入：顶层 import 缺失时桩模块顶住录制，转 Case 后回放一致。"""
+
+    def tearDown(self):
+        paths.set_root(ROOT)
+        from reelcase.blackbox import workbench as wb_mod
+        wb_mod.ROOT = ROOT
+        wb_mod.REFS_FILE = ROOT / "refs.json"
+        wb_mod.DEFAULT_MANIFEST = ROOT / "workbench.json"
+
+    def test_tolerant_record_stub_convert_and_replay(self):
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "flaky_dep_mod.py").write_text(
+                "import http_extra\n"
+                "\n"
+                "def width(s, pad_to=1):\n"
+                "    http_extra.pad(s)\n"
+                "    return len(s) + pad_to\n",
+                encoding="utf-8",
+            )
+            out = root / "workbench.recordings.jsonl"
+            record = recorder.record_once(
+                str(root / "flaky_dep_mod.py"), "width",
+                args=("ab",), kwargs={"pad_to": 2}, out=out, tolerant=True,
+            )
+            self.assertTrue(record["replayable"], record["warnings"])
+            self.assertEqual(record["stubbed_imports"], ["http_extra"])
+            self.assertTrue(any("桩" in w for w in record["warnings"]))
+            self.assertEqual(record["return_value"], 4)
+            self.assertEqual(record["inputs"], {"s": "ab", "pad_to": 2})
+
+            (root / "framework_config.json").write_text(json.dumps({
+                "runs_dir": "runs", "redact_patterns": [], "redaction_placeholder": "<REDACTED>",
+                "default_timeout": 30, "factory_allowlist": [],
+                "vcr": {"py_deps_dir": "", "default_mode": "replay", "cassettes_dir": "cassettes"},
+            }), encoding="utf-8")
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION, "name": "stub-wb",
+                "refs": [], "entries": [], "options": {"timeout": 30},
+            }, ensure_ascii=False), encoding="utf-8")
+            result = bridge.cmd_blackbox_record_case({"root": str(root)})
+            self.assertEqual(result["added"], ["record_width"], json.dumps(result["dropped"]))
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            entry = data["entries"][0]
+            self.assertEqual(entry["stub_imports"], ["http_extra"])
+            self.assertTrue(entry.get("source_sha256"))
+            # 回放侧装同一批桩，行为与录制一致 → 全绿
+            with contextlib.redirect_stdout(io.StringIO()) as captured:
+                rc = workbench.cmd_run(str(manifest))
+            self.assertEqual(rc, 0, captured.getvalue())
+
+    def test_tolerant_false_still_requires_importable_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module = Path(tmp) / "mod.py"
+            module.write_text("import http_extra\ndef f():\n    return 1\n", encoding="utf-8")
+            with self.assertRaises(ModuleNotFoundError):
+                recorder.record_once(str(module), "f", args=(), out=Path(tmp) / "rec.jsonl")
+
+
 if __name__ == "__main__":
     unittest.main()
 

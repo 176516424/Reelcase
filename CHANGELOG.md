@@ -3,6 +3,19 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.7.0] - 2026-12-05
+
+Theme: Python-only depth — coverage closed loop, Case diffing, tolerant recording.
+
+### Added
+- Coverage closed loop: bridge command `blackbox_coverage` + VS Code command `Blackbox: Run Replay Coverage`. Replay runs under `sys.settrace` (stdlib, zero third-party deps; the timeout daemon thread is covered via `threading.settrace`) and reports per-case line coverage of the target function (executable lines from AST, docstrings excluded); `scenario`/`subprocess` backends are honestly skipped. The replay CodeLens shows `· N%` and the tooltip carries covered/total lines.
+- Case diffing: bridge command `blackbox_case_drift` (+ `resync: true`) compares each case's registered source baseline (`source_sha256`, falling back to registered refs) against the current file, classifying entries ok / drifted / no-baseline / missing; VS Code command `Blackbox: Resync Drifted Cases` re-registers drifted baselines with an automatic manifest backup. The Testing tree and the entries tree annotate drifted cases with `⚠ source changed`; the replay lens switches to `$(warning)` until replayed or resynced.
+- Tolerant recording (`recorder.record_once(..., tolerant=True)`): when the target module's top-level third-party imports are missing (flask etc.), missing modules are stubbed via PEP 562 stub modules so the real call can still be recorded; the stub list travels with the recording (`stubbed_imports`) into the manifest entry (`stub_imports`) and the replay executors preinstall the same stubs, keeping recording and replay behavior identical. Stubs are explicitly declared stand-ins, never disguised as real dependencies.
+- All newly created cases (generate-case, AI workbench generation, recording conversion) now register `source_sha256` for drift detection.
+
+### Fixed
+- `blackbox_record_case` was defined but never registered in the bridge `HANDLERS` map, so the "Convert Recordings to Cases" editor command failed with "unknown command" (regression test added).
+
 ## [0.6.0] - 2026-12-05
 
 ### Added
@@ -23,7 +36,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ## [Unreleased]
 
 ### Planned
-- (open) Case diffing in the Testing tree; JS/TS ast_function equivalents.
+- (open) JS/TS ast_function equivalents.
 
 ### Won't do (decision 2026-12-05)
 - Online store publishing of any kind: VS Code Marketplace, Open VSX, PyPI. Distribution stays manual VSIX + GitHub Releases; CLI usage stays git-clone / bundled with the VSIX.

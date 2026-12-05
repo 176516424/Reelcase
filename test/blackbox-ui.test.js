@@ -228,3 +228,53 @@ test('buildCodeLenses：已覆盖显示回放，未覆盖公开函数显示生�
     [],
   );
 });
+
+test('buildCodeLenses：回放透镜带覆盖率标签与漂移标记（v0.7.0）', () => {
+  const src = 'def covered_fn(x):\n    return x\n';
+  const mockVscode = { Range: function Range(a, b, c, d) { this.startLine = a; this.startChar = b; this.endLine = c; this.endChar = d; } };
+  const makeDoc = () => ({
+    languageId: 'python',
+    uri: { fsPath: 'C:/proj/src/main.py' },
+    getText: () => src,
+  });
+  const base = {
+    vscode: mockVscode,
+    root: 'C:/proj',
+    lastRunStatus: new Map(),
+    lastStatus: {
+      manifest_ok: true,
+      entries: [
+        { runnable: true, path: 'src/main.py', symbol: 'covered_fn', name: 'case_cov', index: 7 },
+      ],
+    },
+  };
+  // 覆盖率标签
+  const withCov = ui.buildCodeLenses(makeDoc(), {
+    ...base,
+    lastCoverage: new Map([[7, { percent: 100, covered: 2, total: 2 }]]),
+  });
+  const covLens = withCov.find((l) => l.command.command === 'blackbox.runEntryByIndex');
+  assert.match(covLens.command.title, /· 100%/);
+  assert.match(covLens.command.tooltip, /line coverage 100% \(2\/2\)/);
+  // 漂移：未跑过时用 $(warning) 标记，tooltip 说明
+  const withDrift = ui.buildCodeLenses(makeDoc(), {
+    ...base,
+    lastDrift: new Map([[7, 'drifted']]),
+  });
+  const driftLens = withDrift.find((l) => l.command.command === 'blackbox.runEntryByIndex');
+  assert.match(driftLens.command.title, /\$\(warning\)/);
+  assert.match(driftLens.command.tooltip, /source changed/);
+  // 两者叠加
+  const both = ui.buildCodeLenses(makeDoc(), {
+    ...base,
+    lastCoverage: new Map([[7, { percent: 75, covered: 3, total: 4 }]]),
+    lastDrift: new Map([[7, 'drifted']]),
+  });
+  const bothLens = both.find((l) => l.command.command === 'blackbox.runEntryByIndex');
+  assert.match(bothLens.command.title, /· 75%/);
+  assert.match(bothLens.command.tooltip, /source changed/);
+  // deps 缺省（旧调用方）不受影响
+  const plain = ui.buildCodeLenses(makeDoc(), base);
+  const plainLens = plain.find((l) => l.command.command === 'blackbox.runEntryByIndex');
+  assert.match(plainLens.command.title, /\$\(play\) Reelcase: replay case_cov$/);
+});

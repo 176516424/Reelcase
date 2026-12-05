@@ -71,6 +71,12 @@ or decorate the function (`@record()`) while you run a real flow. Then Command P
 
 **10. One-click generate CodeLens** — public functions not yet covered by the manifest show a persistent `$(add) Reelcase: 生成 Case <name>` CodeLens above the `def` (replay lenses cover the already-registered ones). One click runs the full closed loop: AI draft → static `include_refs` → self-healing replay verification → manifest update. Test files are excluded.
 
+**11. Replay coverage closed loop (v0.7.0)** — `Blackbox: Run Replay Coverage` runs the manifest under stdlib `sys.settrace` (zero third-party deps) and reports per-case line coverage of the target function; the replay CodeLens shows `· N%` with covered/total in the tooltip. `scenario`/`subprocess` backends are honestly skipped (they run outside the in-process tracer).
+
+**12. Case diffing (v0.7.0)** — every case registers the target's `source_sha256` at creation. Drift is classified per entry (ok / drifted / no-baseline / missing), the Testing tree annotates drifted cases with `⚠ source changed`, and `Blackbox: Resync Drifted Cases` re-registers baselines with an automatic manifest backup — the manifest always tells you which cases were created against which source.
+
+**13. Tolerant recording (v0.7.0)** — when the target module's top-level third-party imports are missing (flask etc.), `record_once(..., tolerant=True)` stubs them with PEP 562 stub modules so the real call is still recorded; the stub list flows into the manifest entry (`stub_imports`) and replay preinstalls the same stubs, so recording and replay behave identically. Stubs are explicit stand-ins, never disguised as real dependencies.
+
 **Generation is self-healing (v0.2.0)** — after the AI drafts cases, Reelcase replays each one in-process; failures are fed back to the AI together with the real error (exception, failed assertions, stderr tail) for up to `healRounds` rounds (default 2, pass `"healRounds": N` in the bridge command; `0` verifies only). `NameError` failures auto-enable `include_refs` without an AI call. Cases still failing after the last round are dropped, so the written manifest only contains replay-verified entries; the bridge response carries a per-case `heal` summary. The single-case draft from `Blackbox: Generate Case for Selected Method` also auto-enables `include_refs` when the function references module-level symbols.
 
 **5. Black-box workbench commands**
@@ -80,6 +86,8 @@ or decorate the function (`@record()`) while you run a real flow. Then Command P
 | `Blackbox: Generate Workbench with AI` | AI-scans project source and generates a project-local `workbench.json` |
 | `Blackbox: Validate Manifest` | Validate the manifest only |
 | `Blackbox: Run All` / `Run This Entry` | Replay entries; output goes to the `Blackbox Workbench` channel |
+| `Blackbox: Run Replay Coverage` | Per-case line coverage of the target function (`sys.settrace`, v0.7.0) |
+| `Blackbox: Resync Drifted Cases` | Re-register drifted `source_sha256` baselines (auto backup, v0.7.0) |
 | `Blackbox: Register Reference` | Register an out-of-framework source file by SHA-256 (no copy, no modification) |
 | `Blackbox: Open Report` | Render `runs/<dir>/report.html` read-only in a Webview |
 | `Blackbox: Refresh` | Reload manifest and reference fingerprints |
@@ -192,6 +200,12 @@ record_once("src/main.py", "_env_int", args=("TEST_PORT",), kwargs={"default": 8
 9. **更聪明的选中提示**：只有真实源码文件里的公开函数才弹生成提示——测试文件（`test_*.py`、`*_test.py`、`conftest.py`、`tests/` 目录）与 `_*` 辅助函数不再打扰，提示里还会按函数签名展示拟生成的输入。
 
 10. **一键生成 CodeLens**：未被清单覆盖的公开函数，`def` 行上方常驻 `$(add) Reelcase: 生成 Case <名>`（已覆盖函数则显示回放透镜）。点一下即走完整闭环：AI 草稿 → 静态补 `include_refs` → 自愈回放验证 → 写入清单。测试文件不显示。
+
+11. **回放覆盖率闭环（v0.7.0）**：`Blackbox: Run Replay Coverage` 在标准库 `sys.settrace` 下回放清单（零第三方依赖），逐 Case 统计目标函数行覆盖，回放透镜显示 `· N%`、tooltip 带覆盖明细；场景/子进程后端诚实跳过（进程内 tracing 够不着）。
+
+12. **Case diffing 源码变更联动（v0.7.0）**：每条 Case 创建时登记 `source_sha256`。漂移逐条分类（ok / drifted / no-baseline / missing），Testing 树对漂移 Case 标注 `⚠ source changed`，`Blackbox: Resync Drifted Cases` 一键重登记基线（自动备份清单）——清单永远说得出每条 Case 是对着哪个版本的源码生成的。
+
+13. **容错录制（v0.7.0）**：目标模块顶层第三方 import 缺失（flask 等）时，`record_once(..., tolerant=True)` 用 PEP 562 桩模块顶住，真实调用照常录制；桩名单随录制写入清单条目（`stub_imports`），回放侧预装同一批桩，录制与回放行为一致。桩是显式声明的替身，绝不冒充真实依赖。
 
    **生成自愈闭环（v0.2.0）**：AI 起草后逐条进程内回放，失败 Case 连同真实报错（异常、断言明细、stderr 尾部）回喂 AI 修复，最多 `healRounds` 轮（默认 2，bridge 命令传 `"healRounds": N`；`0` 表示只验证不修复）。`NameError` 失败自动补 `include_refs`，不消耗 AI 轮次。自愈结束仍失败的 Case 会被放弃，写盘清单只含回放通过的 Case，bridge 响应带逐 Case 的 `heal` 汇总。`Blackbox: 为选中方法生成黑盒 Case` 的单条草稿也会在函数引用模块级符号时自动补 `include_refs`。
 5. **黑盒工作台**：打开含 `workbench.json` 的工作区即自动激活，左侧出现 Blackbox Workbench 面板；命令见上方英文表格。

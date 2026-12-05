@@ -23,7 +23,7 @@ ALLOWED_NETWORK = {"mode", "allow_hosts"}
 NETWORK_MODES = {"block", "allow"}
 ALLOWED_HTTP = {"mode", "cassette", "redact"}
 HTTP_MODES = {"record", "replay"}
-ALLOWED_TARGET = {"path", "kind", "symbol", "argv", "cwd", "include_refs", "timeout"}
+ALLOWED_TARGET = {"path", "kind", "symbol", "argv", "cwd", "include_refs", "timeout", "stub_imports"}
 ALLOWED_DEP = {"kind", "value", "exc", "module", "factory", "args"}
 ALLOWED_EXPECT = {
     "return", "raises", "stdout_contains", "logs_any", "logs_none", "deps_called",
@@ -130,6 +130,10 @@ def validate(data):
         errors.append("target.include_refs(布尔)")
     if include_refs and kind == "subprocess":
         errors.append("target.include_refs(仅 ast_function 后端支持)")
+    stub_imports = target.get("stub_imports") or []
+    _require_str_list(stub_imports, "target.stub_imports", errors)
+    if stub_imports and kind == "subprocess":
+        errors.append("target.stub_imports(仅进程内后端支持)")
     timeout = target.get("timeout")
     if timeout is not None and (
         isinstance(timeout, bool)
@@ -301,6 +305,7 @@ def validate(data):
             "cwd": cwd,
             "include_refs": bool(include_refs),
             "timeout": timeout,
+            "stub_imports": list(stub_imports),
         },
         "inputs": dict(inputs),
         "input_order": list(input_order),

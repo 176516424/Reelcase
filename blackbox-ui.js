@@ -270,13 +270,17 @@ function uncoveredDefs(sourceText, coveredNames) {
 }
 
 /**
- * 构建 CodeLens（纯函数，供测试）：已覆盖函数 → 回放透镜（带上次结果标记）；
- * 未覆盖公开函数 → 生成透镜（测试文件除外）。
- * deps: { vscode, root, lastStatus, lastRunStatus }
+ * 构建 CodeLens（纯函数，供测试）：已覆盖函数 → 回放透镜（带上次结果标记、
+ * 覆盖率与漂移标记）；未覆盖公开函数 → 生成透镜（测试文件除外）。
+ * deps: { vscode, root, lastStatus, lastRunStatus, lastCoverage?, lastDrift? }
+ *   lastCoverage: Map<entry.index, {percent, covered, total}>（回放覆盖率，v0.7.0）
+ *   lastDrift:    Map<entry.index, status>（'ok'|'drifted'|'no-baseline'|'missing'，v0.7.0）
  */
 function buildCodeLenses(document, deps) {
-  const { vscode, root, lastStatus, lastRunStatus } = deps;
+  const { vscode, root, lastStatus, lastRunStatus, lastCoverage, lastDrift } = deps;
   if (document.languageId !== 'python' || !root || !lastStatus || !lastStatus.manifest_ok) return [];
+  const covMap = lastCoverage instanceof Map ? lastCoverage : new Map();
+  const driftMap = lastDrift instanceof Map ? lastDrift : new Map();
   const docPath = normalizePath(document.uri.fsPath);
   const lenses = [];
   const covered = new Set();
@@ -288,15 +292,23 @@ function buildCodeLenses(document, deps) {
     if (!line) continue;
     covered.add(entry.symbol);
     const status = lastRunStatus.get(entry.index);
-    const mark = status === 'pass' ? '$(check)' : status === 'fail' ? '$(x)' : '$(play)';
+    const drift = driftMap.get(entry.index);
+    const mark = status === 'pass' ? '$(check)'
+      : status === 'fail' ? '$(x)'
+        : drift === 'drifted' ? '$(warning)' : '$(play)';
     const label = status === 'pass' ? 'passed' : status === 'fail' ? 'failed' : 'not run yet';
+    const cov = covMap.get(entry.index);
+    const covLabel = cov && typeof cov.percent === 'number' ? ` · ${cov.percent}%` : '';
+    let tooltip = `Replay this blackbox case (last: ${label})`;
+    if (drift === 'drifted') tooltip += ' · source changed since the case was registered (resync via "Resync Drifted Cases")';
+    if (cov && typeof cov.percent === 'number') tooltip += ` · line coverage ${cov.percent}% (${cov.covered}/${cov.total})`;
     lenses.push({
       range: new vscode.Range(line - 1, 0, line - 1, 0),
       command: {
-        title: `${mark} Reelcase: replay ${entry.name}`,
+        title: `${mark} Reelcase: replay ${entry.name}${covLabel}`,
         command: 'blackbox.runEntryByIndex',
         arguments: [entry.index],
-        tooltip: `Replay this blackbox case (last: ${label})`,
+        tooltip,
       },
     });
   }
@@ -465,6 +477,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   const entryData = new Map();
   const lastRunStatus = new Map();   // entry.index -> 'pass' | 'fail'（本轮会话内）
   const runEntriesByDir = new Map(); // runDir -> [{name,path,symbol,status,detail,line}]
+  const lastCoverage = new Map();    // entry.index -> {percent, covered, total}（v0.7.0 覆盖率）
+  const lastDrift = new Map();       // entry.index -> 'ok'|'drifted'|'no-baseline'|'missing'（v0.7.0 Case diffing）
   let lastSummary;
   const codeLensEmitter = new vscode.EventEmitter();
 
@@ -570,14 +584,18 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
               icon: { ok: 'check', mismatch: 'warning', missing: 'error', unregistered: 'add' }[r.status] || 'info',
             }));
           } else {
-            this.records = (status.entries || []).map((e) => ({
-              ...e,
-              name: e.name || `entry_${e.index + 1}`,
-              description: e.runnable
-                ? (e.path_type === 'scenario' ? 'scenario' : (e.kind || ''))
-                : (e.reason || 'not runnable'),
-              icon: e.runnable ? 'play-circle' : 'warning',
-            }));
+            this.records = (status.entries || []).map((e) => {
+              const drift = lastDrift.get(e.index);
+              const driftNote = drift === 'drifted' ? ' · ⚠ source changed' : '';
+              return {
+                ...e,
+                name: e.name || `entry_${e.index + 1}`,
+                description: e.runnable
+                  ? ((e.path_type === 'scenario' ? 'scenario' : (e.kind || '')) + driftNote)
+                  : (e.reason || 'not runnable'),
+                icon: e.runnable ? 'play-circle' : 'warning',
+              };
+            });
           }
         }
         emitter.fire();
@@ -633,6 +651,9 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         rawPath ? vscode.Uri.file(rawPath) : undefined,
       );
       item.description = [entry.kind || 'scenario', entry.path_type].filter(Boolean).join(' · ');
+      if (lastDrift.get(entry.index) === 'drifted') {
+        item.description += ' · ⚠ source changed';
+      }
       entryData.set(item, entry);
       controller.items.add(item);
     }
@@ -714,7 +735,9 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   const codeLensProvider = {
     onDidChangeCodeLenses: codeLensEmitter.event,
     provideCodeLenses(document) {
-      return buildCodeLenses(document, { vscode, root, lastStatus, lastRunStatus });
+      return buildCodeLenses(document, {
+        vscode, root, lastStatus, lastRunStatus, lastCoverage, lastDrift,
+      });
     },
   };
   context.subscriptions.push(
@@ -740,6 +763,14 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
       const status = JSON.parse(result.stdout.trim().split(/\r?\n/)[0]);
       lastStatus = status;
+      // Case diffing（v0.7.0）：源码 SHA 漂移只读检测（不改清单，重登记走 resyncCases）。
+      lastDrift.clear();
+      try {
+        const drift = await bbCall('blackbox_case_drift', { manifest: manifestPath });
+        for (const item of drift.entries || []) lastDrift.set(item.index, item.status);
+      } catch (driftError) {
+        output.appendLine(`[WARN] drift check failed: ${errorText(driftError)}`);
+      }
       refsProvider.update(status);
       entriesProvider.update(status);
       refreshTesting(status);
@@ -1128,6 +1159,72 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
     }),
 
+    vscode.commands.registerCommand('blackbox.runCoverage', async () => {
+      const base = requireRoot();
+      if (!base) return;
+      output.show(true);
+      output.appendLine(`Measuring replay line coverage (per entry): ${manifestPath}`);
+      try {
+        const result = await bbCall('blackbox_coverage', { manifest: manifestPath });
+        lastCoverage.clear();
+        for (const item of result.entries || []) {
+          if (item.status === 'measured') {
+            lastCoverage.set(item.index, item);
+            const missing = item.missing_lines && item.missing_lines.length
+              ? ` · missing: ${item.missing_lines.join(', ')}`
+              : '';
+            output.appendLine(`  [COV] ${item.name} · ${item.percent}% (${item.covered}/${item.total} lines)${missing}`);
+          } else {
+            output.appendLine(`  [SKIP] ${item.name} · ${item.reason || item.status}`);
+          }
+        }
+        const avg = result.summary ? result.summary.average_percent : null;
+        const measured = result.summary ? result.summary.measured : 0;
+        output.appendLine(`覆盖率汇总：平均 ${avg == null ? '-' : `${avg}%`}（${measured} 条可统计）`);
+        codeLensEmitter.fire();
+        void vscode.window.showInformationMessage(
+          avg == null
+            ? '覆盖率统计完成：没有可统计的条目（仅 ast_function/import_call 后端支持进程内统计）。'
+            : `回放覆盖率统计完成：平均 ${avg}%（${measured} 条）。CodeLens 已更新。`,
+        );
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`覆盖率统计失败：${message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand('blackbox.resyncCases', async () => {
+      const base = requireRoot();
+      if (!base) return;
+      const drifted = [...lastDrift.values()].filter((s) => s === 'drifted' || s === 'no-baseline').length;
+      const picked = await vscode.window.showQuickPick(
+        [
+          { label: '重登记漂移 Case（自动备份清单）', description: '把漂移/无基线条目的 source_sha256 更新为当前源码 SHA；重登记不判对错，变更合理性由回放结果判断', value: true },
+          { label: '取消', value: false },
+        ],
+        { placeHolder: `Case diffing：${drifted} 条漂移/无基线。确认重登记源码基线？` },
+      );
+      if (!picked || !picked.value) return;
+      output.show(true);
+      try {
+        const result = await bbCall('blackbox_case_drift', { manifest: manifestPath, resync: true });
+        for (const name of result.updated || []) output.appendLine(`  [RESYNC] ${name} 基线已重登记为当前源码 SHA`);
+        if (result.backup) output.appendLine(`原清单已备份：${result.backup}`);
+        await refreshAll();
+        const count = (result.updated || []).length;
+        void vscode.window.showInformationMessage(
+          count ? `已重登记 ${count} 条 Case 的源码基线，Testing 树已刷新。` : '没有需要重登记的漂移条目。',
+        );
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`重登记失败：${message}`);
+      }
+    }),
+
     vscode.commands.registerCommand('blackbox.recordFromRecordings', async () => {
       if (!root) {
         void vscode.window.showWarningMessage('No workspace folder found; cannot convert recordings.');
@@ -1217,6 +1314,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     lastRunStatus,
     lastSummaryRef: () => lastSummary,
     runEntriesByDirRef: () => runEntriesByDir,
+    lastCoverageRef: () => lastCoverage,
+    lastDriftRef: () => lastDrift,
   };
 }
 

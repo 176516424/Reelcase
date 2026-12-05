@@ -181,13 +181,8 @@ def _append(path, record):
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def load_function(module_path, symbol):
-    """按文件路径加载模块级函数（import_call 同款加载方式）。
-
-    模块父目录临时加入 sys.path，同目录的本地依赖（from state import ...）才能命中；
-    结束后精确恢复。注意：录制要求目标模块可导入——顶层 import 的第三方库
-    （flask 等）必须已安装，这正是"真实调用录制"的边界。
-    """
+def _load_module_object(module_path):
+    """按路径加载目标模块对象（录制专用模块名）；结束后恢复 sys.path/sys.modules。"""
     path = Path(module_path).resolve()
     spec = importlib.util.spec_from_file_location("_blackbox_record_target_", path)
     if spec is None or spec.loader is None:
@@ -204,16 +199,79 @@ def load_function(module_path, symbol):
         sys.modules.pop("_blackbox_record_target_", None)
         if inserted and parent in sys.path:
             sys.path.remove(parent)
+    return module
+
+
+def load_function(module_path, symbol):
+    """按文件路径加载模块级函数（import_call 同款加载方式）。
+
+    模块父目录临时加入 sys.path，同目录的本地依赖（from state import ...）才能命中；
+    结束后精确恢复。注意：录制要求目标模块可导入——顶层 import 的第三方库
+    （flask 等）必须已安装，除非走 tolerant=True 的桩模块通道（见
+    load_function_tolerant）。
+    """
+    module = _load_module_object(module_path)
     fn = getattr(module, symbol, None)
     if fn is None or not callable(fn):
-        raise LookupError(f"模块 {path.name} 中未找到可调用对象 {symbol}")
+        raise LookupError(f"模块 {Path(module_path).name} 中未找到可调用对象 {symbol}")
     return fn
 
 
-def record_once(module_path, symbol, args=(), kwargs=None, out=None):
-    """加载模块级函数并真实调用一次，录制参数/返回值/异常，追加到 out（JSONL）。"""
-    fn = load_function(module_path, symbol)
+def load_function_tolerant(module_path, symbol):
+    """容错加载：顶层 import 缺失的第三方库用桩模块顶住（v0.7.0 录制去侵入）。
+
+    先静态找出缺失的顶层 import；加载期间如仍缺依赖（函数内延迟 import 等）
+    逐个补桩重试（最多 5 轮）。返回 (fn, stubbed_imports, warnings)。
+    桩是显式声明的替身：名单会随录制进入清单（stub_imports），回放侧装同一批桩，
+    录制与回放行为一致。
+    """
+    from . import import_stubs  # noqa: PLC0415
+
+    warnings = []
+    stub_requests = list(import_stubs.missing_import_names(module_path))
+    attempts = 0
+    while True:
+        try:
+            with import_stubs.stub_modules(stub_requests) as installed:
+                module = _load_module_object(module_path)
+                fn = getattr(module, symbol, None)
+                if fn is None or not callable(fn):
+                    raise LookupError(
+                        f"模块 {Path(module_path).name} 中未找到可调用对象 {symbol}"
+                    )
+                stubbed = list(installed)
+                if stubbed:
+                    warnings.append(
+                        "顶层 import 未安装，录制期间用桩模块顶住: "
+                        + ", ".join(stubbed)
+                        + "；桩名单会写入清单（stub_imports），回放侧装同一批桩"
+                    )
+                return fn, stubbed, warnings
+        except ModuleNotFoundError as exc:
+            attempts += 1
+            name = getattr(exc, "name", "") or ""
+            root = name.split(".")[0] if name else ""
+            if attempts >= 5 or not root or root in stub_requests:
+                raise
+            stub_requests.append(root)
+
+
+def record_once(module_path, symbol, args=(), kwargs=None, out=None, tolerant=False):
+    """加载模块级函数并真实调用一次，录制参数/返回值/异常，追加到 out（JSONL）。
+
+    tolerant=True（v0.7.0）：模块顶层 import 缺失的第三方库自动用桩模块顶住，
+    录制记录会带 stubbed_imports 名单与说明警告；转 Case 时名单写入
+    entry.stub_imports，回放侧装同一批桩，行为一致。
+    """
+    stubbed, stub_warnings = [], []
+    if tolerant:
+        fn, stubbed, stub_warnings = load_function_tolerant(module_path, symbol)
+    else:
+        fn = load_function(module_path, symbol)
     record = capture_call(fn, args, kwargs)
+    if stubbed:
+        record["stubbed_imports"] = stubbed
+        record["warnings"] = record["warnings"] + stub_warnings
     _append(out or DEFAULT_RECORDINGS, record)
     return record
 

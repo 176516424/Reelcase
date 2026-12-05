@@ -33,7 +33,7 @@ ALLOWED_TOP = {"schema_version", "name", "refs", "entries", "options"}
 ALLOWED_ENTRY = {
     "name", "scenario", "path", "kind", "symbol", "argv", "cwd", "inputs",
     "input_order", "env", "deps", "expect", "network", "include_refs", "timeout",
-    "scrubbers",
+    "scrubbers", "source_sha256", "stub_imports",
 }
 ALLOWED_OPTIONS = {"timeout", "allow_sha256_mismatch", "scrubbers"}
 TARGET_KINDS = {"ast_function", "import_call", "subprocess"}
@@ -242,6 +242,15 @@ def validate_manifest(data):
                     errors.append(f"{where}.{key}(object)")
             if "include_refs" in entry and not isinstance(entry["include_refs"], bool):
                 errors.append(f"{where}.include_refs(布尔)")
+            if "source_sha256" in entry and entry["source_sha256"] is not None and (
+                not isinstance(entry["source_sha256"], str) or not entry["source_sha256"].strip()
+            ):
+                errors.append(f"{where}.source_sha256(字符串，Case 创建时的源码 SHA256 基线)")
+            if "stub_imports" in entry and entry["stub_imports"] is not None and (
+                not isinstance(entry["stub_imports"], list)
+                or any(not isinstance(x, str) for x in entry["stub_imports"])
+            ):
+                errors.append(f"{where}.stub_imports(字符串数组，录制时预装的桩模块名单)")
             if "scrubbers" in entry:
                 _validate_scrubbers(entry["scrubbers"], f"{where}.scrubbers", errors)
             if "timeout" in entry and (
@@ -360,6 +369,8 @@ def _scene_for_entry(entry, index, options, refs, allow_override):
             target["symbol"] = entry["symbol"]
         if "include_refs" in entry:
             target["include_refs"] = entry["include_refs"]
+        if entry.get("stub_imports"):
+            target["stub_imports"] = list(entry["stub_imports"])
         scene = {
             "schema_version": "v1",
             "name": entry.get("name") or f"wb_{index}",

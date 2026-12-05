@@ -306,6 +306,8 @@ def _include_refs(tree, node, target_symbol):
 
 def _run_ast_function(scenario, deps, config, root):
     global _LAST_INJECTION
+    from . import import_stubs  # noqa: PLC0415
+
     target = scenario["target"]
     path = resolve_path(target["path"], root)
     source = path.read_bytes()  # 只读，框架不写目标文件
@@ -327,47 +329,51 @@ def _run_ast_function(scenario, deps, config, root):
         "__file__": str(path),
         "__builtins__": builtins,
     }
-    # env 在目标调用前注入，返回（含超时）后精确恢复，进程内后端与 subprocess 同口径。
-    with _temporary_env(scenario.get("env")):
-        # dataclasses 等装饰器会经 sys.modules[cls.__module__].__dict__ 解析字符串注解
-        # （from __future__ import annotations 的文件必然走这条路径），因此 exec 窗口内
-        # 把隔离 namespace 注册为临时模块，退出时恢复原状。
-        module_key = "__blackbox_ast__"
-        saved_module = sys.modules.get(module_key)
-        temp_module = types.ModuleType(module_key)
-        temp_module.__dict__.update(namespace)
-        sys.modules[module_key] = temp_module
-        try:
-            # 函数默认参数等在 exec 函数定义时求值，必须先注入顶层依赖。
-            _LAST_INJECTION = _inject_top_level(tree, namespace, path, result)
-            # include_refs：把同文件被引用的函数/类闭包一并进行 namespace（deps 之后、
-            # 目标函数之前注入，因此显式声明的替身优先级更高，可覆盖同名闭包）。
-            if target.get("include_refs"):
-                included_defs, included_names = _include_refs(tree, node, symbol)
-                if included_defs:
-                    module = ast.Module(body=included_defs, type_ignores=[])
-                    ast.fix_missing_locations(module)
-                    exec(compile(module, str(path), "exec"), namespace)
-                _LAST_INJECTION["refs"] = sorted(included_names)
-            # deps 必须在 exec 函数定义之前注入：装饰器（如 @app.route / @_serialize_renewal）
-            # 在 exec 时即求值；显式声明的替身同样覆盖同名的字面量常量与闭包。
-            namespace.update(deps.substitutes())
+    stub_names = target.get("stub_imports") or []
+    with import_stubs.stub_modules(stub_names):
+        # env 在目标调用前注入，返回（含超时）后精确恢复，进程内后端与 subprocess 同口径。
+        with _temporary_env(scenario.get("env")):
+            # dataclasses 等装饰器会经 sys.modules[cls.__module__].__dict__ 解析字符串注解
+            # （from __future__ import annotations 的文件必然走这条路径），因此 exec 窗口内
+            # 把隔离 namespace 注册为临时模块，退出时恢复原状。
+            module_key = "__blackbox_ast__"
+            saved_module = sys.modules.get(module_key)
+            temp_module = types.ModuleType(module_key)
+            temp_module.__dict__.update(namespace)
+            sys.modules[module_key] = temp_module
+            try:
+                # 函数默认参数等在 exec 函数定义时求值，必须先注入顶层依赖。
+                _LAST_INJECTION = _inject_top_level(tree, namespace, path, result)
+                # include_refs：把同文件被引用的函数/类闭包一并进行 namespace（deps 之后、
+                # 目标函数之前注入，因此显式声明的替身优先级更高，可覆盖同名闭包）。
+                if target.get("include_refs"):
+                    included_defs, included_names = _include_refs(tree, node, symbol)
+                    if included_defs:
+                        module = ast.Module(body=included_defs, type_ignores=[])
+                        ast.fix_missing_locations(module)
+                        exec(compile(module, str(path), "exec"), namespace)
+                    _LAST_INJECTION["refs"] = sorted(included_names)
+                # deps 必须在 exec 函数定义之前注入：装饰器（如 @app.route / @_serialize_renewal）
+                # 在 exec 时即求值；显式声明的替身同样覆盖同名的字面量常量与闭包。
+                namespace.update(deps.substitutes())
 
-            module = ast.Module(body=[node], type_ignores=[])
-            ast.fix_missing_locations(module)
-            code = compile(module, str(path), "exec")
-            exec(code, namespace)  # 执行的是目标源码 AST，不是场景字段
-        finally:
-            if saved_module is None:
-                sys.modules.pop(module_key, None)
-            else:
-                sys.modules[module_key] = saved_module
-        return _invoke_with_timeout(
-            namespace[symbol], scenario, result, deps.substitutes(), _target_timeout(scenario, config)
-        )
+                module = ast.Module(body=[node], type_ignores=[])
+                ast.fix_missing_locations(module)
+                code = compile(module, str(path), "exec")
+                exec(code, namespace)  # 执行的是目标源码 AST，不是场景字段
+            finally:
+                if saved_module is None:
+                    sys.modules.pop(module_key, None)
+                else:
+                    sys.modules[module_key] = saved_module
+            return _invoke_with_timeout(
+                namespace[symbol], scenario, result, deps.substitutes(), _target_timeout(scenario, config)
+            )
 
 
 def _run_import_call(scenario, deps, config, root):
+    from . import import_stubs  # noqa: PLC0415
+
     target = scenario["target"]
     path = resolve_path(target["path"], root)
     spec = importlib.util.spec_from_file_location("_blackbox_target_", path)
@@ -388,25 +394,27 @@ def _run_import_call(scenario, deps, config, root):
         sys.modules["_blackbox_target_"] = module
         registered = True
     try:
-        # W1：先注入 env / deps，再 exec_module——模块顶层副作用才能命中替身。
-        with _temporary_env(scenario.get("env")):
-            try:
-                _preinstall_substitutes(module, substitutes, saved_modules)
-                spec.loader.exec_module(module)
-            finally:
-                _restore_modules(saved_modules)
-            # exec 之后重申简单替身：模块顶层若重新绑定同名全局，调用期仍用替身。
-            for name, substitute in substitutes.items():
-                if isinstance(name, str) and "." not in name:
-                    setattr(module, name, substitute)
-            result = base_result()
-            return _invoke_with_timeout(
-                getattr(module, target["symbol"]),
-                scenario,
-                result,
-                substitutes,
-                _target_timeout(scenario, config),
-            )
+        # W1：先注入 env / deps（含 stub_imports 桩模块），再 exec_module——
+        # 模块顶层副作用才能命中替身。
+        with import_stubs.stub_modules(target.get("stub_imports") or []):
+            with _temporary_env(scenario.get("env")):
+                try:
+                    _preinstall_substitutes(module, substitutes, saved_modules)
+                    spec.loader.exec_module(module)
+                finally:
+                    _restore_modules(saved_modules)
+                # exec 之后重申简单替身：模块顶层若重新绑定同名全局，调用期仍用替身。
+                for name, substitute in substitutes.items():
+                    if isinstance(name, str) and "." not in name:
+                        setattr(module, name, substitute)
+                result = base_result()
+                return _invoke_with_timeout(
+                    getattr(module, target["symbol"]),
+                    scenario,
+                    result,
+                    substitutes,
+                    _target_timeout(scenario, config),
+                )
     finally:
         if registered:
             sys.modules.pop("_blackbox_target_", None)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import hashlib
 import json
 import re
 import shutil
@@ -308,6 +309,7 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
             "return": {"equals": None},
             "logs_none": ["Traceback"],
         },
+        "source_sha256": _file_sha256(src),
     }
 
     # 静态检测：函数引用了任何同文件模块级名字（字面量常量、类、顶层 import）
@@ -363,6 +365,15 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
         "auto_included_refs": auto_included_refs,
         "warning": warning,
     }
+
+
+def _file_sha256(path) -> str:
+    """计算文件 SHA256（Case 创建时登记源码基线用，与 workbench._sha256 同口径）。"""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _record_expect(record: dict) -> dict:
@@ -429,7 +440,12 @@ def cmd_blackbox_record_case(req: dict) -> dict:
             "inputs": record.get("inputs") or {},
             "input_order": record.get("input_order") or [],
             "expect": _record_expect(record),
+            "source_sha256": _file_sha256(src),
         }
+        # v0.7.0 录制去侵入：录制时用桩模块顶住的顶层 import，回放侧装同一批桩。
+        stubs = record.get("stubbed_imports") or []
+        if stubs:
+            entry["stub_imports"] = [s for s in stubs if isinstance(s, str) and s.strip()]
         # 与 generate_case 同款静态检测：引用模块级符号时自动补 include_refs。
         try:
             src_tree = ast.parse(src.read_text(encoding="utf-8", errors="replace"))
@@ -1024,6 +1040,7 @@ def cmd_blackbox_generate_workbench(req: dict) -> dict:
             "input_order": input_order,
             "include_refs": True,
             "expect": expect,
+            "source_sha256": _file_sha256(source),
         })
         if len(entries) >= max_cases:
             break
@@ -1130,6 +1147,102 @@ def cmd_blackbox_replay_diff(req: dict) -> dict:
     return diff_replay.replay_diff(str(manifest_path), old_root, new_root)
 
 
+def cmd_blackbox_case_drift(req: dict) -> dict:
+    """Case diffing（v0.7.0）：清单 Case 与源码的漂移检测。
+
+    逐条对比 Case 的源码基线（entry.source_sha256；旧清单回退登记 refs）与
+    磁盘现状，标出 ok / drifted / no-baseline / missing；resync=true 时把漂移
+    条目的基线重登记为当前 SHA（自动备份清单，重登记只改基线不判对错）。
+    """
+    _, _, workbench = _bb_context(req)
+    manifest_arg = req.get("manifest") or "workbench.json"
+    manifest = Path(manifest_arg)
+    if not manifest.is_absolute():
+        manifest = blackbox_paths.ROOT / manifest
+    if not manifest.is_file():
+        raise ValueError(f"工作台清单不存在：{manifest}")
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    root = blackbox_paths.ROOT.resolve()
+    try:
+        refs = workbench.effective_refs(workbench.validate_manifest(raw))
+    except Exception:  # noqa: BLE001 - 清单尚未通过校验时也允许只读漂移检查
+        try:
+            refs = workbench.load_refs()["refs"]
+        except workbench.ManifestError:
+            refs = []
+
+    items = []
+    updated = []
+    for index, entry in enumerate(raw.get("entries") or []):
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        src = Path(entry["path"])
+        if not src.is_absolute():
+            src = root / src
+        src = src.resolve()
+        baseline = entry.get("source_sha256")
+        if not baseline and src.is_absolute():
+            ref = workbench.find_ref(str(src), refs)
+            if ref:
+                baseline = ref.get("sha256")
+        current = _file_sha256(src) if src.is_file() else None
+        if current is None:
+            status = "missing"
+        elif not baseline:
+            status = "no-baseline"
+        elif current != baseline:
+            status = "drifted"
+        else:
+            status = "ok"
+        item = {
+            "index": index,
+            "name": entry.get("name") or f"entry_{index + 1}",
+            "path": str(src),
+            "symbol": entry.get("symbol"),
+            "status": status,
+            "baseline": baseline,
+            "current": current,
+        }
+        if req.get("resync") and status in ("drifted", "no-baseline") and current:
+            entry["source_sha256"] = current
+            item["status"] = "ok"
+            item["resynced"] = True
+            updated.append(item["name"])
+        items.append(item)
+
+    backup = None
+    if updated:
+        workbench.validate_manifest(raw)
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = f"{manifest}.bak-drift-{timestamp}"
+        shutil.copy2(manifest, backup)
+        manifest.write_text(
+            json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+    return {
+        "manifest": str(manifest),
+        "entries": items,
+        "updated": updated,
+        "backup": backup,
+    }
+
+
+def cmd_blackbox_coverage(req: dict) -> dict:
+    """覆盖率闭环（v0.7.0）：sys.settrace 进程内统计每条 Case 的目标函数行覆盖。"""
+    _, _, _workbench = _bb_context(req)
+    manifest_arg = req.get("manifest") or "workbench.json"
+    manifest = Path(manifest_arg)
+    if not manifest.is_absolute():
+        manifest = blackbox_paths.ROOT / manifest
+    if not manifest.is_file():
+        raise ValueError(f"工作台清单不存在：{manifest}")
+    from reelcase.blackbox import coverage_run  # noqa: PLC0415
+
+    return coverage_run.run_manifest_coverage(
+        str(manifest), str(blackbox_paths.ROOT)
+    )
+
+
 HANDLERS = {
     "ping": cmd_ping,
     "config_get": cmd_config_get,
@@ -1149,6 +1262,9 @@ HANDLERS = {
     "blackbox_generate_workbench": cmd_blackbox_generate_workbench,
     "blackbox_run_workbench": cmd_blackbox_run_workbench,
     "blackbox_replay_diff": cmd_blackbox_replay_diff,
+    "blackbox_record_case": cmd_blackbox_record_case,
+    "blackbox_case_drift": cmd_blackbox_case_drift,
+    "blackbox_coverage": cmd_blackbox_coverage,
     "blackbox_snapshot": cmd_blackbox_snapshot,
 }
 

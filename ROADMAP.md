@@ -82,12 +82,38 @@ record-first 且断言更丰富。v0.4.0 补齐两个最大差距。
 |---|---|---|
 | 1 | Generate CodeLens / 一键生成透镜 ✅ Shipped | Uncovered public functions show `$(add) 生成 Case` above the def; one click runs draft → include_refs → self-healing replay → manifest write. / 未覆盖公开函数 def 上方常驻一键生成；点击即走草稿→include_refs→自愈回放→写盘闭环。测试文件与 `_*` 函数排除。 |
 
+## v0.7.0 — Theme: Python-only depth / 主题：专做 Python 的纵深
+
+Informed by a benchmark against peer VS Code plugins (Qodo Gen, GitHub Copilot,
+TestPilot AI, Diffblue, Meticulous): peers deliver draft tests only; Reelcase's edge
+is the verified closed loop. Going Python-only means going deeper, not wider: the
+three items below each lean on an ecosystem strength competitors cannot match.
+对标同类 VS Code 插件（Qodo Gen、GitHub Copilot、TestPilot AI、Diffblue、Meticulous）
+的结论：竞品只交付"草稿测试"，Reelcase 的优势在闭环验证。专做 Python 意味着不做
+宽度做深度——以下三项都踩在竞品跨 20 种语言够不着的生态纵深处。
+
+**Status: shipped (coverage loop, Case diffing, tolerant recording).**
+**状态：已发布（覆盖率闭环、Case diffing、容错录制）。**
+
+| # | Item / 条目 | Detail / 说明 |
+|---|---|---|
+| 1 | Coverage closed loop / 覆盖率闭环 ✅ Shipped | Replay runs under stdlib `sys.settrace` (zero third-party deps); per-case line coverage of the target function, shown on the replay CodeLens (`· N%`). scenario/subprocess backends honestly skipped. / 回放在标准库 `sys.settrace` 下执行（零第三方依赖），逐 Case 统计目标函数行覆盖并显示在回放透镜上；场景/子进程后端诚实跳过。 |
+| 2 | Case diffing / 源码变更联动 ✅ Shipped | Every new case registers `source_sha256`; `blackbox_case_drift` classifies ok/drifted/no-baseline/missing, the UI marks drifted cases (`⚠ source changed`), and `Resync Drifted Cases` re-registers baselines with a manifest backup. / 新建 Case 一律登记 `source_sha256`；漂移检测分类 ok/drifted/no-baseline/missing，Testing 树与透镜标注漂移，`Resync Drifted Cases` 一键重登记（自动备份清单）。 |
+| 3 | Tolerant recording / 录制去侵入 ✅ Shipped | Missing top-level third-party imports (flask etc.) are stubbed with PEP 562 stub modules so a real call can still be recorded; the stub list flows into the manifest (`stub_imports`) and replay preinstalls the same stubs. / 顶层第三方 import 缺失时用 PEP 562 桩模块顶住完成录制；桩名单随录制进入清单（`stub_imports`），回放侧预装同一批桩，录制与回放行为一致。 |
+
+### Fixed
+- `blackbox_record_case` bridge command was never registered in `HANDLERS` (v0.4.0);
+  the "Convert Recordings to Cases" editor command failed with "unknown command".
+  / 修复 v0.4.0 起bridge 未注册 `blackbox_record_case` 导致「Convert Recordings to Cases」
+  报未知命令的问题。
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。
-- Case diffing: re-register refs after source edits and highlight which cases break. / 源码变更后重登记引用，并标出受影响的 Case。
 - Configurable isolation backends beyond subprocess/net-guard. / 除子进程与 net_guard 外的更多隔离后端。
 - Property-based boundary input generation (hypothesis-style) on top of AI inference. / 在 AI 推断之上叠加 hypothesis 式属性化边界输入生成。
+- Assertion discriminative-power check: sample `mutmut` mutation testing to prove generated snapshot/equals assertions actually kill mutants. / 断言判别力自检：抽样 mutmut 变异测试，验证生成的快照/equals 断言真的能杀死变异体。
+- Replay history + flaky detection: local sqlite of every replay result, repeat-run instability flags, trend chart. / 回放历史与 flaky 检测：本地 sqlite 记录每次回放，重复运行标记不稳定 Case，给趋势曲线。
 
 ## Known limitations / 已知限制
 
