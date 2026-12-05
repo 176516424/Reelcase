@@ -14,14 +14,43 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import aiconfig, analyzer, validator
 from .validator import Issue
+
+
+# core 路若已提供 atomic_write_text 则优先复用；此处兜底本地实现（tmp+fsync+replace）。
+try:
+    from .core import atomic_write_text  # type: ignore  # noqa: F401
+except ImportError:
+    def atomic_write_text(path: str | Path, text: str) -> Path:
+        """同目录临时文件 + fsync + os.replace 原子写；失败清理临时文件。"""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if os.name != "nt":
+                os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        return path
 
 
 @dataclass
@@ -143,7 +172,7 @@ class Reelcase:
             plan_raw = aiconfig.chat(self.profile, [
                 {"role": "system", "content": "You are a test planner. Return only JSON."},
                 {"role": "user", "content": plan_prompt},
-            ], stage="planner")
+            ], stage="planner", fallback_model=self.profile.model)
             plan = aiconfig.extract_json(plan_raw)
         except aiconfig.AIError as e:
             # 规划失败时降级：用 AST 结果直接构造最小 plan
@@ -176,10 +205,11 @@ class Reelcase:
                 raw = aiconfig.chat(self.profile, [
                     {"role": "system", "content": SYSTEM_GENERATE},
                     {"role": "user", "content": prompt},
-                ], stage="generator")
+                ], stage="generator", fallback_model=self.profile.model)
                 test_source = aiconfig.strip_code_fence(raw)
             except aiconfig.AIError as e:
-                return {"ok": False, "error": f"AI 生成失败：{e}", "rounds": rnd}
+                return {"ok": False, "written": False,
+                        "error": f"AI 生成失败：{e}", "rounds": rnd}
 
             # ④ 静态校验
             issues = validator.validate(test_source, source)
@@ -214,19 +244,38 @@ class Reelcase:
             last_failures = run.failures
 
         if run is None:
-            return {"ok": False, "error": "未产生可执行的测试", "rounds": used_round,
-                    "test_source": test_source}
+            return {"ok": False, "written": False, "error": "未产生可执行的测试",
+                    "rounds": used_round, "test_source": test_source}
 
-        # 写文件
-        if output_path or self.keep_on_disk:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(test_source, encoding="utf-8")
-            self.log(f"📝 测试已写入：{out}")
+        # [S-AI-2] 写盘前置：仅当本轮 pytest 真实通过且当前 test_source 重新校验 0 error。
+        # pytest 超时（returncode=-1 / errors>0）或未执行（run.ok=False）一律不写盘。
+        written = False
+        backup: str | None = None
+        may_write = (output_path or self.keep_on_disk) and run.ok \
+            and run.returncode != -1 and run.errors == 0
+        if may_write:
+            final_errors = [i for i in validator.validate(test_source, source)
+                            if i.severity == "error"]
+            if final_errors:
+                self.log("⛔ 写盘前复检发现静态错误，拒绝写盘："
+                         + "; ".join(str(i) for i in final_errors[:3]))
+            else:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                # 备份已存在的输出文件（.bak-<uuid>），避免覆盖用户文件不可回滚
+                if out.exists():
+                    backup_path = out.with_name(f"{out.name}.bak-{uuid.uuid4().hex[:8]}")
+                    shutil.copy2(out, backup_path)
+                    backup = str(backup_path)
+                atomic_write_text(out, test_source)
+                written = True
+                self.log(f"📝 测试已写入：{out}")
 
         return {
-            "ok": run.ok,
+            "ok": bool(run.ok and written) if (output_path or self.keep_on_disk) else bool(run.ok),
+            "written": written,
+            "backup": backup,
             "test_source": test_source,
-            "output_path": str(out) if (output_path or self.keep_on_disk) else None,
+            "output_path": str(out) if written else None,
             "rounds": used_round,
             "passed": run.passed,
             "failed": run.failed,
@@ -285,7 +334,8 @@ class Reelcase:
             raw = aiconfig.chat(self.profile, [
                 {"role": "system", "content": "Classify test failures. Return only JSON."},
                 {"role": "user", "content": prompt},
-            ], stage="triage", max_tokens=2048)
+            ], stage="triage", max_tokens=2048,
+                fallback_model=self.profile.model)
             data = aiconfig.extract_json(raw)
             return data.get("triage", []) if isinstance(data, dict) else []
         except aiconfig.AIError:
