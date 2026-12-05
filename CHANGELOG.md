@@ -3,10 +3,21 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.5.0] - 2026-12-05
+
+### Added
+- Old-vs-new diff replay: `python -m reelcase.blackbox.workbench diff <manifest> <old_root> <new_root>` (CLI) and `blackbox_replay_diff` (bridge) run the same manifest against two code roots; each case is classified CHANGED / UNCHANGED / FAILED comparing scrubbed return values and exception types (unified diff on change); SHA-256 drift tolerated by design; nonzero exit when behavior changed (playback-style refactor protection).
+- pytest integration plugin `reelcase.pytest_plugin`: enable via `pytest_plugins = ["reelcase.pytest_plugin"]` or `-p reelcase.pytest_plugin`, collect with `--reelcase-manifest=<path>`; each manifest case becomes a `reelcase::<name>` pytest item with per-check failure details; entry expectations decide pass/fail.
+- Selection-hint UX (v0.3.0 remainder): test files (`test_*.py`, `*_test.py`, `conftest.py`, `tests/` directories) and `_*` helper functions no longer trigger the generate-case hint; the prompt previews the proposed inputs from the function signature.
+
+### Changed
+- `package.json` version aligned to the changelog (0.1.0 → 0.5.0).
+- CI installs pytest and runs the plugin test suite alongside unittest/Node/compat steps.
+
 ## [Unreleased]
 
 ### Planned
-- v0.5.0 (candidate): pytest plugin, old-vs-new diff replay.
+- (open) Case diffing in the Testing tree; JS/TS ast_function equivalents.
 
 ### Won't do (decision 2026-12-05)
 - Online store publishing of any kind: VS Code Marketplace, Open VSX, PyPI. Distribution stays manual VSIX + GitHub Releases; CLI usage stays git-clone / bundled with the VSIX.

@@ -41,6 +41,15 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
         run: python -m unittest discover -s test -p "test_*.py" -v
 
+      - name: Install pytest
+        run: python -m pip install --quiet pytest
+
+      - name: pytest plugin tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: ${{ github.workspace }}
+        run: python -m pytest test/pytest_plugin_test.py -q
+
       - name: Node tests
         run: node --test test/blackbox-activation.test.js test/blackbox-ui.test.js
 

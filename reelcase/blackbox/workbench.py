@@ -627,6 +627,12 @@ def main(argv=None):
         "--allow-sha256-mismatch", action="store_true",
         help="显式允许指纹失配覆盖（报告仍标记 mismatch）",
     )
+    diff_parser = sub.add_parser(
+        "diff", help="同一清单分别对 old/new 根回放，报告行为差异"
+    )
+    diff_parser.add_argument("manifest", nargs="?", default=None)
+    diff_parser.add_argument("old_root")
+    diff_parser.add_argument("new_root")
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
@@ -639,6 +645,9 @@ def main(argv=None):
             return cmd_register_ref(args.path)
         if args.command == "run":
             return cmd_run(args.manifest, args.allow_sha256_mismatch)
+        if args.command == "diff":
+            from .diff_replay import cmd_diff
+            return cmd_diff(args.manifest, args.old_root, args.new_root)
     except ManifestError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

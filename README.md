@@ -63,6 +63,12 @@ or decorate the function (`@record()`) while you run a real flow. Then Command P
 
 **6. Golden master snapshots & noise masking** — `expect.snapshot: true` stores a baseline under `snapshots/<case>.snapshot.json` on first run and diffs later runs (unified diff on mismatch; `{"refresh": true}` rebuilds). Scrubbers replace volatile values before comparing: manifest/entry level `"scrubbers": ["timestamps", "uuids"]` presets or custom `{"pattern": "...", "replacement": "[X]"}` regexes.
 
+**7. Old-vs-new diff replay** — run the same manifest against two code versions and report behavior changes (playback-style characterization): CLI `python -m reelcase.blackbox.workbench diff <manifest> <old_root> <new_root>`, or bridge command `blackbox_replay_diff`. Each case is classified CHANGED (scrubbed return value or exception type differs, with unified diff), UNCHANGED, or FAILED; nonzero exit when anything changed. SHA-256 drift is explicitly tolerated — this is how you protect a refactor.
+
+**8. pytest integration** — expose manifest cases as pytest items. In the project's `conftest.py`: `pytest_plugins = ["reelcase.pytest_plugin"]`, then `pytest --reelcase-manifest=workbench.json`. Each case becomes `reelcase::<name>`; failures report per-check details. Entry expectations decide pass/fail (no expectations = replay-only smoke).
+
+**9. Smarter selection hints** — selecting a method only prompts for generation in real source files: test files (`test_*.py`, `*_test.py`, `conftest.py`, `tests/` directories) and `_*` helper functions never trigger the hint, and the prompt previews the proposed inputs from the signature.
+
 **Generation is self-healing (v0.2.0)** — after the AI drafts cases, Reelcase replays each one in-process; failures are fed back to the AI together with the real error (exception, failed assertions, stderr tail) for up to `healRounds` rounds (default 2, pass `"healRounds": N` in the bridge command; `0` verifies only). `NameError` failures auto-enable `include_refs` without an AI call. Cases still failing after the last round are dropped, so the written manifest only contains replay-verified entries; the bridge response carries a per-case `heal` summary. The single-case draft from `Blackbox: Generate Case for Selected Method` also auto-enables `include_refs` when the function references module-level symbols.
 
 **5. Black-box workbench commands**
@@ -176,6 +182,12 @@ record_once("src/main.py", "_env_int", args=("TEST_PORT",), kwargs={"default": 8
 或在函数上临时加 `@record()` 装饰器跑一次真实流程。然后命令面板 → `Blackbox: Convert Recordings to Cases (当前项目)`：自动登记 SHA256 引用、静态补 `include_refs`、写盘前逐条回放验证——录制输入是真实数据，不做 AI 修复。断言按录制结果自动选择：异常 → `raises`；标量 → `return.equals`；复杂对象 → `snapshot` 金母版。
 
 6. **金母版快照与噪声掩码**：`expect.snapshot: true` 首跑在 `snapshots/<case>.snapshot.json` 建基线，后续运行整体 diff（不一致时输出 unified diff；`{"refresh": true}` 重建基线）。`scrubbers` 在比对前替换易变值：清单/条目级 `"scrubbers": ["timestamps", "uuids"]` 预设或自定义 `{"pattern": "...", "replacement": "[X]"}` 正则。
+
+7. **新旧代码对比回放**：同一份清单分别对两个代码版本回放，报告行为差异（playback 式重构保护）：CLI `python -m reelcase.blackbox.workbench diff <清单> <旧根> <新根>`，或 bridge 命令 `blackbox_replay_diff`。每条 Case 判定 CHANGED（清洗后的返回值或异常类型不同，附 unified diff）/ UNCHANGED / FAILED；有任何差异即非零退出。SHA256 漂移显式放行——这正是重构保护的使用方式。
+
+8. **pytest 集成**：清单 Case 直接变成 pytest 测试项。在项目 `conftest.py` 写 `pytest_plugins = ["reelcase.pytest_plugin"]`，然后 `pytest --reelcase-manifest=workbench.json`。每条 Case 是 `reelcase::<name>`，失败输出逐条断言明细；条目无 expect 时仅做冒烟回放。
+
+9. **更聪明的选中提示**：只有真实源码文件里的公开函数才弹生成提示——测试文件（`test_*.py`、`*_test.py`、`conftest.py`、`tests/` 目录）与 `_*` 辅助函数不再打扰，提示里还会按函数签名展示拟生成的输入。
 
    **生成自愈闭环（v0.2.0）**：AI 起草后逐条进程内回放，失败 Case 连同真实报错（异常、断言明细、stderr 尾部）回喂 AI 修复，最多 `healRounds` 轮（默认 2，bridge 命令传 `"healRounds": N`；`0` 表示只验证不修复）。`NameError` 失败自动补 `include_refs`，不消耗 AI 轮次。自愈结束仍失败的 Case 会被放弃，写盘清单只含回放通过的 Case，bridge 响应带逐 Case 的 `heal` 汇总。`Blackbox: 为选中方法生成黑盒 Case` 的单条草稿也会在函数引用模块级符号时自动补 `include_refs`。
 5. **黑盒工作台**：打开含 `workbench.json` 的工作区即自动激活，左侧出现 Blackbox Workbench 面板；命令见上方英文表格。

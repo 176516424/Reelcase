@@ -1111,6 +1111,25 @@ def cmd_blackbox_snapshot(req: dict) -> dict:
     return {"scenario": name, "expect": snapshot_gen.build_expect(result["report"])}
 
 
+def cmd_blackbox_replay_diff(req: dict) -> dict:
+    """同一清单分别对 old/new 根回放，逐 Case 报告行为差异（playback 式重构保护）。
+
+    指纹失配显式放行（两个代码版本 SHA 必然不同）；比较的是清洗后的
+    真实返回值与异常类型，不依据 expect 断言。
+    """
+    old_root = req.get("oldRoot") or req.get("old_root")
+    new_root = req.get("newRoot") or req.get("new_root")
+    if not old_root or not new_root:
+        raise ValueError("需要 oldRoot 与 newRoot 两个项目根目录")
+    manifest_arg = req.get("manifest") or (Path(blackbox_paths.ROOT) / "workbench.json")
+    manifest_path = Path(manifest_arg)
+    if not manifest_path.is_absolute():
+        manifest_path = Path(blackbox_paths.ROOT) / manifest_path
+    from reelcase.blackbox import diff_replay  # noqa: PLC0415
+
+    return diff_replay.replay_diff(str(manifest_path), old_root, new_root)
+
+
 HANDLERS = {
     "ping": cmd_ping,
     "config_get": cmd_config_get,
@@ -1129,6 +1148,7 @@ HANDLERS = {
     "blackbox_generate_case": cmd_blackbox_generate_case,
     "blackbox_generate_workbench": cmd_blackbox_generate_workbench,
     "blackbox_run_workbench": cmd_blackbox_run_workbench,
+    "blackbox_replay_diff": cmd_blackbox_replay_diff,
     "blackbox_snapshot": cmd_blackbox_snapshot,
 }
 

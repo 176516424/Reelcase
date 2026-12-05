@@ -82,12 +82,28 @@ function pythonFunctionAtSelection(editor) {
   const selection = editor.selection;
   if (!selection) return null;
   const line = selection.isEmpty ? selection.active.line : selection.start.line;
-  const text = selection.isEmpty
-    ? doc.lineAt(line).text
-    : doc.getText(selection);
-  const match = /(?:^|\n)\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/.exec(text);
+  const text = selection.isEmpty ? doc.lineAt(line).text : doc.getText(selection);
+  const match = /(?:^|\n)\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(([^)]*)/.exec(text);
   if (!match) return null;
-  return { uri: doc.uri.fsPath, name: match[1], line };
+  return { uri: doc.uri && doc.uri.fsPath, name: match[1], params: match[2].trim(), line };
+}
+
+/**
+ * 选中提示的适用性过滤（v0.5.0）：测试文件与下划线开头的辅助函数不弹提示。
+ * 返回 { eligible, reason }；显式右键命令不走这个过滤。
+ */
+function casePromptEligible(filePath, symbol) {
+  const base = path.basename(filePath || '');
+  if (/^(test_.*|.*_test|conftest)\.py$/.test(base)) {
+    return { eligible: false, reason: '测试文件不提示' };
+  }
+  if (/(?:^|[\\/])tests?[\\/]/.test(filePath || '')) {
+    return { eligible: false, reason: '测试目录不提示' };
+  }
+  if (/^_/.test(symbol || '')) {
+    return { eligible: false, reason: '下划线辅助函数不提示' };
+  }
+  return { eligible: true, reason: '' };
 }
 
 /** 把选中的方法生成为黑盒工作台 Case（草稿入口），并刷新 Testing 树。 */
@@ -139,11 +155,16 @@ function handleCaseSelection(event) {
   const editor = event && event.textEditor ? event.textEditor : event;
   const found = pythonFunctionAtSelection(editor);
   if (!found) return;
+  const eligible = casePromptEligible(found.uri, found.name);
+  if (!eligible.eligible) return;
   const key = `${found.uri}:${found.name}:${found.line}`;
   if (promptedCaseFunctions.has(key)) return;
   promptedCaseFunctions.add(key);
+  const preview = found.params
+    ? `拟生成输入（草稿，AI 将填充真实值）：(${found.params})`
+    : '无参函数，将直接生成回放草稿';
   const answer = vscode.window.showInformationMessage(
-    `检测到方法 ${found.name}，是否生成黑盒 Case？`,
+    `检测到方法 ${found.name}，是否生成黑盒 Case？\n${preview}`,
     '生成 Case',
     '不再提示'
   );
@@ -370,4 +391,10 @@ async function activate(context) {
 
 function deactivate() {}
 
-module.exports = { activate, deactivate, callBridge };
+module.exports = {
+  activate,
+  deactivate,
+  callBridge,
+  casePromptEligible,
+  pythonFunctionAtSelection,
+};

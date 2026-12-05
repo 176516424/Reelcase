@@ -433,3 +433,131 @@ class RecorderTest(unittest.TestCase):
             result3 = bridge.cmd_blackbox_record_case({"root": str(root)})
             self.assertEqual(result3["added"], [])
             self.assertEqual(len(result3["skipped"]), 1)
+
+
+class DiffReplayTest(unittest.TestCase):
+    """v0.5.0：新旧代码对比回放。"""
+
+    def tearDown(self):
+        paths.set_root(ROOT)
+        from reelcase.blackbox import workbench as wb_mod
+        wb_mod.ROOT = ROOT
+        wb_mod.REFS_FILE = ROOT / "refs.json"
+        wb_mod.DEFAULT_MANIFEST = ROOT / "workbench.json"
+
+    @staticmethod
+    def _make_project(root: Path, factor: int) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "lib.py").write_text(
+            f"def scale(n):\n    return n * {factor}\n", encoding="utf-8"
+        )
+        (root / "workbench.json").write_text(json.dumps({
+            "schema_version": workbench.SCHEMA_VERSION,
+            "name": "diff-wb",
+            "refs": [],
+            "entries": [{
+                "name": "scale", "path": "lib.py", "kind": "ast_function",
+                "symbol": "scale", "inputs": {"n": 5},
+            }],
+            "options": {"timeout": 30},
+        }, ensure_ascii=False), encoding="utf-8")
+
+    def test_replay_diff_reports_behavior_change(self):
+        import os
+        os.environ.setdefault("PYTHONUTF8", "1")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            old_dir, new_dir = base / "old", base / "new"
+            self._make_project(old_dir, 2)
+            self._make_project(new_dir, 3)
+            from reelcase.blackbox import diff_replay
+            summary = diff_replay.replay_diff(
+                str(old_dir / "workbench.json"), str(old_dir), str(new_dir)
+            )
+            self.assertEqual(summary["total"], 1)
+            self.assertEqual(summary["counts"]["changed"], 1)
+            self.assertEqual(summary["counts"]["unchanged"], 0)
+            item = summary["items"][0]
+            self.assertEqual(item["status"], "changed")
+            self.assertIn("10", item["detail"])
+            self.assertIn("15", item["detail"])
+            # 行为差异 → 非零退出语义
+            rc = diff_replay.cmd_diff(str(old_dir / "workbench.json"), str(old_dir), str(new_dir))
+            self.assertEqual(rc, 1)
+
+    def test_replay_diff_unchanged_when_same_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            old_dir, new_dir = base / "old", base / "new"
+            self._make_project(old_dir, 2)
+            self._make_project(new_dir, 2)
+            from reelcase.blackbox import diff_replay
+            summary = diff_replay.replay_diff(
+                str(old_dir / "workbench.json"), str(old_dir), str(new_dir)
+            )
+            self.assertEqual(summary["counts"]["unchanged"], 1)
+            self.assertEqual(summary["counts"]["changed"], 0)
+            rc = diff_replay.cmd_diff(str(old_dir / "workbench.json"), str(old_dir), str(new_dir))
+            self.assertEqual(rc, 0)
+
+
+class PytestPluginTest(unittest.TestCase):
+    """v0.5.0：pytest 插件把清单 Case 暴露为 pytest item（子进程跑 pytest）。"""
+
+    def setUp(self):
+        try:
+            import pytest  # noqa: F401
+        except ImportError:
+            self.skipTest("pytest 未安装")
+
+    @staticmethod
+    def _make_project(root: Path, factor: int) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "lib.py").write_text(
+            f"def scale(n):\n    return n * {factor}\n", encoding="utf-8"
+        )
+        (root / "workbench.json").write_text(json.dumps({
+            "schema_version": workbench.SCHEMA_VERSION,
+            "name": "pytest-wb",
+            "refs": [],
+            "entries": [{
+                "name": "scale", "path": "lib.py", "kind": "ast_function",
+                "symbol": "scale", "inputs": {"n": 5},
+                "expect": {"return": {"equals": 5 * factor}},
+            }],
+            "options": {"timeout": 30},
+        }, ensure_ascii=False), encoding="utf-8")
+
+    def _run_pytest(self, cwd: Path):
+        import os
+        import subprocess
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT)
+        env["PYTHONUTF8"] = "1"
+        env.pop("PYTEST_CURRENT_TEST", None)
+        return subprocess.run(
+            [sys.executable, "-m", "pytest", "-p", "reelcase.pytest_plugin",
+             "--reelcase-manifest=workbench.json", "-v"],
+            cwd=str(cwd), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", env=env, timeout=180,
+        )
+
+    def test_manifest_cases_are_collected_and_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            self._make_project(project, 2)
+            proc = self._run_pytest(project)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("reelcase::scale", proc.stdout)
+
+    def test_behavior_change_fails_pytest_with_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            self._make_project(project, 2)
+            (project / "lib.py").write_text(
+                "def scale(n):\n    return n * 99\n", encoding="utf-8"
+            )
+            proc = self._run_pytest(project)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("reelcase::scale", proc.stdout)
+            self.assertIn("回放未通过", proc.stdout + proc.stderr)

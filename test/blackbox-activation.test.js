@@ -168,7 +168,7 @@ test('选中 Python 方法定义时提示是否生成黑盒 Case', async () => {
     document: {
       languageId: 'python',
       uri: { fsPath: 'G:/fixture/upgrader.py' },
-      lineAt: () => ({ text: '    def _run_smoke_check(self, tag_uri: str) -> None:' }),
+      lineAt: () => ({ text: '    def run_smoke_check(self, tag_uri: str) -> None:' }),
     },
     selection: { isEmpty: true, active: { line: 401 } },
   };
@@ -176,7 +176,28 @@ test('选中 Python 方法定义时提示是否生成黑盒 Case', async () => {
   await new Promise((resolve) => setImmediate(resolve));
   const prompt = shownMessages.find((args) => String(args[0]).includes('是否生成黑盒 Case'));
   assert(prompt, '未弹出生成 Case 提示');
-  assert(String(prompt[0]).includes('_run_smoke_check'), '提示中未包含方法名');
+  assert(String(prompt[0]).includes('run_smoke_check'), '提示中未包含方法名');
+  // v0.5.0：提示中展示拟生成输入预览
+  assert(String(prompt[0]).includes('拟生成输入'), '提示中未包含输入预览');
+  assert(String(prompt[0]).includes('tag_uri'), '输入预览未包含参数名');
+});
+
+test('测试文件与下划线辅助函数不弹生成提示（v0.5.0）', async () => {
+  const before = shownMessages.length;
+  const cases = [
+    { file: 'G:/fixture/test_upgrader.py', line: 'def public_fn():', lineNo: 1 },
+    { file: 'G:/fixture/tests/util.py', line: 'def public_fn():', lineNo: 2 },
+    { file: 'G:/fixture/upgrader.py', line: 'def _hidden(self):', lineNo: 3 },
+  ];
+  for (const c of cases) {
+    const editor = {
+      document: { languageId: 'python', uri: { fsPath: c.file }, lineAt: () => ({ text: c.line }) },
+      selection: { isEmpty: true, active: { line: c.lineNo } },
+    };
+    for (const fn of selectionListeners) fn(editor);
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(shownMessages.length, before, '被过滤的选中不应弹提示');
 });
 
 test('bridge 黑盒命令在激活后仍可用', async () => {
@@ -206,4 +227,42 @@ test('Testing Run Profile 将 TestRunRequest 原样传给 createTestRun', async 
   const request = { include: undefined, exclude: undefined };
   await runProfileHandler(request, { isCancellationRequested: false });
   assert.equal(lastRunRequest, request, 'createTestRun 收到的不是原始 TestRunRequest');
+});
+
+test('casePromptEligible 过滤测试文件与下划线辅助函数', () => {
+  assert.equal(extension.casePromptEligible('C:/p/test_calc.py', 'ok_fn').eligible, false);
+  assert.equal(extension.casePromptEligible('C:/p/calc_test.py', 'ok_fn').eligible, false);
+  assert.equal(extension.casePromptEligible('C:/p/conftest.py', 'ok_fn').eligible, false);
+  assert.equal(extension.casePromptEligible('C:/p/tests/util.py', 'ok_fn').eligible, false);
+  assert.equal(extension.casePromptEligible('C:/p/test/sub/util.py', 'ok_fn').eligible, false);
+  assert.equal(extension.casePromptEligible('C:/p/src/pkg/main.py', '_helper').eligible, false);
+  assert.equal(extension.casePromptEligible('C:/p/src/main.py', 'public_fn').eligible, true);
+  assert.equal(extension.casePromptEligible('C:/p/tests_dir/main.py', 'public_fn').eligible, true);
+  assert.equal(extension.casePromptEligible('C:/p/src/main.py', '').eligible, true);
+});
+
+test('pythonFunctionAtSelection 返回参数预览字段', () => {
+  const editor = {
+    document: {
+      languageId: 'python',
+      uri: { fsPath: 'C:/p/main.py' },
+      lineAt: () => ({ text: 'def add(a, b):' }),
+    },
+    selection: { isEmpty: true, active: { line: 3 } },
+  };
+  const found = extension.pythonFunctionAtSelection(editor);
+  assert.equal(found.name, 'add');
+  assert.equal(found.params, 'a, b');
+  const asyncEditor = {
+    document: { languageId: 'python', lineAt: () => ({ text: 'async def fetch(url):' }) },
+    selection: { isEmpty: true, active: { line: 7 } },
+  };
+  const asyncFound = extension.pythonFunctionAtSelection(asyncEditor);
+  assert.equal(asyncFound.name, 'fetch');
+  assert.equal(asyncFound.params, 'url');
+  const nonDef = extension.pythonFunctionAtSelection({
+    document: { languageId: 'python', lineAt: () => ({ text: 'x = 1' }) },
+    selection: { isEmpty: true, active: { line: 0 } },
+  });
+  assert.equal(nonDef, null);
 });
