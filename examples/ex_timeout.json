@@ -1,0 +1,17 @@
+{
+  "schema_version": "v1",
+  "name": "ex_timeout",
+  "description": "ast_function 超时靶：目标函数长时间不返回，harness 应产出 TimeoutExpired 报告而不是挂死",
+  "target": {
+    "path": "examples/timeout_target.py",
+    "kind": "ast_function",
+    "symbol": "spin_forever",
+    "timeout": 1
+  },
+  "inputs": {
+    "x": 1
+  },
+  "expect": {
+    "raises": "TimeoutExpired"
+  }
+}

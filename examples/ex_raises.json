@@ -1,0 +1,15 @@
+{
+  "schema_version": "v1",
+  "name": "ex_raises",
+  "description": "异常分支：AST 后端捕获 fail_hard 抛出的 ValueError，raises 断言命中且报告标记 PASS。",
+  "target": {
+    "path": "examples/sample_target.py",
+    "kind": "ast_function",
+    "symbol": "fail_hard"
+  },
+  "inputs": {},
+  "expect": {
+    "raises": "ValueError",
+    "logs_none": ["Traceback"]
+  }
+}

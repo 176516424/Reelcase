@@ -1,0 +1,264 @@
+"""主编排：加载场景 -> 建替身环境 -> 执行 -> 采日志 -> 断言 -> 出报告。
+
+导入本模块不会执行任何场景；所有实际动作发生在 run_scenario() 被调用时。
+"""
+from __future__ import annotations
+
+from . import paths
+
+import hashlib
+import json
+from datetime import datetime
+from pathlib import Path
+
+from . import assertions
+from . import deps
+from . import executors
+from . import log_capture
+from . import net_guard
+from . import report_builder
+from . import scene_loader
+ROOT = paths.ROOT
+def load_config(path=None):
+    config_path = Path(path) if path else paths.config_path()
+    with config_path.open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_name(name):
+    return "".join(char if char.isalnum() or char in "-_" else "_" for char in name)
+
+
+def _declared_network_block(scenario_path):
+    """场景文件是否显式声明 network.mode=block（区分「显式声明」与 schema 缺省）。
+
+    subprocess 后端只有在场景显式禁止出网时才默认 FAIL；未声明 network 的既有
+    自包含场景保持向后兼容（报告仍标明子进程隔离不适用，但不判失败）。
+    """
+    try:
+        raw = json.loads(Path(scenario_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    network = raw.get("network") if isinstance(raw, dict) else None
+    return isinstance(network, dict) and network.get("mode") == "block"
+
+
+def run_scenario(scenario_path, config=None, root=None, ref_check=None):
+    """执行单个场景，返回含 passed / run_dir / checks / report 的结果字典。
+
+    ref_check 可选：工作台引用指纹校对结果，原样写入 report.ref_check 供报告追溯。
+    """
+    root = Path(root) if root else ROOT
+    config = config or load_config()
+    scenario = scene_loader.load_scenario(scenario_path)
+
+    redactor = log_capture.Redactor(
+        config.get("redact_patterns", []),
+        config.get("redaction_placeholder", "<REDACTED>"),
+    )
+    target_path = executors.resolve_path(scenario["target"]["path"], root)
+    sha_before = _sha256(target_path) if target_path.is_file() else None
+    registry = deps.DepRegistry(scenario.get("deps") or {})
+
+    warnings = []
+    if scenario["target"]["kind"] == "import_call":
+        warnings.append(
+            "import 副作用：import_call 后端经 importlib 加载目标模块，可能触发模块顶层代码副作用。"
+        )
+
+    network_cfg = scenario.get("network") or {"mode": "block", "allow_hosts": []}
+    network_mode = network_cfg.get("mode", "block")
+    allow_hosts = network_cfg.get("allow_hosts") or []
+    if network_mode != "block":
+        warnings.append(
+            "network.mode=allow：本场景回放期间未启用网络阻断，目标代码可能真实外连。"
+        )
+
+    # W2：隔离边界写入稳定字段。进程内后端只有 socket.connect 级虚拟化；子进程
+    # 不受本进程 net_guard / pyfakefs 约束，脚本里的 bash / gcloud 可真实出网。
+    backend = scenario["target"]["kind"]
+    is_subprocess = backend == "subprocess"
+    in_process_guard = network_mode == "block" and not is_subprocess
+    declared_block = _declared_network_block(scenario_path)
+    isolation_failed = is_subprocess and declared_block
+    isolation = {
+        "backend": backend,
+        "is_subprocess": is_subprocess,
+        "in_process_net_guard": in_process_guard,
+        "network_isolated": in_process_guard,
+        "subprocess_not_isolated": is_subprocess,
+        "note": (
+            "子进程后端：本进程 net_guard / pyfakefs 无法约束子进程，脚本内的 bash/gcloud 可真实出网。"
+            if is_subprocess
+            else "进程内后端：net_guard 仅 patch 本进程 socket.connect；"
+                 "pyfakefs 类虚拟只覆盖 Python 层 open/os，不是全量 I/O 虚拟化。"
+        ),
+    }
+    if is_subprocess:
+        warnings.append(isolation["note"])
+    if isolation_failed:
+        warnings.append(
+            "subprocess 后端显式声明 network.mode=block：父进程无法隔离子进程外连，"
+            "按默认 FAIL 策略判失败，避免把未隔离当成隔离成功。"
+        )
+
+    http_cfg = scenario.get("http")
+    http_summary = None
+    if http_cfg:
+        http_summary = {
+            "mode": http_cfg["mode"],
+            "cassette": http_cfg["cassette"],
+            "redact": bool(http_cfg.get("redact", True)),
+            "redact_hits": 0,
+        }
+        if http_cfg["mode"] == "record" and not allow_hosts:
+            warnings.append(
+                "http.mode=record 需要真实网络，但 network.allow_hosts 为空；"
+                "net-guard 会阻断录制期间的连接，请把目标主机加入 allow_hosts。"
+            )
+
+    with log_capture.LogCapture(redactor) as capture:
+        http_context = None
+        if http_cfg:
+            from . import vcr_backend
+            http_context = vcr_backend.cassette_context(
+                http_cfg["cassette"], mode=http_cfg["mode"], root=root
+            )
+        try:
+            if http_context is not None:
+                with http_context:
+                    if network_mode == "block":
+                        with net_guard.blocked_socket(allow_hosts) as attempts:
+                            result = executors.run(scenario, registry, config, root)
+                    else:
+                        attempts = []
+                        result = executors.run(scenario, registry, config, root)
+            else:
+                if network_mode == "block":
+                    with net_guard.blocked_socket(allow_hosts) as attempts:
+                        result = executors.run(scenario, registry, config, root)
+                else:
+                    attempts = []
+                    result = executors.run(scenario, registry, config, root)
+            if http_cfg and http_cfg["mode"] == "record" and http_cfg.get("redact", True):
+                from . import vcr_backend
+                http_summary["redact_hits"] = vcr_backend.redact_cassette(
+                    http_cfg["cassette"], redactor, root=root
+                )
+            for attempt in attempts:
+                capture.add_external(
+                    "log",
+                    f"net-guard blocked: {attempt['host']}:{attempt['port']}",
+                    level="WARNING",
+                    logger="net-guard",
+                )
+        except Exception as exc:  # 框架级错误也要落报告
+            result = executors.base_result()
+            result["exception"] = executors.exc_info(exc)
+            result["exception"]["framework_error"] = True
+            warnings.append(f"框架执行失败: {type(exc).__name__}: {exc}")
+
+    sub_stdout = result.get("stdout") or ""
+    sub_stderr = result.get("stderr") or ""
+    for line in sub_stdout.splitlines():
+        if line.strip():
+            capture.add_external("stdout", line)
+    for line in sub_stderr.splitlines():
+        if line.strip():
+            capture.add_external("stderr", line)
+
+    logs = capture.records
+    stdout_all = capture.stdout + sub_stdout
+    stderr_all = capture.stderr + sub_stderr
+
+    sha_after = _sha256(target_path) if target_path.is_file() else None
+    if sha_before != sha_after:
+        warnings.append("目标源码 SHA256 前后不一致：框架未写入目标文件，请检查外部修改。")
+
+    checks = assertions.evaluate(
+        scenario.get("expect") or {},
+        {
+            "exception": result.get("exception"),
+            "return_value": result.get("return_value"),
+            "stdout": stdout_all,
+            "logs": logs,
+            "deps_calls": registry.calls,
+        },
+    )
+    checks.append(
+        {
+            "name": "isolation",
+            "passed": not isolation_failed,
+            "detail": (
+                "子进程显式声明禁止出网但父进程无法隔离，默认 FAIL"
+                if isolation_failed
+                else isolation["note"]
+            ),
+        }
+    )
+    framework_error = bool((result.get("exception") or {}).get("framework_error"))
+    passed = (
+        all(check["passed"] for check in checks)
+        and not framework_error
+        and not isolation_failed
+    )
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    run_dir = (
+        root / config.get("runs_dir", "runs")
+        / f"{timestamp}_{_safe_name(scenario['name'])}"
+    )
+    run_dir.mkdir(parents=True, exist_ok=False)
+
+    report = {
+        "schema_version": "v1",
+        "scenario": scenario,
+        "scenario_file": str(scenario_path),
+        "generated_at": timestamp,
+        "target_sha256": {
+            "before": sha_before,
+            "after": sha_after,
+            "match": sha_before == sha_after,
+        },
+        "input_snapshot": {
+            "inputs": scenario.get("inputs") or {},
+            "input_order": scenario.get("input_order") or [],
+        },
+        "network": {
+            "mode": network_mode,
+            "allow_hosts": allow_hosts,
+            "blocked_attempts": len(attempts),
+        },
+        "isolation": isolation,
+        "http": http_summary,
+        "deps_calls": registry.to_dict(),
+        "logs": logs,
+        "stdout": stdout_all,
+        "stderr": stderr_all,
+        "return_value": result.get("return_value"),
+        "exception": result.get("exception"),
+        "return_code": result.get("return_code"),
+        "timed_out": bool(result.get("timed_out", False)),
+        "checks": checks,
+        "passed": passed,
+        "warnings": warnings,
+        "run_dir": str(run_dir),
+    }
+    if ref_check is not None:
+        report["ref_check"] = ref_check
+    artifacts = report_builder.write_artifacts(run_dir, report, redactor)
+    return {
+        "passed": passed,
+        "run_dir": str(run_dir),
+        "checks": checks,
+        "artifacts": artifacts,
+        "report": report,
+    }

@@ -1,0 +1,32 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# --- Node ---
+node_modules/
+
+# --- VS Code / build artifacts ---
+*.vsix
+*.tar.gz
+out/
+dist/
+
+# --- Local runtime data ---
+runs/
+cassettes/*.rec
+.reelcase/
+.blackboxrc
+
+# --- Reports / evidence ---
+*.log
+report.html
+
+# --- OS ---
+Thumbs.db
+.DS_Store
+# --- local archives / evidence ---
+*.tar_*.gz
+实测-*.png

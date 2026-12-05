@@ -1,0 +1,44 @@
+{
+  "schema_version": "v1",
+  "name": "ex_glb_renew_skip",
+  "description": "GLB cert renew 主链 skip_stale：同一真实 renew_cert，脚本返回 RESULT=skipped_stale",
+  "target": {
+    "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/agent/main.py",
+    "kind": "ast_function",
+    "symbol": "renew_cert"
+  },
+  "inputs": {},
+  "deps": {
+    "__glb_renew_fakes__": {
+      "kind": "factory",
+      "module": "examples/glbrenew_fakes.py",
+      "factory": "make_skip",
+      "args": {
+        "cert_table": {
+          "proxy-sh": {
+            "api.example.com": {
+              "cert": "gs://fixture-bucket/certs/api.example.com.crt",
+              "key": "gs://fixture-bucket/certs/api.example.com.key",
+              "allow_san_removal": false
+            }
+          }
+        },
+        "script_results": {
+          "api.example.com": "skipped_stale"
+        }
+      }
+    }
+  },
+  "expect": {
+    "return": { "contains": "skipped_stale" },
+    "logs_any": ["renew_sslcert.sh", "RESULT=skipped_stale", "certificate renewal completed"],
+    "logs_none": ["Traceback"],
+    "deps_called": {
+      "_run_script_group": {
+        "min": 1,
+        "max": 1,
+        "args_contain": ["proxy-sh"]
+      }
+    }
+  }
+}

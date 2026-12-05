@@ -1,0 +1,24 @@
+{
+  "schema_version": "workbench-v1",
+  "name": "TEMPLATE_WORKBENCH",
+  "_comment": "工作台清单模板：refs 可为引用登记数组，或指向 refs.json 的路径字符串；entries 可混用已有场景 JSON（scenario）与 file+symbol 入口；options.allow_sha256_mismatch 默认 false。未知字段会被 validate/run 拒绝。",
+  "refs": "refs.json",
+  "entries": [
+    {
+      "name": "smoke_ast",
+      "scenario": "examples/ex_ast_function.json"
+    },
+    {
+      "name": "direct_symbol",
+      "path": "examples/sample_target.py",
+      "kind": "ast_function",
+      "symbol": "greet",
+      "inputs": { "name": "workbench" },
+      "expect": { "return": { "equals": "hello, workbench" } }
+    }
+  ],
+  "options": {
+    "timeout": 30,
+    "allow_sha256_mismatch": false
+  }
+}

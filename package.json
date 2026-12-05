@@ -1,0 +1,320 @@
+{
+  "name": "reelcase",
+  "displayName": "Reelcase — 可配置 AI 的单元测试生成器 + 黑盒回放工作台",
+  "description": "净室复刻 KeelTest 的 agentic 验证闭环（AST 分析 → AI 规划 → 生成 → 静态校验 → 真实跑 pytest → 失败分诊 → 自愈重试），并内置通用 Python 黑盒回放工作台（场景清单、引用指纹、离线报告）。AI 后端完全由你配置。",
+  "version": "0.1.0",
+  "publisher": "reelcase",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Testing",
+    "Programming Languages"
+  ],
+  "keywords": [
+    "python",
+    "pytest",
+    "unit test",
+    "blackbox",
+    "replay",
+    "AI",
+    "test generator"
+  ],
+  "activationEvents": [
+    "onLanguage:python",
+    "onCommand:reelcase.generateTests",
+    "onCommand:reelcase.analyze",
+    "onCommand:reelcase.demo",
+    "onCommand:reelcase.configureAI",
+    "onCommand:reelcase.showOutput",
+    "onCommand:reelcase.generateCaseForSelection",
+    "onCommand:blackbox.validateManifest",
+    "onCommand:blackbox.runAll",
+    "onCommand:blackbox.runEntry",
+    "onCommand:blackbox.registerRef",
+    "onCommand:blackbox.openReport",
+    "onCommand:blackbox.refresh",
+    "onCommand:blackbox.generateWorkbench",
+    "workspaceContains:workbench.json",
+    "workspaceContains:.blackboxrc"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "reelcase.generateTests",
+        "title": "Reelcase: 生成单元测试",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "reelcase.analyze",
+        "title": "Reelcase: 静态分析当前文件"
+      },
+      {
+        "command": "reelcase.demo",
+        "title": "Reelcase: 运行演示（无需 AI）"
+      },
+      {
+        "command": "reelcase.configureAI",
+        "title": "Reelcase: 配置 AI 后端",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "reelcase.showOutput",
+        "title": "Reelcase: 显示输出日志"
+      },
+      {
+        "command": "reelcase.generateCaseForSelection",
+        "title": "Reelcase: 为选中方法生成黑盒 Case",
+        "icon": "$(tests)"
+      },
+      {
+        "command": "blackbox.validateManifest",
+        "title": "Validate Manifest",
+        "category": "Blackbox"
+      },
+      {
+        "command": "blackbox.runAll",
+        "title": "Run All",
+        "category": "Blackbox",
+        "enablement": "!blackbox.running"
+      },
+      {
+        "command": "blackbox.runEntry",
+        "title": "Run This Entry",
+        "category": "Blackbox",
+        "enablement": "!blackbox.running"
+      },
+      {
+        "command": "blackbox.runEntryByIndex",
+        "title": "Run Entry by Index",
+        "category": "Blackbox",
+        "enablement": "!blackbox.running"
+      },
+      {
+        "command": "blackbox.registerRef",
+        "title": "Register Reference",
+        "category": "Blackbox"
+      },
+      {
+        "command": "blackbox.openReport",
+        "title": "Open Report",
+        "category": "Blackbox"
+      },
+      {
+        "command": "blackbox.refresh",
+        "title": "Refresh",
+        "category": "Blackbox"
+      },
+      {
+        "command": "blackbox.generateWorkbench",
+        "title": "Generate Workbench with AI (当前项目)",
+        "category": "Blackbox",
+        "icon": "$(sparkle)"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "reelcase.generateTests",
+          "when": "editorLangId == python",
+          "group": "1_modification"
+        },
+        {
+          "command": "reelcase.analyze",
+          "when": "editorLangId == python",
+          "group": "1_modification"
+        },
+        {
+          "command": "reelcase.generateCaseForSelection",
+          "when": "editorLangId == python",
+          "group": "1_modification"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "reelcase.generateTests",
+          "when": "resourceExtname == .py",
+          "group": "1_modification"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "reelcase.generateTests",
+          "when": "editorLangId == python"
+        },
+        {
+          "command": "reelcase.analyze",
+          "when": "editorLangId == python"
+        },
+        {
+          "command": "reelcase.configureAI"
+        },
+        {
+          "command": "reelcase.demo"
+        },
+        {
+          "command": "reelcase.showOutput"
+        },
+        {
+          "command": "reelcase.generateCaseForSelection",
+          "when": "editorLangId == python"
+        },
+        {
+          "command": "blackbox.validateManifest"
+        },
+        {
+          "command": "blackbox.runAll"
+        },
+        {
+          "command": "blackbox.runEntry"
+        },
+        {
+          "command": "blackbox.runEntryByIndex",
+          "when": "false"
+        },
+        {
+          "command": "blackbox.registerRef"
+        },
+        {
+          "command": "blackbox.openReport"
+        },
+        {
+          "command": "blackbox.refresh"
+        },
+        {
+          "command": "blackbox.generateWorkbench"
+        }
+    ],
+    "editor/title": [
+        {
+          "command": "blackbox.validateManifest",
+          "when": "blackbox.hasManifest && resourceLangId == json",
+          "group": "navigation"
+        },
+        {
+          "command": "blackbox.runAll",
+          "when": "blackbox.hasManifest && resourceLangId == json && !blackbox.running",
+          "group": "navigation"
+        }
+      ],
+    "view/title": [
+      {
+        "command": "blackbox.generateWorkbench",
+        "when": "view == blackboxEntries || view == blackboxRefs",
+        "group": "navigation@0"
+      },
+      {
+        "command": "blackbox.runAll",
+          "when": "view == blackboxEntries && !blackbox.running",
+          "group": "navigation@1"
+        },
+        {
+          "command": "blackbox.refresh",
+          "when": "view == blackboxEntries || view == blackboxRefs",
+          "group": "navigation@2"
+        },
+        {
+          "command": "blackbox.registerRef",
+          "when": "view == blackboxRefs",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "blackbox.registerRef",
+          "when": "view == blackboxRefs && viewItem == blackboxRef.unregistered",
+          "group": "inline"
+        },
+        {
+          "command": "blackbox.openReport",
+          "when": "view == blackboxRefs",
+          "group": "navigation"
+        }
+      ],
+      "testing/item/context": [
+        {
+          "command": "blackbox.runEntry",
+          "when": "controllerId == blackboxWorkbench && !blackbox.running",
+          "group": "inline"
+        },
+        {
+          "command": "blackbox.openReport",
+          "when": "controllerId == blackboxWorkbench",
+          "group": "navigation"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "blackbox",
+          "title": "Blackbox Workbench",
+          "icon": "media/blackbox.svg"
+        }
+      ]
+    },
+    "views": {
+      "blackbox": [
+        {
+          "id": "blackboxEntries",
+          "name": "Test Entries",
+          "contextualTitle": "Blackbox Workbench"
+        },
+        {
+          "id": "blackboxRefs",
+          "name": "Reference Status",
+          "contextualTitle": "Blackbox Workbench"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "blackboxEntries",
+        "contents": "No workbench manifest found (workbench.json, or the name set in .blackboxrc): open the framework root folder that contains it.\nThe manifest exists but has no entries: add entries to the manifest's entries array, then click Refresh.\n[Run All](command:blackbox.runAll) [Validate Manifest](command:blackbox.validateManifest)"
+      },
+      {
+        "view": "blackboxRefs",
+        "contents": "No workbench manifest found (workbench.json, or the name set in .blackboxrc): open the framework root folder that contains it.\nNo references registered: click \"Register Reference\" to select out-of-framework source files, or validate the manifest first.\nThe manifest has no entries: entries added to workbench.json refresh automatically (the manifest file name can be changed via the manifest field in .blackboxrc).\n[Validate Manifest](command:blackbox.validateManifest) [Run All](command:blackbox.runAll) [Register Reference](command:blackbox.registerRef)"
+      }
+    ],
+    "json.schemas": [
+      {
+        "fileMatch": ["workbench.json"],
+        "url": "./schemas/workbench.schema.json"
+      },
+      {
+        "fileMatch": ["refs.json"],
+        "url": "./schemas/refs.schema.json"
+      }
+    ],
+    "jsonValidation": [
+      {
+        "fileMatch": ["workbench.json", "**/workbench.json"],
+        "url": "./schemas/workbench.schema.json"
+      },
+      {
+        "fileMatch": ["refs.json", "**/refs.json"],
+        "url": "./schemas/refs.schema.json"
+      }
+    ],
+    "configuration": {
+      "title": "Reelcase",
+      "properties": {
+        "reelcase.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "用于运行 Reelcase Python 核心与 Blackbox 工作台 bridge 的解释器路径（.blackboxrc.python 可覆盖 Blackbox）。"
+        },
+        "reelcase.rounds": {
+          "type": "number",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 10,
+          "description": "生成失败时的最大自愈重试轮数。"
+        }
+      }
+    }
+  }
+}

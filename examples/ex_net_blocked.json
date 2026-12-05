@@ -1,0 +1,19 @@
+{
+  "schema_version": "v1",
+  "name": "net_blocked_probe",
+  "description": "网络阻断守卫：目标函数尝试外连，被默认守卫拦截并记录阻断尝试",
+  "target": {
+    "path": "examples/net_probe_target.py",
+    "kind": "ast_function",
+    "symbol": "probe_endpoint"
+  },
+  "inputs": {
+    "host": "127.0.0.1",
+    "port": 59999
+  },
+  "expect": {
+    "return": { "equals": { "connected": false, "host": "127.0.0.1", "error": "NetworkBlockedError" } },
+    "logs_any": ["net-guard blocked"],
+    "logs_none": ["Traceback"]
+  }
+}

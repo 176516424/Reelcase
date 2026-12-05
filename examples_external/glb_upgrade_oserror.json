@@ -1,0 +1,29 @@
+{
+  "schema_version": "v1",
+  "name": "glb_upgrade_oserror",
+  "description": "GLB agent upgrade 启动失败分支：run_upgrade 把 OSError 转成 UpgradeExecutionError",
+  "target": {
+    "path": "G:/code/Zero Touch/04_GLB/glb-agent-version-upgrader/upgrade_runner.py",
+    "kind": "ast_function",
+    "symbol": "run_upgrade"
+  },
+  "inputs": {
+    "runner": { "$dep": "upgrade_runner" },
+    "config": { "$dep": "upgrade_config" },
+    "logger": { "$dep": "upgrade_logger" },
+    "execution_env": { "PROJECT_ID": "proj-fixture" }
+  },
+  "deps": {
+    "__glb_upgrade__": {
+      "kind": "factory",
+      "module": "examples/glbupgrade_fakes.py",
+      "factory": "make_oserror",
+      "args": {}
+    }
+  },
+  "expect": {
+    "raises": "UpgradeExecutionError",
+    "logs_any": ["unable to start upgrade_agent.sh", "UPGRADE_LOG error"],
+    "logs_none": ["Traceback"]
+  }
+}

@@ -1,0 +1,373 @@
+/**
+ * Reelcase VS Code 扩展主入口。
+ * 纯 Node 标准库，零 npm 依赖。通过 bridge.py 调用 Python 核心。
+ */
+const vscode = require('vscode');
+const path = require('path');
+const fs = require('fs');
+const { spawn } = require('child_process');
+const blackboxUI = require('./blackbox-ui');
+
+let outputChannel;
+let statusBarItem;
+let currentPanel = null;
+const promptedCaseFunctions = new Set();
+let casePromptDisabled = false;
+
+const EXT_ROOT = __dirname;
+const BRIDGE = path.join(EXT_ROOT, 'bridge.py');
+
+function log(line) {
+  const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  outputChannel.appendLine(`[${ts}] ${line}`);
+}
+
+/** 获取 python 解释器：配置值，回退到 python3.11 / python3 / python */
+function pythonPath() {
+  const configured = vscode.workspace.getConfiguration('reelcase').get('pythonPath', 'python3');
+  return configured || 'python3';
+}
+
+/** Blackbox 解释器统一由 blackbox-ui.js 基于 findRoot() 选中的同一份 .blackboxrc 解析。 */
+
+/**
+ * 调用 bridge.py。req 为命令对象；onProgress 接收 stderr 进度行。
+ * 返回 Promise，resolve 为 data，reject 为 Error。
+ */
+function callBridge(req, onProgress, interpreter) {
+  return new Promise((resolve, reject) => {
+    const py = interpreter || pythonPath();
+    const child = spawn(py, [BRIDGE], {
+      cwd: EXT_ROOT,
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+    child.stderr.on('data', (chunk) => {
+      const text = chunk.toString();
+      stderr += text;
+      if (onProgress) {
+        text.split(/\r?\n/).filter((l) => l.trim()).forEach((l) => onProgress(l));
+      }
+    });
+    child.on('error', (err) => reject(new Error(`启动 Python 失败（${py}）：${err.message}`)));
+    child.on('close', (code) => {
+      let resp;
+      try {
+        resp = JSON.parse(stdout.trim().split('\n').pop());
+      } catch (e) {
+        return reject(new Error(`bridge 返回非 JSON（exit ${code}）：${stderr || stdout}`));
+      }
+      if (!resp.ok) return reject(new Error(resp.error || '未知错误'));
+      resolve(resp.data);
+    });
+    child.stdin.write(JSON.stringify(req));
+    child.stdin.end();
+  });
+}
+
+/** 当前活动 Python 文件 */
+function activePythonFile(uri) {
+  if (uri && uri.fsPath && uri.fsPath.endsWith('.py')) return uri.fsPath;
+  const editor = vscode.window.activeTextEditor;
+  if (editor && editor.document.languageId === 'python') return editor.document.uri.fsPath;
+  return null;
+}
+
+/** 取当前选区/光标所在的 Python 方法定义（支持类方法）。 */
+function pythonFunctionAtSelection(editor) {
+  if (!editor || !editor.document || editor.document.languageId !== 'python') return null;
+  const doc = editor.document;
+  const selection = editor.selection;
+  if (!selection) return null;
+  const line = selection.isEmpty ? selection.active.line : selection.start.line;
+  const text = selection.isEmpty
+    ? doc.lineAt(line).text
+    : doc.getText(selection);
+  const match = /(?:^|\n)\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/.exec(text);
+  if (!match) return null;
+  return { uri: doc.uri.fsPath, name: match[1], line };
+}
+
+/** 把选中的方法生成为黑盒工作台 Case（草稿入口），并刷新 Testing 树。 */
+async function generateCaseForFunction(file, symbol) {
+  if (!file || !symbol) {
+    vscode.window.showWarningMessage('Reelcase：请把光标或选区放到一个 Python 方法定义上。');
+    return;
+  }
+  if (!blackboxUI.findRoot) {
+    vscode.window.showErrorMessage('Reelcase：当前安装的 Blackbox 模块不支持生成 Case，请更新插件。');
+    return;
+  }
+  const located = blackboxUI.findRoot();
+  if (!located || !located.root) {
+    vscode.window.showWarningMessage('Reelcase：请先打开包含 workbench.json 的黑盒工作区。');
+    return;
+  }
+  outputChannel.show(true);
+  log(`🚀 为方法 ${path.basename(file)}::${symbol} 生成黑盒 Case 草稿`);
+  try {
+    const result = await callBridge({
+      cmd: 'blackbox_generate_case',
+      root: located.root,
+      manifest: path.join(located.root, 'workbench.json'),
+      path: file,
+      symbol,
+    }, (lineText) => log(lineText));
+    log(`📝 已生成 Case「${result.name}」→ ${result.manifest}`);
+    if (result.warning) log(`⚠ ${result.warning}`);
+    await vscode.commands.executeCommand('blackbox.refresh');
+    const choice = await vscode.window.showInformationMessage(
+      `Reelcase：已生成黑盒 Case「${result.name}」并加入工作台。`,
+      '打开 workbench.json'
+    );
+    if (choice === '打开 workbench.json' && vscode.workspace.openTextDocument) {
+      const doc = await vscode.workspace.openTextDocument(result.manifest);
+      await vscode.window.showTextDocument(doc);
+    }
+  } catch (e) {
+    log(`❌ ${e.message}`);
+    vscode.window.showErrorMessage(`Reelcase：生成 Case 失败：${e.message}`);
+  }
+}
+
+/** 光标/选区落在方法定义上时，询问是否生成 Case（每个方法每次会话只提示一次）。 */
+function handleCaseSelection(event) {
+  if (casePromptDisabled) return;
+  // VS Code 传的是 SelectionChangeEvent（含 textEditor），单测里可能直接传 editor。
+  const editor = event && event.textEditor ? event.textEditor : event;
+  const found = pythonFunctionAtSelection(editor);
+  if (!found) return;
+  const key = `${found.uri}:${found.name}:${found.line}`;
+  if (promptedCaseFunctions.has(key)) return;
+  promptedCaseFunctions.add(key);
+  const answer = vscode.window.showInformationMessage(
+    `检测到方法 ${found.name}，是否生成黑盒 Case？`,
+    '生成 Case',
+    '不再提示'
+  );
+  Promise.resolve(answer).then((choice) => {
+    if (choice === '生成 Case') void generateCaseForFunction(found.uri, found.name);
+    if (choice === '不再提示') casePromptDisabled = true;
+  });
+}
+
+async function refreshStatusBar() {
+  try {
+    const cfg = await callBridge({ cmd: 'config_get' });
+    const name = cfg.active || '未配置 AI';
+    statusBarItem.text = `$(beaker) Reelcase: ${name}`;
+    statusBarItem.tooltip = `当前 AI：${name}\n点击配置 Reelcase AI 后端`;
+    statusBarItem.command = 'reelcase.configureAI';
+  } catch (e) {
+    statusBarItem.text = '$(beaker) Reelcase';
+    statusBarItem.tooltip = e.message;
+  }
+}
+
+async function generateTests(uri) {
+  const file = activePythonFile(uri);
+  if (!file) {
+    vscode.window.showWarningMessage('Reelcase：请先打开一个 Python 文件，或在资源管理器中右键 .py 文件。');
+    return;
+  }
+  outputChannel.show(true);
+  log(`🚀 为 ${path.basename(file)} 生成测试`);
+  const rounds = vscode.workspace.getConfiguration('reelcase').get('rounds', 3);
+  const output = file.replace(/\.py$/, '') + '_reelcase_test.py';
+  try {
+    const result = await callBridge({
+      cmd: 'generate', path: file, output, rounds,
+    }, (line) => log(line));
+    log(`完成：通过 ${result.passed || 0} / 失败 ${result.failed || 0} / 错误 ${result.errors || 0}`);
+    if (result.source_bugs && result.source_bugs.length) {
+      log(`⭐ 疑似源码 Bug ${result.source_bugs.length} 处（未修改源码）：`);
+      result.source_bugs.forEach((b) => log(`   - ${b.test}: ${b.reason}`));
+    }
+    if (result.ok) {
+      vscode.window.showInformationMessage(
+        `Reelcase：生成成功，${result.passed} 个测试通过。`,
+        '打开测试文件'
+      ).then((choice) => {
+        if (choice && result.output_path) {
+          vscode.workspace.openTextDocument(result.output_path)
+            .then((doc) => vscode.window.showTextDocument(doc));
+        }
+      });
+    } else {
+      vscode.window.showErrorMessage(`Reelcase：生成未通过（${result.error || 'pytest 失败'}），详见输出日志。`);
+    }
+  } catch (e) {
+    log(`❌ ${e.message}`);
+    vscode.window.showErrorMessage(`Reelcase：${e.message}`);
+  }
+}
+
+async function analyze() {
+  const file = activePythonFile();
+  if (!file) {
+    vscode.window.showWarningMessage('Reelcase：请先打开一个 Python 文件。');
+    return;
+  }
+  outputChannel.show(true);
+  try {
+    const data = await callBridge({ cmd: 'analyze', path: file });
+    log(`=== 静态分析：${path.basename(file)} ===`);
+    log(`行数：${data.lines}  导入：${(data.module_imports || []).join(', ') || '无'}`);
+    (data.functions || []).forEach((f) => {
+      const params = (f.params || []).map((p) => `${p.name}${p.annotation ? ': ' + p.annotation : ''}`).join(', ');
+      log(`  ƒ ${f.name}(${params}) -> ${f.returns || '?'}${f.raises && f.raises.length ? '  raises: ' + f.raises.join(', ') : ''}`);
+    });
+    vscode.window.showInformationMessage(`Reelcase：静态分析完成，发现 ${(data.functions || []).length} 个函数。`);
+  } catch (e) {
+    log(`❌ ${e.message}`);
+    vscode.window.showErrorMessage(`Reelcase：${e.message}`);
+  }
+}
+
+async function runDemo() {
+  outputChannel.show(true);
+  log('=== 运行演示（mock AI，不联网、不烧 token）===');
+  try {
+    const data = await callBridge({ cmd: 'demo' });
+    data.log.split(/\r?\n/).filter((l) => l.trim()).forEach((l) => log(l));
+    if (data.returncode === 0) {
+      vscode.window.showInformationMessage('Reelcase：演示成功，analyze→plan→generate→validate→pytest 全链路打通。');
+    } else {
+      vscode.window.showErrorMessage('Reelcase：演示未通过，详见输出日志。');
+    }
+  } catch (e) {
+    log(`❌ ${e.message}`);
+    vscode.window.showErrorMessage(`Reelcase：${e.message}`);
+  }
+}
+
+/** AI 配置 Webview 面板 */
+function configureAI() {
+  const column = vscode.window.activeTextEditor
+    ? vscode.window.activeTextEditor.viewColumn
+    : vscode.ViewColumn.One;
+  if (currentPanel) {
+    currentPanel.reveal(column);
+    return;
+  }
+  const panel = vscode.window.createWebviewPanel(
+    'reelcaseConfig',
+    'Reelcase · AI 配置',
+    column,
+    { enableScripts: true, retainContextWhenHidden: true }
+  );
+  currentPanel = panel;
+  const nonce = String(Date.now()) + Math.random().toString(36).slice(2);
+  const htmlPath = path.join(EXT_ROOT, 'media', 'panel.html');
+  let html = fs.readFileSync(htmlPath, 'utf8');
+  html = html.replace(/__NONCE__/g, nonce)
+    .replace(/__CSP_SOURCE__/g, panel.webview.cspSource);
+  panel.webview.html = html;
+
+  const post = (type, payload) => panel.webview.postMessage({ type, payload });
+
+  panel.webview.onDidReceiveMessage(async (msg) => {
+    try {
+      switch (msg.type) {
+        case 'ready': {
+          const cfg = await callBridge({ cmd: 'config_get' });
+          post('state', cfg);
+          break;
+        }
+        case 'save': {
+          await callBridge({ cmd: 'config_add', ...msg.payload });
+          const cfg = await callBridge({ cmd: 'config_get' });
+          post('state', cfg);
+          post('toast', { text: `已保存配置档「${msg.payload.name}」` });
+          refreshStatusBar();
+          break;
+        }
+        case 'use': {
+          await callBridge({ cmd: 'config_use', name: msg.payload.name });
+          const cfg = await callBridge({ cmd: 'config_get' });
+          post('state', cfg);
+          post('toast', { text: `已切换当前 AI：${msg.payload.name}` });
+          refreshStatusBar();
+          break;
+        }
+        case 'remove': {
+          await callBridge({ cmd: 'config_remove', name: msg.payload.name });
+          const cfg = await callBridge({ cmd: 'config_get' });
+          post('state', cfg);
+          post('toast', { text: `已删除配置档「${msg.payload.name}」` });
+          refreshStatusBar();
+          break;
+        }
+        case 'test': {
+          post('testResult', { name: msg.payload.name, text: '测试中…', ok: true });
+          const res = await callBridge({ cmd: 'config_test', name: msg.payload.name });
+          post('testResult', { name: msg.payload.name, text: res.message, ok: res.ok });
+          break;
+        }
+        case 'openOutput':
+          outputChannel.show(true);
+          break;
+      }
+    } catch (e) {
+      post('toast', { text: `错误：${e.message}`, error: true });
+    }
+  });
+
+  panel.onDidDispose(() => { currentPanel = null; });
+}
+
+async function activate(context) {
+  outputChannel = vscode.window.createOutputChannel('Reelcase');
+  log('Reelcase 扩展已激活');
+  statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  context.subscriptions.push(outputChannel, statusBarItem);
+
+  const commands = [
+    vscode.commands.registerCommand('reelcase.generateTests', (uri) => generateTests(uri)),
+    vscode.commands.registerCommand('reelcase.analyze', () => analyze()),
+    vscode.commands.registerCommand('reelcase.demo', () => runDemo()),
+    vscode.commands.registerCommand('reelcase.configureAI', () => configureAI()),
+    vscode.commands.registerCommand('reelcase.showOutput', () => outputChannel.show(true)),
+    vscode.commands.registerCommand('reelcase.generateCaseForSelection', async () => {
+      const found = pythonFunctionAtSelection(vscode.window.activeTextEditor);
+      if (!found) {
+        vscode.window.showWarningMessage('Reelcase：请先把光标或选区放到一个 Python 方法定义上。');
+        return;
+      }
+      await generateCaseForFunction(found.uri, found.name);
+    }),
+  ];
+  commands.forEach((c) => context.subscriptions.push(c));
+
+  // Blackbox Workbench：复用同一 bridge 与输出通道机制，命令 ID / 树视图保持原插件口径。
+  const blackbox = await blackboxUI.activateBlackbox(
+    context,
+    (req, onProgress, interpreter) => callBridge(req, onProgress, interpreter),
+    vscode,
+    pythonPath,
+  );
+
+  // 选中 Python 方法定义时询问是否生成黑盒 Case（mock 环境可能没有该事件）
+  const selectionSub = vscode.window.onDidChangeTextEditorSelection
+    ? vscode.window.onDidChangeTextEditorSelection(handleCaseSelection)
+    : { dispose() {} };
+  context.subscriptions.push(selectionSub);
+
+  refreshStatusBar();
+  // 暴露给扩展测试：返回 API 对象
+  return {
+    callBridge,
+    generateTests,
+    generateCaseForFunction,
+    analyze,
+    runDemo,
+    configureAI,
+    blackbox,
+  };
+}
+
+function deactivate() {}
+
+module.exports = { activate, deactivate, callBridge };

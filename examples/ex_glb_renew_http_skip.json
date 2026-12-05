@@ -1,0 +1,51 @@
+{
+  "schema_version": "v1",
+  "name": "ex_glb_renew_http_skip",
+  "description": "GLB cert renew 主链：POST /replace 由场景 http 字段（replay 模式）离线应答 RESULT=skipped_stale",
+  "_comment": "fakes 直接用 urllib 发请求，回放由 harness 层 http.cassette 统一决定；改 mode 即可切录制",
+  "target": {
+    "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/agent/main.py",
+    "kind": "ast_function",
+    "symbol": "renew_cert"
+  },
+  "inputs": {},
+  "deps": {
+    "__glb_http_fakes__": {
+      "kind": "factory",
+      "module": "examples/glbrenew_http_fakes.py",
+      "factory": "make_skipped",
+      "args": {
+        "cert_table": {
+          "proxy-sh": {
+            "api.example.com": {
+              "cert": "gs://fixture-bucket/certs/api.example.com.crt",
+              "key": "gs://fixture-bucket/certs/api.example.com.key",
+              "allow_san_removal": false
+            }
+          }
+        }
+      }
+    }
+  },
+  "expect": {
+    "return": { "contains": "skipped_stale" },
+    "logs_any": ["renew_sslcert.sh", "RESULT=skipped_stale", "POST /replace answered"],
+    "logs_none": ["Traceback"],
+    "deps_called": {
+      "_run_script_group": {
+        "min": 1,
+        "max": 1,
+        "args_contain": ["proxy-sh", "http_status"]
+      }
+    }
+  },
+  "network": {
+    "mode": "block",
+    "allow_hosts": ["glb-agent.internal.example.com"]
+  },
+  "http": {
+    "mode": "replay",
+    "cassette": "glb_replace_skipped_stale.yaml",
+    "redact": true
+  }
+}

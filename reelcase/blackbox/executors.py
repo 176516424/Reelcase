@@ -1,0 +1,460 @@
+"""三种执行后端：ast_function / import_call / subprocess。
+
+ast_function 只读读取目标源码：ast.parse 定位 FunctionDef -> 单独 compile 成新
+Module -> 在隔离 namespace 里注入顶层依赖与 deps -> exec（装饰器此时求值）-> 调用。
+严禁 import 目标模块，严禁把函数体复制进框架。
+"""
+from __future__ import annotations
+
+from . import paths
+
+import ast
+import asyncio
+import builtins
+import importlib.util
+import inspect
+import os
+import subprocess
+import sys
+import threading
+import types
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def resolve_path(path, root):
+    candidate = Path(path)
+    return candidate if candidate.is_absolute() else Path(root) / candidate
+
+
+def base_result():
+    return {
+        "return_value": None,
+        "exception": None,
+        "stdout": "",
+        "stderr": "",
+        "return_code": None,
+        "timed_out": False,
+        "warnings": [],
+    }
+
+
+def exc_info(exc):
+    return {
+        "type": type(exc).__name__,
+        "message": str(exc),
+        "framework_error": False,
+    }
+
+
+# 顶层依赖注入清单：最近一次 ast_function 运行的追溯信息，供报告生成器读取。
+_INJECTION_NOT_LITERAL = object()
+_LAST_INJECTION = {}
+
+
+def get_last_injection():
+    """返回最近一次顶层依赖注入清单的副本（报告生成用）。"""
+    return {
+        "constants": [dict(item) for item in _LAST_INJECTION.get("constants", [])],
+        "imports": [dict(item) for item in _LAST_INJECTION.get("imports", [])],
+        "refs": list(_LAST_INJECTION.get("refs", [])),
+    }
+
+
+def _literal_value(node):
+    """递归判定字面量常量，只读取 Constant / tuple / list / dict / set。
+
+    遇到任何其他表达式（包括调用、推导式、运算）返回哨兵，绝不执行任意代码。
+    """
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        values = []
+        for element in node.elts:
+            value = _literal_value(element)
+            if value is _INJECTION_NOT_LITERAL:
+                return _INJECTION_NOT_LITERAL
+            values.append(value)
+        try:
+            if isinstance(node, ast.Tuple):
+                return tuple(values)
+            if isinstance(node, ast.List):
+                return values
+            return set(values)
+        except TypeError:
+            return _INJECTION_NOT_LITERAL
+    if isinstance(node, ast.Dict):
+        result = {}
+        for key_node, value_node in zip(node.keys, node.values):
+            if key_node is None:  # ** 展开不是字面量
+                return _INJECTION_NOT_LITERAL
+            key = _literal_value(key_node)
+            value = _literal_value(value_node)
+            if key is _INJECTION_NOT_LITERAL or value is _INJECTION_NOT_LITERAL:
+                return _INJECTION_NOT_LITERAL
+            try:
+                result[key] = value
+            except TypeError:  # 不可哈希的键
+                return _INJECTION_NOT_LITERAL
+        return result
+    return _INJECTION_NOT_LITERAL
+
+
+def _inject_top_level(tree, namespace, path, result):
+    """从目标文件顶层 AST 注入字面量常量与 import；不执行其他顶层语句。"""
+    constants = []
+    imports = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            value = _literal_value(statement.value)
+            if value is _INJECTION_NOT_LITERAL:
+                continue
+            for target in statement.targets:
+                if isinstance(target, ast.Name):
+                    namespace[target.id] = value
+                    constants.append({"name": target.id, "value": value})
+        elif isinstance(statement, (ast.Import, ast.ImportFrom)):
+            label = ast.unparse(statement)
+            snippet = ast.Module(body=[statement], type_ignores=[])
+            ast.fix_missing_locations(snippet)
+            try:
+                exec(compile(snippet, str(path), "exec"), namespace)
+            except Exception as exc:
+                warning = f"顶层 import 失败: {label} -> {type(exc).__name__}: {exc}"
+                result["warnings"].append(warning)
+                imports.append({"statement": label, "status": "failed", "warning": warning})
+            else:
+                imports.append({"statement": label, "status": "ok", "warning": ""})
+    return {"constants": constants, "imports": imports}
+
+
+def _resolve_input(value, dep_objects):
+    """解析入参里的 {\"$dep\": name} 引用，把 deps.factory 生成的对象绑到函数入参。
+
+    JSON 无法表达任意 Python 对象（runner / logger / config 等）。
+    场景可在 inputs 里写 {\"$dep\": \"<替身全局名>\"}，框架从 deps 的 namespace 取真实对象注入。
+    非该形状的值原样返回，完全向后兼容。
+    """
+    if (
+        isinstance(value, dict)
+        and len(value) == 1
+        and "$dep" in value
+        and isinstance(value["$dep"], str)
+    ):
+        name = value["$dep"]
+        if dep_objects is None or name not in dep_objects:
+            raise KeyError(f"inputs.$dep 引用了不存在的替身: {name!r}")
+        return dep_objects[name]
+    return value
+
+
+def _call_function(fn, scenario, dep_objects=None):
+    inputs = scenario.get("inputs") or {}
+    order = scenario.get("input_order") or []
+    resolved = {key: _resolve_input(value, dep_objects) for key, value in inputs.items()}
+    args = [resolved[key] for key in order]
+    kwargs = {key: value for key, value in resolved.items() if key not in order}
+    if inspect.iscoroutinefunction(fn):
+        return asyncio.run(fn(*args, **kwargs))
+    return fn(*args, **kwargs)
+
+
+def _invoke(fn, scenario, result, dep_objects=None):
+    try:
+        result["return_value"] = _call_function(fn, scenario, dep_objects)
+    except BaseException as exc:  # noqa: BLE001 - 需要把业务异常作为数据返回
+        result["exception"] = exc_info(exc)
+    return result
+
+
+def _target_timeout(scenario, config):
+    """场景 target.timeout 优先，否则用 framework_config.json 的 default_timeout。"""
+    timeout = (scenario.get("target") or {}).get("timeout")
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
+        return timeout
+    return config.get("default_timeout", 30)
+
+
+def _invoke_with_timeout(fn, scenario, result, dep_objects, timeout):
+    """只给目标函数调用套守护线程超时，不包 AST 解析/模块 exec/deps 工厂。
+
+    诚实边界：守护线程无法强杀；超时后后台调用可能仍在运行，CLI 拿到报告后
+    可正常退出（守护线程不阻塞进程退出）。
+    """
+    thread = threading.Thread(
+        target=_invoke, args=(fn, scenario, result, dep_objects), daemon=True
+    )
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        detail = (
+            f"目标函数调用超过 {timeout} 秒，已返回超时报告；"
+            "守护线程无法强杀，后台调用可能仍在运行"
+        )
+        result["exception"] = {
+            "type": "TimeoutExpired",
+            "message": detail,
+            "detail": detail,
+            "framework_error": False,
+        }
+        result["timed_out"] = True
+    return result
+
+
+# 注入顺序（W1）：env / deps 必须在 exec_module 之前就绪，才能拦住模块顶层副作用。
+_MISSING = object()
+
+
+@contextmanager
+def _temporary_env(env):
+    """把场景 env 注入 os.environ，退出时精确恢复（含删除原本不存在的键）。"""
+    values = env or {}
+    saved = {str(key): os.environ.get(str(key), _MISSING) for key in values}
+    for key, value in values.items():
+        os.environ[str(key)] = str(value)
+    try:
+        yield
+    finally:
+        for key, previous in saved.items():
+            if previous is _MISSING:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+
+
+def _preinstall_substitutes(module, substitutes, saved_modules):
+    """在 exec_module 之前把替身装到模块对象。
+
+    简单名字直接 setattr 到即将 exec 的模块；点分模块路径（如 storage.Client）
+    另建替身模块并预置 sys.modules，使模块顶层的 import / 属性访问命中替身，
+    而不是真实依赖。sys.modules 的原有条目由 _restore_modules 精确恢复。
+    """
+    dotted = {}
+    for name, substitute in (substitutes or {}).items():
+        if not isinstance(name, str):
+            continue
+        if "." not in name:
+            setattr(module, name, substitute)
+            continue
+        parts = name.split(".")
+        dotted.setdefault(parts[0], []).append((parts[1:], substitute))
+
+    for root_name, members in dotted.items():
+        fake_root = types.ModuleType(root_name)
+        for parts, substitute in members:
+            holder = fake_root
+            for part in parts[:-1]:
+                child = getattr(holder, part, None)
+                if not isinstance(child, types.ModuleType):
+                    child = types.ModuleType(f"{root_name}.{part}")
+                    setattr(holder, part, child)
+                holder = child
+            setattr(holder, parts[-1], substitute)
+        saved_modules[root_name] = sys.modules.get(root_name, _MISSING)
+        sys.modules[root_name] = fake_root
+        setattr(module, root_name, fake_root)
+
+
+def _restore_modules(saved_modules):
+    """exec 窗口结束后恢复 sys.modules，避免污染宿主进程。"""
+    for name, previous in saved_modules.items():
+        if previous is _MISSING:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+
+
+def _load_names(node):
+    """收集节点内所有 Load 上下文的 Name（含装饰器、默认值、注解）。"""
+    names = set()
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+            names.add(sub.id)
+    return names
+
+
+def _include_refs(tree, node, target_symbol):
+    """include_refs：从目标文件顶层抽出被引用的函数/类闭包（仅同文件，保序）。
+
+    08 的做法是抽五个函数；这里做成可选开关，按引用关系定界：目标函数直接或
+    间接引用的同文件顶层 FunctionDef/AsyncFunctionDef/ClassDef 一并注入，
+    跨文件 import 的符号不在覆盖范围（那是 fakes 的职责）。
+    返回 (included_defs, included_names)。
+    """
+    top_defs = {}
+    for statement in tree.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            top_defs.setdefault(statement.name, statement)
+    order = {name: index for index, name in enumerate(top_defs)}
+    included = []
+    included_names = set()
+    queue = _load_names(node) - {target_symbol}
+    while queue:
+        name = queue.pop()
+        definition = top_defs.get(name)
+        if definition is None or name in included_names:
+            continue
+        included.append(definition)
+        included_names.add(name)
+        queue |= _load_names(definition) - {name} - included_names
+    included.sort(key=lambda item: order[item.name])
+    return included, included_names
+
+
+def _run_ast_function(scenario, deps, config, root):
+    global _LAST_INJECTION
+    target = scenario["target"]
+    path = resolve_path(target["path"], root)
+    source = path.read_bytes()  # 只读，框架不写目标文件
+    text = source.decode("utf-8")
+    tree = ast.parse(text, filename=str(path))
+    symbol = target["symbol"]
+
+    node = None
+    for statement in tree.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == symbol:
+            node = statement
+            break
+    if node is None:
+        raise LookupError(f"目标源码中未找到函数 {symbol}")
+
+    result = base_result()
+    namespace = {
+        "__name__": "__blackbox_ast__",
+        "__file__": str(path),
+        "__builtins__": builtins,
+    }
+    # env 在目标调用前注入，返回（含超时）后精确恢复，进程内后端与 subprocess 同口径。
+    with _temporary_env(scenario.get("env")):
+        # dataclasses 等装饰器会经 sys.modules[cls.__module__].__dict__ 解析字符串注解
+        # （from __future__ import annotations 的文件必然走这条路径），因此 exec 窗口内
+        # 把隔离 namespace 注册为临时模块，退出时恢复原状。
+        module_key = "__blackbox_ast__"
+        saved_module = sys.modules.get(module_key)
+        temp_module = types.ModuleType(module_key)
+        temp_module.__dict__.update(namespace)
+        sys.modules[module_key] = temp_module
+        try:
+            # 函数默认参数等在 exec 函数定义时求值，必须先注入顶层依赖。
+            _LAST_INJECTION = _inject_top_level(tree, namespace, path, result)
+            # include_refs：把同文件被引用的函数/类闭包一并进行 namespace（deps 之后、
+            # 目标函数之前注入，因此显式声明的替身优先级更高，可覆盖同名闭包）。
+            if target.get("include_refs"):
+                included_defs, included_names = _include_refs(tree, node, symbol)
+                if included_defs:
+                    module = ast.Module(body=included_defs, type_ignores=[])
+                    ast.fix_missing_locations(module)
+                    exec(compile(module, str(path), "exec"), namespace)
+                _LAST_INJECTION["refs"] = sorted(included_names)
+            # deps 必须在 exec 函数定义之前注入：装饰器（如 @app.route / @_serialize_renewal）
+            # 在 exec 时即求值；显式声明的替身同样覆盖同名的字面量常量与闭包。
+            namespace.update(deps.substitutes())
+
+            module = ast.Module(body=[node], type_ignores=[])
+            ast.fix_missing_locations(module)
+            code = compile(module, str(path), "exec")
+            exec(code, namespace)  # 执行的是目标源码 AST，不是场景字段
+        finally:
+            if saved_module is None:
+                sys.modules.pop(module_key, None)
+            else:
+                sys.modules[module_key] = saved_module
+        return _invoke_with_timeout(
+            namespace[symbol], scenario, result, deps.substitutes(), _target_timeout(scenario, config)
+        )
+
+
+def _run_import_call(scenario, deps, config, root):
+    target = scenario["target"]
+    path = resolve_path(target["path"], root)
+    spec = importlib.util.spec_from_file_location("_blackbox_target_", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载目标模块: {path}")
+    module = importlib.util.module_from_spec(spec)
+    parent = str(path.parent)
+    inserted = parent not in sys.path
+    if inserted:
+        sys.path.insert(0, parent)
+    substitutes = deps.substitutes()
+    saved_modules = {}
+    # exec 前必须把目标模块注册进 sys.modules：dataclass / typing 在
+    # exec_module 期间会按 cls.__module__ 回查 sys.modules 解析字符串注解，
+    # 未注册时 sys.modules.get() 返回 None 直接 AttributeError。
+    registered = False
+    if "_blackbox_target_" not in sys.modules:
+        sys.modules["_blackbox_target_"] = module
+        registered = True
+    try:
+        # W1：先注入 env / deps，再 exec_module——模块顶层副作用才能命中替身。
+        with _temporary_env(scenario.get("env")):
+            try:
+                _preinstall_substitutes(module, substitutes, saved_modules)
+                spec.loader.exec_module(module)
+            finally:
+                _restore_modules(saved_modules)
+            # exec 之后重申简单替身：模块顶层若重新绑定同名全局，调用期仍用替身。
+            for name, substitute in substitutes.items():
+                if isinstance(name, str) and "." not in name:
+                    setattr(module, name, substitute)
+            result = base_result()
+            return _invoke_with_timeout(
+                getattr(module, target["symbol"]),
+                scenario,
+                result,
+                substitutes,
+                _target_timeout(scenario, config),
+            )
+    finally:
+        if registered:
+            sys.modules.pop("_blackbox_target_", None)
+        if inserted and parent in sys.path:
+            sys.path.remove(parent)
+
+
+def _run_subprocess(scenario, config, root):
+    target = scenario["target"]
+    path = resolve_path(target["path"], root)
+    argv = [str(arg) for arg in (target.get("argv") or [])]
+    command = [sys.executable, str(path)] + argv
+
+    env = os.environ.copy()
+    env.update({str(k): str(v) for k, v in (scenario.get("env") or {}).items()})
+    cwd = target.get("cwd") or str(root)
+    timeout = _target_timeout(scenario, config)
+
+    result = base_result()
+    try:
+        proc = subprocess.run(
+            command,
+            input=scenario.get("stdin") or "",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+            cwd=cwd,
+        )
+    except subprocess.TimeoutExpired as exc:
+        result["exception"] = exc_info(exc)
+        result["timed_out"] = True
+        result["stdout"] = exc.stdout or ""
+        result["stderr"] = exc.stderr or ""
+        return result
+    result["stdout"] = proc.stdout or ""
+    result["stderr"] = proc.stderr or ""
+    result["return_code"] = proc.returncode
+    return result
+
+
+def run(scenario, deps, config, root):
+    global _LAST_INJECTION
+    _LAST_INJECTION = {}  # 每次运行重置，避免其他后端复用上一次的清单
+    kind = scenario["target"]["kind"]
+    if kind == "ast_function":
+        return _run_ast_function(scenario, deps, config, root)
+    if kind == "import_call":
+        return _run_import_call(scenario, deps, config, root)
+    if kind == "subprocess":
+        return _run_subprocess(scenario, config, root)
+    raise ValueError(f"不支持的执行后端: {kind}")

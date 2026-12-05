@@ -1,0 +1,180 @@
+"""声明式断言引擎：只读取执行结果，不执行任何场景字符串。"""
+from __future__ import annotations
+
+from . import paths
+
+import builtins
+import difflib
+import json
+import re
+
+
+def _check(name, passed, detail):
+    return {"name": name, "passed": bool(passed), "detail": detail}
+
+
+def _pretty_text(value):
+    """把期望/实际值转成可读多行文本，供 diff 使用。"""
+    try:
+        return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True, default=repr)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+def _diff_block(expected, actual, max_lines=40):
+    """生成「期望 vs 实际」的 unified diff；无差异返回空串。"""
+    diff = list(
+        difflib.unified_diff(
+            _pretty_text(expected).splitlines(),
+            _pretty_text(actual).splitlines(),
+            fromfile="期望",
+            tofile="实际",
+            lineterm="",
+        )
+    )
+    if len(diff) > max_lines:
+        diff = diff[:max_lines] + [f"...（diff 截断，共 {len(diff)} 行）"]
+    return "\n".join(diff)
+
+
+def _match_pattern(message, pattern):
+    """logs_any / logs_none 支持子串或 re: 前缀正则。"""
+    if pattern.startswith("re:"):
+        try:
+            return re.search(pattern[3:], message) is not None
+        except re.error:
+            return False
+    return pattern in message
+
+
+def _match_return(actual, spec):
+    if not isinstance(spec, dict):
+        if actual == spec:
+            return True, f"实际 {actual!r}"
+        detail = f"期望 {spec!r}，实际 {actual!r}\n{_diff_block(spec, actual)}"
+        return False, detail
+    if "equals" in spec:
+        expected = spec["equals"]
+        if actual == expected:
+            return True, f"实际 {actual!r}"
+        detail = (
+            f"期望 equals {expected!r}，实际 {actual!r}\n{_diff_block(expected, actual)}"
+        )
+        return False, detail
+    if "contains" in spec:
+        needle = spec["contains"]
+        if isinstance(actual, (str, list, tuple, dict, set)):
+            hit = needle in actual
+        else:
+            hit = needle in str(actual)
+        if hit:
+            return True, f"已包含 {needle!r}"
+        detail = (
+            f"期望包含 {needle!r}，实际 {actual!r}\n{_diff_block(needle, actual)}"
+        )
+        return False, detail
+    if "type" in spec:
+        expected = spec["type"]
+        actual_type = type(actual).__name__
+        if actual_type == expected:
+            return True, f"实际类型 {actual_type}"
+        return False, (
+            f"期望类型 {expected}，实际 {actual_type}\n"
+            f"{_diff_block(expected, actual_type)}"
+        )
+    return False, "expect.return 缺少 equals/contains/type"
+
+
+def _exception_matches(exception, expected_name):
+    if exception.get("framework_error"):
+        return False
+    actual_type = exception.get("type", "")
+    if actual_type == expected_name:
+        return True
+    actual_cls = getattr(builtins, actual_type, None)
+    expected_cls = getattr(builtins, expected_name, None)
+    if (
+        isinstance(actual_cls, type)
+        and isinstance(expected_cls, type)
+        and issubclass(actual_cls, BaseException)
+        and issubclass(expected_cls, BaseException)
+    ):
+        return issubclass(actual_cls, expected_cls)
+    return False
+
+
+def evaluate(expect, context):
+    """返回检查列表；每项 {name, passed, detail}。"""
+    checks = []
+    exception = context.get("exception")
+    stdout = context.get("stdout") or ""
+    logs = context.get("logs") or []
+    messages = [str(item.get("message", "")) for item in logs]
+
+    if "return" in expect:
+        if exception is not None:
+            checks.append(_check("return", False, f"未获得返回值（捕获异常 {exception.get('type')}）"))
+        else:
+            passed, detail = _match_return(context.get("return_value"), expect["return"])
+            checks.append(_check("return", passed, detail))
+
+    if "raises" in expect and expect["raises"] is not None:
+        expected = expect["raises"]
+        if exception is None:
+            checks.append(_check("raises", False, f"期望抛出 {expected}，但未抛出"))
+        else:
+            passed = _exception_matches(exception, expected)
+            detail = (
+                f"捕获 {exception.get('type')}: {exception.get('message')}"
+                if passed
+                else f"期望 {expected}，实际 {exception.get('type')}: {exception.get('message')}"
+            )
+            checks.append(_check("raises", passed, detail))
+    elif exception is not None:
+        checks.append(
+            _check("exception", False, f"未预期的异常 {exception.get('type')}: {exception.get('message')}")
+        )
+
+    for needle in expect.get("stdout_contains") or []:
+        hit = needle in stdout
+        checks.append(
+            _check(f"stdout_contains:{needle}", hit, f"stdout 中{'命中' if hit else '未命中'} {needle!r}")
+        )
+
+    for pattern in expect.get("logs_any") or []:
+        hit = any(_match_pattern(message, pattern) for message in messages)
+        checks.append(_check(f"logs_any:{pattern}", hit, f"日志中{'命中' if hit else '未命中'} {pattern!r}"))
+
+    for pattern in expect.get("logs_none") or []:
+        hit = any(_match_pattern(message, pattern) for message in messages)
+        checks.append(
+            _check(f"logs_none:{pattern}", not hit, f"日志中{'不应出现' if hit else '未出现'} {pattern!r}")
+        )
+
+    calls = context.get("deps_calls") or []
+    for dep_name, constraints in (expect.get("deps_called") or {}).items():
+        matched = [call for call in calls if call.name == dep_name]
+        count = len(matched)
+        low = constraints.get("min")
+        high = constraints.get("max")
+        if low is not None and count < low:
+            checks.append(_check(f"deps_called:{dep_name}:min", False, f"调用 {count} 次，少于 {low}"))
+        elif high is not None and count > high:
+            checks.append(_check(f"deps_called:{dep_name}:max", False, f"调用 {count} 次，多于 {high}"))
+        else:
+            checks.append(_check(f"deps_called:{dep_name}:count", True, f"调用 {count} 次，满足区间"))
+        for needle in constraints.get("args_contain") or []:
+            try:
+                serialized = json.dumps([c.args for c in matched], ensure_ascii=False)
+            except (TypeError, ValueError):
+                serialized = repr([c.args for c in matched])
+            hit = needle in serialized
+            checks.append(
+                _check(
+                    f"deps_called:{dep_name}:args_contain:{needle}",
+                    hit,
+                    f"参数中{'命中' if hit else '未命中'} {needle!r}",
+                )
+            )
+
+    return checks

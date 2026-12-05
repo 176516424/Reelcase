@@ -1,0 +1,20 @@
+{
+  "schema_version": "v1",
+  "name": "apitesting_import_call",
+  "description": "跨项目通用性验证：import_call 后端加载 APITestingTool/src/task.py 并调用 update_item",
+  "_comment": "验证模块路径隔离：import_call 会把目标文件父目录临时加入 sys.path",
+  "target": {
+    "path": "G:/code/APITestingTool/src/task.py",
+    "kind": "import_call",
+    "symbol": "update_item"
+  },
+  "inputs": {
+    "item_id": "T-42",
+    "data": { "status": "done" }
+  },
+  "expect": {
+    "_comment": "JSON 无法表达 tuple，用 type + contains 断言而非 equals",
+    "return": { "type": "tuple" },
+    "logs_none": ["Traceback"]
+  }
+}

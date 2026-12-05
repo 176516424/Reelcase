@@ -1,0 +1,203 @@
+{
+  "schema_version": "workbench-v1",
+  "name": "glb-cert-renewal-blackbox",
+  "_comment": "工作台清单：refs 指向 refs.json；entries 混用已有场景 JSON（scenario）与 file+symbol 直接入口。GLB 项目源码为框架外登记引用（SHA256 校验），改动源码后需重新 register-ref。",
+  "refs": "refs.json",
+  "entries": [
+    {
+      "name": "smoke_ast",
+      "scenario": "examples/ex_ast_function.json"
+    },
+    {
+      "name": "direct_symbol",
+      "path": "examples/sample_target.py",
+      "kind": "ast_function",
+      "symbol": "greet",
+      "inputs": { "name": "workbench" },
+      "expect": { "return": { "equals": "hello, workbench" } }
+    },
+    {
+      "name": "glb_master_clip_output",
+      "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/agent/main.py",
+      "kind": "ast_function",
+      "symbol": "_clip_output",
+      "inputs": { "text": "RUN-LOG: renewal script finished with RESULT=updated", "limit": 20 },
+      "expect": {
+        "return": { "equals": "RUN-LOG: renewal scr...<truncated>" },
+        "logs_none": ["Traceback"]
+      }
+    },
+    {
+      "name": "glb_master_redact_secret_paths",
+      "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/agent/main.py",
+      "kind": "ast_function",
+      "symbol": "_redact_secret_paths",
+      "deps": {
+        "__glb_renew_master_re__": {
+          "kind": "factory",
+          "module": "examples/glbrenew_master_fakes.py",
+          "factory": "make_re_globals",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "text": "uploading gs://fixture-bucket/certs/api.example.com.crt done",
+        "secret_paths": ["gs://fixture-bucket/certs/api.example.com.crt"]
+      },
+      "expect": {
+        "return": { "equals": "uploading <redacted-path> done" },
+        "logs_none": ["Traceback"]
+      }
+    },
+    {
+      "name": "glb_upgrader_vpc_short_name",
+      "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/version-upgrader-service/src/upgrader.py",
+      "kind": "ast_function",
+      "symbol": "normalize_vpc_connector",
+      "inputs": {
+        "connector": "my-connector",
+        "target_project": "proj-fixture",
+        "target_region": "asia-east1"
+      },
+      "expect": {
+        "return": { "equals": "projects/proj-fixture/locations/asia-east1/connectors/my-connector" },
+        "logs_none": ["Traceback"]
+      }
+    },
+    {
+      "name": "glb_upgrader_vpc_full_path",
+      "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/version-upgrader-service/src/upgrader.py",
+      "kind": "ast_function",
+      "symbol": "normalize_vpc_connector",
+      "deps": {
+        "__glb_renew_master_re__": {
+          "kind": "factory",
+          "module": "examples/glbrenew_master_fakes.py",
+          "factory": "make_re_globals",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "connector": "projects/proj-fixture/locations/asia-east1/connectors/my-connector",
+        "target_project": "proj-fixture",
+        "target_region": "asia-east1"
+      },
+      "expect": {
+        "return": { "equals": "projects/proj-fixture/locations/asia-east1/connectors/my-connector" },
+        "logs_none": ["Traceback"]
+      }
+    },
+    {
+      "name": "glb_upgrader_exec_conflict",
+      "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/version-upgrader-service/src/upgrader.py",
+      "kind": "import_call",
+      "symbol": "_exec_entry",
+      "deps": {
+        "__glb_upgrader_exec_fakes__": {
+          "kind": "factory",
+          "module": "examples/upgrader_exec_fakes.py",
+          "factory": "make_conflict",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "release": { "$dep": "release_spec" },
+        "execution_id": "exec-blackbox-conflict"
+      },
+      "expect": { "raises": "QuarantineError", "logs_none": ["Traceback"] }
+    },
+    {
+      "name": "glb_upgrader_exec_stale",
+      "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/version-upgrader-service/src/upgrader.py",
+      "kind": "import_call",
+      "symbol": "_exec_entry",
+      "deps": {
+        "__glb_upgrader_exec_fakes__": {
+          "kind": "factory",
+          "module": "examples/upgrader_exec_fakes.py",
+          "factory": "make_stale",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "release": { "$dep": "release_spec" },
+        "execution_id": "exec-blackbox-stale"
+      },
+      "expect": {
+        "return": {
+          "equals": {
+            "status": "SKIPPED_STALE_SEQUENCE",
+            "release_sequence": 7,
+            "highest_accepted_sequence": 9,
+            "last_sequence": 9
+          }
+        },
+        "logs_none": ["Traceback"]
+      }
+    },
+    {
+      "name": "glb_upgrader_exec_sa_mismatch",
+      "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/version-upgrader-service/src/upgrader.py",
+      "kind": "import_call",
+      "symbol": "_exec_entry",
+      "deps": {
+        "__glb_upgrader_exec_fakes__": {
+          "kind": "factory",
+          "module": "examples/upgrader_exec_fakes.py",
+          "factory": "make_sa_mismatch",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "release": { "$dep": "release_spec" },
+        "execution_id": "exec-blackbox-sa"
+      },
+      "expect": {
+        "return": {
+          "equals": {
+            "status": "SKIPPED_TARGET_MISMATCH",
+            "target_runtime_sa": "agent-sa@proj-fixture.iam",
+            "actual_runtime_sa": "other-sa@proj-fixture.iam"
+          }
+        },
+        "logs_none": ["Traceback"]
+      }
+    },
+    {
+      "name": "glb_upgrader_exec_already_serving",
+      "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/version-upgrader-service/src/upgrader.py",
+      "kind": "import_call",
+      "symbol": "_exec_entry",
+      "deps": {
+        "__glb_upgrader_exec_fakes__": {
+          "kind": "factory",
+          "module": "examples/upgrader_exec_fakes.py",
+          "factory": "make_already_serving",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "release": { "$dep": "release_spec" },
+        "execution_id": "exec-blackbox-serving"
+      },
+      "expect": {
+        "return": {
+          "equals": {
+            "status": "SKIPPED_ALREADY_SERVING",
+            "revision": "rev-serving-100",
+            "image": "us-docker.pkg.dev/proj-fixture/repo/agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        },
+        "logs_none": ["Traceback"]
+      }
+    },
+    {
+      "name": "glb_master_renew_main_chain",
+      "scenario": "examples/ex_glb_renew.json"
+    }
+  ],
+  "options": {
+    "timeout": 30,
+    "allow_sha256_mismatch": false
+  }
+}

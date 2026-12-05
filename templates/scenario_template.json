@@ -1,0 +1,41 @@
+{
+  "schema_version": "v1",
+  "_comment": "场景模板 v1。复制本文件到 examples/<name>.json 后修改即可接入新代码。所有字段都是 JSON 数据；框架不会 eval/exec 任何场景字段。任意层级名为 _comment 的键都会被加载器丢弃，仅作说明。",
+  "name": "TEMPLATE_NAME",
+  "description": "一句话说明这个场景要验证什么。",
+  "target": {
+    "_comment": "path 可为绝对路径或相对框架根目录；kind 只能是 ast_function / import_call / subprocess。ast_function 与 import_call 必填 symbol；subprocess 用 argv。",
+    "path": "examples/sample_target.py",
+    "kind": "ast_function",
+    "symbol": "load_secret",
+    "argv": [],
+    "cwd": null
+  },
+  "inputs": {
+    "_comment": "关键字入参名 -> 值，必须是纯 JSON 数据。",
+    "key": "fixture-token"
+  },
+  "input_order": [],
+  "env": {
+    "_comment": "注入子进程/进程的环境变量，值请写成字符串。"
+  },
+  "stdin": "",
+  "deps": {
+    "_comment": "目标函数的全局引用名 -> 替身声明。kind 只能是 return / raise / identity / record（record 返回首个入参）。可选 value（return 用）与 exc（raise 用，异常类名字符串）。",
+    "fetch_remote": {
+      "kind": "record",
+      "_comment": "所有替身调用都会被记录，供 expect.deps_called 断言。"
+    }
+  },
+  "expect": {
+    "_comment": "断言全部声明式。return 可为字面量，或 {equals:any} / {contains:string} / {type:string}。raises 为异常类名字符串；不需要时填 null 或删除。",
+    "return": { "equals": "fixture-token" },
+    "raises": null,
+    "stdout_contains": [],
+    "logs_any": ["loading"],
+    "logs_none": [],
+    "deps_called": {
+      "fetch_remote": { "min": 1, "max": 1, "args_contain": ["fixture-token"] }
+    }
+  }
+}

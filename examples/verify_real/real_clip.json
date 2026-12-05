@@ -1,0 +1,17 @@
+{
+  "schema_version": "v1",
+  "name": "real_main_clip_output",
+  "description": "真实业务源码回放：GLB agent/main.py 的 _clip_output（依赖模块级常量 LOG_OUTPUT_LIMIT）",
+  "target": {
+    "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/agent/main.py",
+    "kind": "ast_function",
+    "symbol": "_clip_output"
+  },
+  "inputs": {
+    "text": "gs://fixture-bucket/api.example.com/private-key.pem LEAK_SENTINEL",
+    "limit": 12
+  },
+  "expect": {
+    "return": { "contains": "<truncated>" }
+  }
+}

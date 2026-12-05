@@ -1,0 +1,18 @@
+{
+  "schema_version": "v1",
+  "name": "apitesting_extract_json",
+  "description": "跨项目通用性验证：回放 APITestingTool/orchestrator.py 的真实 extract_json 函数",
+  "_comment": "外部项目只读靶子；顶层 import json/re 由框架自动注入，无 deps 替身",
+  "target": {
+    "path": "G:/code/APITestingTool/orchestrator.py",
+    "kind": "ast_function",
+    "symbol": "extract_json"
+  },
+  "inputs": {
+    "text": "前置说明\n```json\n{\"step\": \"done\", \"ok\": true}\n```\n后置说明"
+  },
+  "expect": {
+    "return": { "equals": { "step": "done", "ok": true } },
+    "logs_none": ["Traceback"]
+  }
+}

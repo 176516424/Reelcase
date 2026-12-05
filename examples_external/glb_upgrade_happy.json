@@ -1,0 +1,33 @@
+{
+  "schema_version": "v1",
+  "name": "glb_upgrade_happy",
+  "description": "GLB agent upgrade happy：真实 run_upgrade 执行 bash upgrade_agent.sh 成功，返回 UpgradeResult(0, stdout, stderr)",
+  "_comment": "factory 注入同文件顶层 class + runner/config/logger；inputs 用 $dep 把对象绑到函数入参",
+  "target": {
+    "path": "G:/code/Zero Touch/04_GLB/glb-agent-version-upgrader/upgrade_runner.py",
+    "kind": "ast_function",
+    "symbol": "run_upgrade"
+  },
+  "inputs": {
+    "runner": { "$dep": "upgrade_runner" },
+    "config": { "$dep": "upgrade_config" },
+    "logger": { "$dep": "upgrade_logger" },
+    "execution_env": { "PROJECT_ID": "proj-fixture", "REGION": "asia-east1" }
+  },
+  "deps": {
+    "__glb_upgrade__": {
+      "kind": "factory",
+      "module": "examples/glbupgrade_fakes.py",
+      "factory": "make_happy",
+      "args": { "script_path": "/opt/glb-agent/upgrade_agent.sh", "timeout": 300 }
+    }
+  },
+  "expect": {
+    "return": { "contains": "upgrade_agent.sh: version 0.0.6 -> 0.0.7 OK" },
+    "logs_any": ["runner.run cmd=", "UPGRADE_LOG info"],
+    "logs_none": ["Traceback"],
+    "deps_called": {
+      "CommandRunner.run": { "min": 1, "max": 1, "args_contain": ["upgrade_agent.sh"] }
+    }
+  }
+}

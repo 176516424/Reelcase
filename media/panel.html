@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src __CSP_SOURCE__ 'unsafe-inline'; script-src 'nonce-__NONCE__';">
+<title>Reelcase · AI 配置</title>
+<style>
+  :root { --fg: var(--vscode-foreground); --muted: var(--vscode-descriptionForeground);
+    --bg: var(--vscode-editor-background); --border: var(--vscode-panel-border);
+    --accent: var(--vscode-button-background); --accent-fg: var(--vscode-button-foreground);
+    --input-bg: var(--vscode-input-background); --input-fg: var(--vscode-input-foreground); }
+  * { box-sizing: border-box; }
+  body { font-family: var(--vscode-font-family); color: var(--fg); background: var(--bg);
+    padding: 18px 22px; margin: 0; line-height: 1.55; font-size: 13px; }
+  h1 { font-size: 19px; margin: 0 0 2px; }
+  h2 { font-size: 14px; margin: 22px 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+  .sub { color: var(--muted); margin-bottom: 16px; }
+  .card { border: 1px solid var(--border); border-radius: 6px; padding: 12px 14px; margin-bottom: 10px; }
+  .card.active { border-color: var(--accent); }
+  .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .card-name { font-weight: 600; font-size: 14px; }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 9px; background: var(--accent); color: var(--accent-fg); }
+  .badge.off { background: transparent; border: 1px solid var(--border); color: var(--muted); }
+  .kv { color: var(--muted); font-size: 12px; font-family: var(--vscode-editor-font-family); }
+  .kv b { color: var(--fg); font-weight: 500; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  button { background: var(--accent); color: var(--accent-fg); border: none; border-radius: 4px;
+    padding: 5px 12px; cursor: pointer; font-size: 12px; font-family: var(--vscode-font-family); }
+  button.ghost { background: transparent; color: var(--fg); border: 1px solid var(--border); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px 14px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 3px; }
+  input, select { width: 100%; background: var(--input-bg); color: var(--input-fg);
+    border: 1px solid var(--border); border-radius: 4px; padding: 5px 8px; font-family: var(--vscode-editor-font-family); font-size: 12px; }
+  .hint { color: var(--muted); font-size: 11px; margin-top: 4px; }
+  .toast { position: fixed; right: 18px; bottom: 18px; background: var(--accent); color: var(--accent-fg);
+    padding: 9px 14px; border-radius: 5px; font-size: 12px; opacity: 0; transition: opacity .25s; pointer-events: none; }
+  .toast.show { opacity: 1; }
+  .toast.error { background: var(--vscode-errorForeground, #f00); }
+  .test-result { font-size: 12px; margin-top: 8px; font-family: var(--vscode-editor-font-family); white-space: pre-wrap; }
+  .empty { color: var(--muted); font-style: italic; padding: 8px 0; }
+  code { background: rgba(128,128,128,.15); padding: 1px 5px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<h1>Reelcase · AI 后端配置</h1>
+<div class="sub">配置任意 OpenAI 兼容端点（DeepSeek / 通义 / Kimi / OpenAI / WebChatBridge / Ollama / 自建网关）。密钥保存在本地，不明文展示。</div>
+
+<h2>当前配置档</h2>
+<div id="profiles"></div>
+
+<h2>添加 / 更新配置档</h2>
+<div class="card">
+  <div class="grid">
+    <div><label>名称 *</label><input id="f_name" placeholder="如 deepseek / myai"></div>
+    <div><label>预设</label><select id="f_preset"></select></div>
+    <div><label>Base URL</label><input id="f_base_url" placeholder="https://api.deepseek.com/v1"></div>
+    <div><label>API Key</label><input id="f_key" type="password" placeholder="sk-...（Ollama 任意填）"></div>
+    <div><label>主模型 model</label><input id="f_model" placeholder="deepseek-chat"></div>
+    <div><label>规划模型 planner（留空用主模型）</label><input id="f_planner_model"></div>
+    <div><label>生成模型 generator（留空用主模型）</label><input id="f_generator_model"></div>
+    <div><label>分诊模型 triage（留空用主模型）</label><input id="f_triage_model"></div>
+  </div>
+  <div class="hint">选预设会自动填充 Base URL / 模型；可再手动覆盖。分层模型：规划用强模型，生成/分诊用便宜模型。</div>
+  <div class="row"><button id="btn_save">保存配置档</button><button id="btn_clear" class="ghost">清空表单</button></div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script nonce="__NONCE__">
+const vscode = acquireVsCodeApi();
+const $ = (id) => document.getElementById(id);
+let state = { active: '', profiles: {}, presets: {} };
+
+function toast(text, error) {
+  const t = $('toast');
+  t.textContent = text;
+  t.className = 'toast show' + (error ? ' error' : '');
+  setTimeout(() => { t.className = 'toast'; }, 2600);
+}
+
+function renderProfiles() {
+  const box = $('profiles');
+  const names = Object.keys(state.profiles);
+  if (!names.length) {
+    box.innerHTML = '<div class="empty">尚未配置任何 AI 后端。请在下方添加配置档。</div>';
+    return;
+  }
+  box.innerHTML = names.map((name) => {
+    const p = state.profiles[name];
+    const active = name === state.active;
+    const models = [p.model, p.planner_model && '规划:' + p.planner_model,
+      p.generator_model && '生成:' + p.generator_model, p.triage_model && '分诊:' + p.triage_model]
+      .filter(Boolean).join(' · ');
+    return '<div class="card' + (active ? ' active' : '') + '">' +
+      '<div class="card-head"><span class="card-name">' + esc(name) + '</span>' +
+      '<span class="badge' + (active ? '' : ' off') + '">' + (active ? '当前生效' : '未启用') + '</span></div>' +
+      '<div class="kv"><b>base_url</b> ' + esc(p.base_url) + '</div>' +
+      '<div class="kv"><b>models</b> ' + esc(models) + '</div>' +
+      '<div class="kv"><b>api_key</b> ' + esc(p.api_key) + '</div>' +
+      '<div class="test-result" id="tr_' + name + '"></div>' +
+      '<div class="row">' +
+        (active ? '' : '<button data-use="' + esc(name) + '">设为当前</button>') +
+        '<button class="ghost" data-test="' + esc(name) + '">测试连通</button>' +
+        '<button class="ghost" data-fill="' + esc(name) + '">载入表单</button>' +
+        '<button class="ghost" data-remove="' + esc(name) + '">删除</button>' +
+      '</div></div>';
+  }).join('');
+  box.querySelectorAll('[data-use]').forEach((b) => b.onclick = () => vscode.postMessage({ type: 'use', payload: { name: b.dataset.use } }));
+  box.querySelectorAll('[data-test]').forEach((b) => b.onclick = () => vscode.postMessage({ type: 'test', payload: { name: b.dataset.test } }));
+  box.querySelectorAll('[data-remove]').forEach((b) => b.onclick = () => vscode.postMessage({ type: 'remove', payload: { name: b.dataset.remove } }));
+  box.querySelectorAll('[data-fill]').forEach((b) => b.onclick = () => fillForm(b.dataset.fill));
+}
+
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function fillForm(name) {
+  const p = state.profiles[name];
+  if (!p) return;
+  $('f_name').value = name;
+  $('f_base_url').value = p.base_url || '';
+  $('f_model').value = p.model || '';
+  $('f_planner_model').value = p.planner_model || '';
+  $('f_generator_model').value = p.generator_model || '';
+  $('f_triage_model').value = p.triage_model || '';
+  $('f_key').value = '';
+  toast('已载入「' + name + '」，API Key 需重新填写');
+}
+
+function renderPresets() {
+  const sel = $('f_preset');
+  sel.innerHTML = Object.keys(state.presets).map((k) =>
+    '<option value="' + esc(k) + '">' + esc(k) + ' — ' + esc(state.presets[k].note || '') + '</option>').join('');
+  sel.onchange = () => {
+    const p = state.presets[sel.value];
+    if (!p) return;
+    $('f_base_url').value = p.base_url || '';
+    $('f_model').value = p.model || '';
+    $('f_planner_model').value = p.planner_model || '';
+  };
+}
+
+function clearForm() {
+  ['f_name','f_base_url','f_key','f_model','f_planner_model','f_generator_model','f_triage_model']
+    .forEach((id) => $(id).value = '');
+}
+
+$('btn_save').onclick = () => {
+  const name = $('f_name').value.trim();
+  if (!name) { toast('请填写名称', true); return; }
+  vscode.postMessage({ type: 'save', payload: {
+    name,
+    preset: $('f_preset').value,
+    base_url: $('f_base_url').value.trim(),
+    key: $('f_key').value.trim(),
+    model: $('f_model').value.trim(),
+    planner_model: $('f_planner_model').value.trim(),
+    generator_model: $('f_generator_model').value.trim(),
+    triage_model: $('f_triage_model').value.trim(),
+  }});
+};
+$('btn_clear').onclick = clearForm;
+
+window.addEventListener('message', (event) => {
+  const msg = event.data;
+  switch (msg.type) {
+    case 'state':
+      state = msg.payload;
+      renderPresets();
+      renderProfiles();
+      break;
+    case 'toast':
+      toast(msg.payload.text, msg.payload.error);
+      break;
+    case 'testResult': {
+      const el = $('tr_' + msg.payload.name);
+      if (el) el.textContent = (msg.payload.ok ? '✅ ' : '❌ ') + msg.payload.text;
+      break;
+    }
+  }
+});
+
+vscode.postMessage({ type: 'ready' });
+</script>
+</body>
+</html>

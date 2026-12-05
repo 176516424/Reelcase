@@ -1,0 +1,18 @@
+interactions:
+- request:
+    body: '{"domain": "api.example.com", "proxy": "proxy-sh"}'
+    headers:
+      Content-Type:
+      - application/json
+    method: POST
+    uri: https://glb-agent.internal.example.com/replace
+  response:
+    body:
+      string: '{"result":"skipped_stale","ok":0,"failed":0,"skipped":1}'
+    headers:
+      Content-Type:
+      - application/json
+    status:
+      code: 200
+      message: OK
+version: 1

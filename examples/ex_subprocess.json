@@ -1,0 +1,19 @@
+{
+  "schema_version": "v1",
+  "name": "ex_subprocess",
+  "description": "子进程后端：传入 argv 与 env，断言 stdout，并验证靶子故意打印的密钥路径被脱敏。",
+  "target": {
+    "path": "examples/sample_target.py",
+    "kind": "subprocess",
+    "argv": ["hello", "world"],
+    "cwd": null
+  },
+  "inputs": {},
+  "env": { "BLACKBOX_DEMO": "1" },
+  "stdin": "",
+  "expect": {
+    "stdout_contains": ["subprocess-demo", "hello"],
+    "logs_any": ["done"],
+    "logs_none": ["private-key.pem"]
+  }
+}

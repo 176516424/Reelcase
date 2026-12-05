@@ -1,0 +1,24 @@
+{
+  "schema_version": "v1",
+  "name": "ex_import_side_effect",
+  "description": "import_call 注入顺序：deps/env 在 exec_module 之前注入，模块顶层 storage.Client() 只打到替身、无真实外连，返回后 env 精确恢复。",
+  "target": {
+    "path": "examples/import_side_effect_target.py",
+    "kind": "import_call",
+    "symbol": "use_client",
+    "argv": [],
+    "cwd": null
+  },
+  "inputs": { "x": "probe" },
+  "env": { "IMPORT_SIDE_EFFECT_PROBE": "injected" },
+  "deps": {
+    "storage.Client": { "kind": "record" }
+  },
+  "network": { "mode": "block", "allow_hosts": [] },
+  "expect": {
+    "return": { "equals": "client:top-level:probe:injected" },
+    "deps_called": {
+      "storage.Client": { "min": 2, "max": 2, "args_contain": ["top-level"] }
+    }
+  }
+}

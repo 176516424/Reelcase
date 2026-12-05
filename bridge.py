@@ -1,0 +1,752 @@
+"""Reelcase VS Code 扩展桥接层。
+
+Node 扩展通过 stdin 发送 JSON 命令，本脚本通过 stdout 返回 JSON 结果。
+复用同目录 reelcase/ 核心包（纯标准库，零第三方依赖）。
+
+协议：
+  请求 {"cmd": "...", ...字段}
+  响应 {"ok": bool, "data": ..., "error": "..."}
+generate 命令的进度日志走 stderr，最终 JSON 走 stdout。
+"""
+from __future__ import annotations
+
+import ast
+import builtins
+import json
+import re
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from reelcase import __version__, aiconfig, analyzer, demo, engine  # noqa: E402
+from reelcase.blackbox import paths as blackbox_paths  # noqa: E402
+
+
+def _presets() -> dict:
+    out = {}
+    for k, v in aiconfig.PRESETS.items():
+        out[k] = {
+            "base_url": v.get("base_url", ""),
+            "model": v.get("model", ""),
+            "planner_model": v.get("planner_model", ""),
+            "note": v.get("note", ""),
+        }
+    return out
+
+
+def _profiles(cfg: aiconfig.AIConfig) -> dict:
+    out = {}
+    for name, p in cfg.profiles.items():
+        out[name] = {
+            "base_url": p.base_url,
+            "model": p.model,
+            "planner_model": p.planner_model,
+            "generator_model": p.generator_model,
+            "triage_model": p.triage_model,
+            "api_key": aiconfig.AIConfig.mask_key(p.api_key),
+            "temperature": p.temperature,
+            "max_tokens": p.max_tokens,
+            "note": p.note,
+        }
+    return out
+
+
+def cmd_ping(_req: dict) -> dict:
+    return {
+        "version": __version__,
+        "python": sys.version.split()[0],
+        "executable": sys.executable,
+    }
+
+
+def cmd_config_get(_req: dict) -> dict:
+    cfg = aiconfig.AIConfig.load()
+    return {
+        "active": cfg.active,
+        "config_path": str(aiconfig.config_file()),
+        "profiles": _profiles(cfg),
+        "presets": _presets(),
+    }
+
+
+def cmd_config_add(req: dict) -> dict:
+    cfg = aiconfig.AIConfig.load()
+    name = req.get("name", "").strip()
+    if not name:
+        raise ValueError("名称不能为空")
+    preset = req.get("preset", "custom")
+    opts = {}
+    for key in ("base_url", "key", "api_key", "model", "planner_model",
+                "generator_model", "triage_model", "note"):
+        if key in req and req[key] not in (None, ""):
+            opts[key] = req[key]
+    p = cfg.add(name, preset, **opts)
+    path = cfg.save()
+    return {"added": name, "config_path": str(path), "profile": _profiles(cfg)[name]}
+
+
+def cmd_config_use(req: dict) -> dict:
+    cfg = aiconfig.AIConfig.load()
+    cfg.use(req.get("name", ""))
+    cfg.save()
+    return {"active": cfg.active}
+
+
+def cmd_config_remove(req: dict) -> dict:
+    cfg = aiconfig.AIConfig.load()
+    name = req.get("name", "")
+    if name not in cfg.profiles:
+        raise ValueError(f"配置档不存在：{name}")
+    del cfg.profiles[name]
+    if cfg.active == name:
+        cfg.active = next(iter(cfg.profiles), "")
+    cfg.save()
+    return {"removed": name, "active": cfg.active}
+
+
+def cmd_config_test(req: dict) -> dict:
+    cfg = aiconfig.AIConfig.load()
+    name = req.get("name") or cfg.active
+    if not name or name not in cfg.profiles:
+        raise ValueError(f"配置档不存在：{name}")
+    ok, msg = aiconfig.test_connection(cfg.profiles[name])
+    return {"ok": ok, "message": msg, "name": name}
+
+
+def cmd_analyze(req: dict) -> dict:
+    path = req.get("path", "")
+    if not path or not Path(path).is_file():
+        raise ValueError(f"文件不存在：{path}")
+    source = Path(path).read_text(encoding="utf-8", errors="replace")
+    a = analyzer.analyze_source(source, path)
+    return a.to_dict()
+
+
+def cmd_generate(req: dict) -> dict:
+    path = req.get("path", "")
+    if not path or not Path(path).is_file():
+        raise ValueError(f"文件不存在：{path}")
+    cfg = aiconfig.AIConfig.load()
+    profile = cfg.active_profile()
+    if profile is None:
+        raise ValueError("尚未配置 AI 后端，请先在配置面板添加配置档")
+    rounds = int(req.get("rounds", 3) or 3)
+    output = req.get("output") or None
+
+    # 把 engine 的进度日志重定向到 stderr，最终 JSON 走 stdout
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr
+    try:
+        tf = engine.Reelcase(profile, rounds=rounds, verbose=True, keep_on_disk=bool(output))
+        result = tf.generate(path, output_path=output)
+    finally:
+        sys.stdout = real_stdout
+    return result
+
+
+def cmd_demo(_req: dict) -> dict:
+    """运行 mock 全流程，把 demo 的 stdout 日志捕获后返回。"""
+    import contextlib
+    import io
+    from reelcase.demo import run_demo
+
+    buf = io.StringIO()
+    real_stdout = sys.stdout
+    sys.stdout = buf
+    try:
+        code = run_demo([])
+    finally:
+        sys.stdout = real_stdout
+    return {"returncode": code, "log": buf.getvalue()}
+
+
+# ------------------------------------------------------------------ blackbox
+def _bb_context(req: dict):
+    """按请求设置黑盒根路径与可选第三方依赖，再惰性导入核心模块。
+
+    bridge 每次请求都是独立进程，因此 set_root 不会影响其它调用。
+    """
+    blackbox_paths.set_root(req.get("root"))
+    py_deps = req.get("pyDeps") or ""
+    if py_deps:
+        path = Path(py_deps)
+        if path.is_dir() and str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    from reelcase.blackbox import cli, harness, workbench  # noqa: PLC0415
+
+    return cli, harness, workbench
+
+
+def _capture(fn, *args, **kwargs) -> dict:
+    """捕获 CLI 的 stdout/stderr 与退出码，供 Node 侧按原 stdout 契约解析。"""
+    import contextlib
+    import io
+
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            result = fn(*args, **kwargs)
+            code = int(result or 0)
+        except Exception as exc:  # noqa: BLE001
+            err.write(f"{type(exc).__name__}: {exc}\n")
+            code = 1
+    return {"code": code, "stdout": out.getvalue(), "stderr": err.getvalue()}
+
+
+def cmd_blackbox_list(req: dict) -> dict:
+    cli, _, _ = _bb_context(req)
+    return {"root": str(blackbox_paths.ROOT), "scenarios": cli._example_names()}
+
+
+def cmd_blackbox_run(req: dict) -> dict:
+    """直接跑单个场景（不经过工作台清单），返回结构化结果。"""
+    _, harness, _ = _bb_context(req)
+    name = req.get("scenario", "")
+    if not name:
+        raise ValueError("缺少 scenario")
+    path = Path(name)
+    if not path.is_file():
+        root = blackbox_paths.ROOT
+        candidates = []
+        for folder in ("examples", "examples_external"):
+            candidates.append(root / folder / (name if name.endswith(".json") else name + ".json"))
+        path = next((c for c in candidates if c.is_file()), path)
+    if not path.is_file():
+        raise ValueError(f"场景不存在：{name}")
+    result = harness.run_scenario(str(path), root=str(blackbox_paths.ROOT))
+    report = result["report"]
+    return {
+        "passed": result["passed"],
+        "run_dir": result["run_dir"],
+        "scenario": report["scenario"]["name"],
+        "checks": [
+            {"name": c["name"], "passed": c["passed"], "detail": c["detail"]}
+            for c in result["checks"]
+        ],
+        "return_value": report.get("return_value"),
+        "timed_out": report.get("timed_out", False),
+        "artifacts": result["artifacts"],
+    }
+
+
+def cmd_blackbox_validate(req: dict) -> dict:
+    _, _, workbench = _bb_context(req)
+    return _capture(workbench.cmd_validate, req.get("manifest"))
+
+
+def cmd_blackbox_refs_status(req: dict) -> dict:
+    _, _, workbench = _bb_context(req)
+    return _capture(workbench.cmd_refs_status, req.get("manifest"))
+
+
+def cmd_blackbox_register_ref(req: dict) -> dict:
+    _, _, workbench = _bb_context(req)
+    target = req.get("path", "")
+    if not target:
+        raise ValueError("缺少 path")
+    return _capture(workbench.cmd_register_ref, target)
+
+
+def cmd_blackbox_generate_case(req: dict) -> dict:
+    """从选中的 Python 方法生成一个 blackbox 工作台入口草稿。"""
+    _, _, workbench = _bb_context(req)
+    source = req.get("path", "")
+    symbol = req.get("symbol", "")
+    if not source or not symbol:
+        raise ValueError("生成 Case 需要 path 与 symbol")
+    src = Path(source).resolve()
+    if not src.is_file():
+        raise ValueError(f"源码不存在：{source}")
+
+    analysis = analyzer.analyze_source(
+        src.read_text(encoding="utf-8", errors="replace"), str(src)
+    ).to_dict()
+    fn = next((f for f in analysis.get("functions", []) if f.get("name") == symbol), None)
+    if fn is None:
+        names = ", ".join(f.get("name", "?") for f in analysis.get("functions", []))
+        raise ValueError(f"源码中未找到方法 {symbol}；可用方法：{names or '无'}")
+
+    def sample_value(param: dict) -> object:
+        annotation = (param.get("annotation") or "").lower()
+        if "bool" in annotation:
+            return False
+        if "int" in annotation or "float" in annotation:
+            return 0
+        if "list" in annotation or "tuple" in annotation or "set" in annotation:
+            return []
+        if "dict" in annotation or "mapping" in annotation:
+            return {}
+        if "bytes" in annotation:
+            return "fixture-bytes"
+        return "fixture-value"
+
+    params = [p for p in fn.get("params", []) if p.get("name") not in ("self", "cls")]
+    inputs = {p["name"]: sample_value(p) for p in params}
+    input_order = [p["name"] for p in params]
+    has_self = any(p.get("name") in ("self", "cls") for p in fn.get("params", []))
+
+    entry = {
+        "name": req.get("name") or f"auto_{symbol}",
+        "path": src.as_posix(),
+        "kind": "ast_function",
+        "symbol": symbol,
+        "inputs": inputs,
+        "input_order": input_order,
+        "expect": {
+            "return": {"equals": None},
+            "logs_none": ["Traceback"],
+        },
+    }
+
+    root = blackbox_paths.ROOT.resolve()
+    ref_record = None
+    try:
+        src.relative_to(root)
+    except ValueError:
+        ref_record = workbench.register_ref(str(src))
+
+    manifest_arg = req.get("manifest") or "workbench.json"
+    manifest = Path(manifest_arg)
+    if not manifest.is_absolute():
+        manifest = blackbox_paths.ROOT / manifest
+    if not manifest.is_file():
+        raise ValueError(f"工作台清单不存在：{manifest}")
+
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    entries = data.setdefault("entries", [])
+    base_name = entry["name"]
+    suffix = 2
+    while any(isinstance(e, dict) and e.get("name") == entry["name"] for e in entries):
+        entry["name"] = f"{base_name}_{suffix}"
+        suffix += 1
+    entries.append(entry)
+    workbench.validate_manifest(data)
+    manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    warning = None
+    if has_self:
+        warning = ("该方法是实例方法（含 self/cls）；ast_function 草稿可能无法直接运行，"
+                   "请补充 deps 或改用 import_call 后端。")
+    return {
+        "name": entry["name"],
+        "manifest": str(manifest),
+        "entry": entry,
+        "ref": ref_record,
+        "warning": warning,
+    }
+
+
+_SAFE_ANNOTATION_TOKENS = {
+    "str", "int", "float", "bool", "list", "dict", "tuple", "set", "bytes",
+    "frozenset", "object", "None", "Any", "Optional", "Union", "Sequence",
+    "Mapping", "Iterable", "List", "Dict", "Tuple", "Set", "FrozenSet",
+    "ByteString", "Text", "Callable", "Literal",
+}
+
+
+def _annotation_is_safe(annotation: str) -> bool:
+    """只允许能用 JSON 字面量表达的参数注解，避免 AI 编造自定义对象。"""
+    if not annotation:
+        return True
+    return set(re.findall(r"[A-Za-z_]\w*", annotation)) <= _SAFE_ANNOTATION_TOKENS
+
+
+def _literal_assignment_names(tree: ast.Module) -> set[str]:
+    """ast_function 后端真正会注入的模块级名字：字面量赋值、import、函数/类。"""
+    names = set()
+    for statement in tree.body:
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            for alias in statement.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(statement.name)
+        elif isinstance(statement, ast.Assign):
+            try:
+                ast.literal_eval(statement.value)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                continue
+            for target in statement.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+            if statement.value is not None:
+                try:
+                    ast.literal_eval(statement.value)
+                except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                    continue
+                names.add(statement.target.id)
+    return names
+
+
+def _declared_return_type(annotation: str) -> str | None:
+    """把返回注解归一成基础类型名，用于核对 AI 的 return.type 断言。"""
+    if not annotation:
+        return None
+    base = re.sub(r"\s*\|\s*None\b", "", annotation)
+    base = re.sub(r"^(?:Optional|Union)\s*\[", "", base)
+    first = re.split(r"[\[,\]]", base)[0].strip().lower()
+    return first or None
+
+
+def _function_is_self_contained(fn: ast.AST, safe_globals: set[str]) -> bool:
+    """函数只能引用内置名、自身参数/局部变量或后端会注入的模块级名字。"""
+    local = set(dir(builtins)) | {fn.name} | safe_globals
+    for node in ast.walk(fn):
+        if isinstance(node, ast.arg):
+            local.add(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            local.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                local.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            local.add(node.name)
+    used = {
+        node.id for node in ast.walk(fn)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    return not (used - local)
+
+
+def cmd_blackbox_generate_workbench(req: dict) -> dict:
+    """让当前 AI 后端为项目生成项目本地 workbench.json（Case 清单）。
+
+    与 blackbox_generate_case（人工选中某个方法）不同，这里扫描整个项目，
+    由 AI 挑出适合无副作用回放的函数并一次性生成清单。生成物落在项目根，
+    插件随后把活动根切到该项目，不再依赖外部框架目录的 workbench.json。
+    """
+    _, _, workbench = _bb_context(req)
+    root_arg = req.get("root") or ""
+    if not root_arg:
+        raise ValueError("缺少 root")
+    root = Path(root_arg).resolve()
+    if not root.is_dir():
+        raise ValueError(f"项目目录不存在：{root}")
+
+    cfg = aiconfig.AIConfig.load()
+    profile = cfg.active_profile()
+    if profile is None:
+        raise ValueError("尚未配置 AI 后端，请先在配置面板选择 Strata 等配置档")
+
+    max_files = max(1, min(int(req.get("maxFiles", 40) or 40), 200))
+    max_cases = max(1, min(int(req.get("maxCases", 12) or 12), 40))
+    skip_dirs = {
+        ".git", ".hg", ".svn", "__pycache__", ".pytest_cache", ".mypy_cache",
+        ".venv", "venv", "env", "node_modules", "site-packages", "dist",
+        "build", "runs", ".idea", ".vscode",
+    }
+
+    source_files = []
+    for source in sorted(root.rglob("*.py")):
+        rel = source.relative_to(root)
+        if any(part in skip_dirs for part in rel.parts[:-1]):
+            continue
+        try:
+            if source.stat().st_size > 200_000:
+                continue
+        except OSError:
+            continue
+        source_files.append(source)
+        if len(source_files) >= max_files:
+            break
+    if not source_files:
+        raise ValueError(f"项目内未找到可扫描的 Python 源码：{root}")
+
+    candidates = []
+    skipped = {"nested": 0, "annotation": 0, "globals": 0}
+    for source in source_files:
+        try:
+            text = source.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(text, filename=str(source))
+            analysis = analyzer.analyze_source(text, str(source)).to_dict()
+        except (OSError, SyntaxError, ValueError):
+            continue
+        safe_globals = _literal_assignment_names(tree)
+        top_level = {
+            node.name: node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        rel_name = source.relative_to(root).as_posix()
+        for fn in analysis.get("functions", []):
+            name = fn.get("name", "")
+            if fn.get("is_async") or name not in top_level:
+                skipped["nested"] += 1
+                continue
+            params = fn.get("params") or []
+            if any(p.get("name", "").startswith("*") or p.get("name") in ("self", "cls")
+                   for p in params):
+                continue
+            if not all(_annotation_is_safe(p.get("annotation", "")) for p in params):
+                skipped["annotation"] += 1
+                continue
+            if not _function_is_self_contained(top_level[name], safe_globals):
+                skipped["globals"] += 1
+                continue
+            candidates.append({
+                "file": rel_name,
+                "symbol": fn.get("name", ""),
+                "line": fn.get("line", 0),
+                "params": [
+                    {"name": p.get("name", ""), "annotation": p.get("annotation", ""),
+                     "default": p.get("default", ""), "kind": p.get("kind", "positional")}
+                    for p in params
+                ],
+                "returns": fn.get("returns", ""),
+                "doc": (fn.get("docstring") or "")[:180],
+                "calls": list(fn.get("calls") or [])[:10],
+            })
+            if len(candidates) >= 80:
+                break
+        if len(candidates) >= 80:
+            break
+    if not candidates:
+        raise ValueError("扫描完成，但没有找到适合 ast_function 回放的函数（纯模块级函数）")
+    if req.get("preview"):
+        return {
+            "preview": True,
+            "root": str(root),
+            "scanned_files": len(source_files),
+            "candidates": candidates,
+            "skipped": skipped,
+        }
+
+    prompt = (
+        "你是 Reelcase 黑盒工作台生成器。请从候选 Python 函数里挑选最适合做"
+        "「无副作用 smoke 回放」的函数，生成 ast_function 工作台入口。\n"
+        "严格规则：\n"
+        "1. 优先纯计算、字符串处理、校验、格式化类函数；跳过需要网络、文件、数据库、"
+        "子进程或全局状态的函数；跳过 async 与含 self/cls 的方法。\n"
+        f"2. 最多 {max_cases} 条；候选不足时全部选用。\n"
+        "3. file 与 symbol 必须逐字取自候选，禁止编造函数。\n"
+        "4. inputs 是 JSON 对象，键为参数名，值为可直接传入的 JSON 值；每个必填参数"
+        "（default 为空）必须给值，有默认值的可省略。不要编造复杂对象。\n"
+        "5. expect 必须包含 {\"logs_none\": [\"Traceback\"]}；returns 注解明确且能确定类型时"
+        "可额外加 \"return\": {\"type\": \"int\"}，否则不要加 return。\n"
+        "6. 只返回 JSON，不要解释、不要 Markdown 围栏。格式：\n"
+        "{\"cases\":[{\"name\":\"smoke_xxx\",\"file\":\"src/x.py\",\"symbol\":\"xxx\","
+        "\"inputs\":{},\"expect\":{\"logs_none\":[\"Traceback\"]}}]}\n\n"
+        "候选函数（JSON）：\n" + json.dumps(candidates, ensure_ascii=False, indent=1)
+    )
+    reply = aiconfig.chat(
+        profile,
+        [
+            {"role": "system", "content": "你是 Reelcase 工作台生成器，只输出 JSON。"},
+            {"role": "user", "content": prompt},
+        ],
+        stage="planner",
+        temperature=0.1,
+        max_tokens=4096,
+        response_format={"type": "json_object"},
+    )
+    payload = aiconfig.extract_json(reply)
+    raw_cases = payload.get("cases") if isinstance(payload, dict) else None
+    if not isinstance(raw_cases, list) or not raw_cases:
+        raise ValueError(f"AI 没有返回可用的 cases：{reply[:200]}")
+
+    def sample_value(param: dict) -> object:
+        annotation = (param.get("annotation") or "").lower()
+        if "bool" in annotation:
+            return False
+        if "int" in annotation:
+            return 1
+        if "float" in annotation:
+            return 1.0
+        if "bytes" in annotation:
+            return "fixture-bytes"
+        if "list" in annotation or "tuple" in annotation or "set" in annotation:
+            return []
+        if "dict" in annotation or "mapping" in annotation:
+            return {}
+        if param.get("default"):
+            return None
+        return "fixture-value"
+
+    lookup = {(c["file"], c["symbol"]): c for c in candidates}
+    entries = []
+    warnings = []
+    used_names = set()
+    for raw in raw_cases:
+        if not isinstance(raw, dict):
+            continue
+        cand = lookup.get((raw.get("file"), raw.get("symbol")))
+        if cand is None:
+            warnings.append(f"AI 返回了未知函数：{raw.get('file')}::{raw.get('symbol')}")
+            continue
+        source = root / cand["file"]
+        if not source.is_file():
+            warnings.append(f"源码不存在，跳过：{cand['file']}")
+            continue
+
+        params = cand["params"]
+        allowed = {p["name"] for p in params}
+        ai_inputs = raw.get("inputs") if isinstance(raw.get("inputs"), dict) else {}
+        inputs = {}
+        for p in params:
+            name = p["name"]
+            if name in ai_inputs:
+                value = ai_inputs[name]
+                try:
+                    json.dumps(value)
+                except (TypeError, ValueError):
+                    warnings.append(f"{cand['symbol']}.{name} 的 AI 取值不可序列化，改用样例值")
+                    value = sample_value(p)
+                inputs[name] = value
+            elif not p.get("default"):
+                inputs[name] = sample_value(p)
+        # keyword-only 参数必须留在 kwargs 里，放进 input_order 会被当位置参数传入。
+        input_order = [
+            p["name"] for p in params
+            if p["name"] in inputs and p.get("kind") in ("positional", "positional-only")
+        ]
+
+        expect = {"logs_none": ["Traceback"]}
+        ai_expect = raw.get("expect") if isinstance(raw.get("expect"), dict) else {}
+        ret_type = (ai_expect.get("return") or {}).get("type") if isinstance(ai_expect.get("return"), dict) else None
+        declared = _declared_return_type(cand.get("returns", ""))
+        if (
+            ret_type in {"str", "int", "float", "bool", "list", "dict", "tuple", "set", "NoneType"}
+            and (declared is None or declared == ret_type)
+        ):
+            expect["return"] = {"type": ret_type}
+        elif ret_type:
+            warnings.append(
+                f"{cand['symbol']} 的 AI 返回类型 {ret_type} 与源码注解 {cand.get('returns') or '(无)'} 不一致，已改为仅冒烟断言"
+            )
+
+        name = str(raw.get("name") or f"ai_{cand['symbol']}")
+        name = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in name)[:80] or f"ai_{cand['symbol']}"
+        base = name
+        index = 2
+        while name in used_names:
+            name = f"{base}_{index}"
+            index += 1
+        used_names.add(name)
+        entries.append({
+            "name": name,
+            "path": cand["file"],
+            "kind": "ast_function",
+            "symbol": cand["symbol"],
+            "inputs": inputs,
+            "input_order": input_order,
+            "include_refs": True,
+            "expect": expect,
+        })
+        if len(entries) >= max_cases:
+            break
+    if not entries:
+        raise ValueError("AI 返回的候选全部不可用，未生成任何 Case")
+
+    manifest_arg = req.get("manifest") or str(root / "workbench.json")
+    manifest = Path(manifest_arg).resolve()
+    data = {
+        "schema_version": workbench.SCHEMA_VERSION,
+        "name": req.get("name") or f"{root.name} · AI 生成",
+        "refs": [],
+        "entries": entries,
+        "options": {"timeout": 30},
+    }
+    workbench.validate_manifest(data)
+
+    backup = None
+    if manifest.exists():
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = manifest.with_name(f"{manifest.name}.bak-{stamp}")
+        shutil.copyfile(manifest, backup)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    framework_config_copied = False
+    framework_config = root / "framework_config.json"
+    bundled_config = Path(__file__).resolve().parent / "framework_config.json"
+    if not framework_config.exists() and bundled_config.is_file():
+        shutil.copyfile(bundled_config, framework_config)
+        framework_config_copied = True
+
+    return {
+        "manifest": str(manifest),
+        "name": data["name"],
+        "root": str(root),
+        "entries": [e["name"] for e in entries],
+        "cases": entries,
+        "scanned_files": len(source_files),
+        "candidates": len(candidates),
+        "skipped": skipped,
+        "model": profile.model_for("planner"),
+        "backup": str(backup) if backup else None,
+        "framework_config_copied": framework_config_copied,
+        "warnings": warnings,
+    }
+
+
+def cmd_blackbox_run_workbench(req: dict) -> dict:
+    _, _, workbench = _bb_context(req)
+    return _capture(
+        workbench.cmd_run,
+        req.get("manifest"),
+        bool(req.get("allowOverride")),
+    )
+
+
+def cmd_blackbox_snapshot(req: dict) -> dict:
+    cli, harness, _ = _bb_context(req)
+    from reelcase.blackbox import snapshot_gen  # noqa: PLC0415
+
+    name = req.get("scenario", "")
+    try:
+        path = cli._resolve_scenario(name)
+    except SystemExit as exc:
+        raise ValueError(str(exc)) from exc
+    result = harness.run_scenario(str(path), root=str(blackbox_paths.ROOT))
+    return {"scenario": name, "expect": snapshot_gen.build_expect(result["report"])}
+
+
+HANDLERS = {
+    "ping": cmd_ping,
+    "config_get": cmd_config_get,
+    "config_add": cmd_config_add,
+    "config_use": cmd_config_use,
+    "config_remove": cmd_config_remove,
+    "config_test": cmd_config_test,
+    "analyze": cmd_analyze,
+    "generate": cmd_generate,
+    "demo": cmd_demo,
+    "blackbox_list": cmd_blackbox_list,
+    "blackbox_run": cmd_blackbox_run,
+    "blackbox_validate": cmd_blackbox_validate,
+    "blackbox_refs_status": cmd_blackbox_refs_status,
+    "blackbox_register_ref": cmd_blackbox_register_ref,
+    "blackbox_generate_case": cmd_blackbox_generate_case,
+    "blackbox_generate_workbench": cmd_blackbox_generate_workbench,
+    "blackbox_run_workbench": cmd_blackbox_run_workbench,
+    "blackbox_snapshot": cmd_blackbox_snapshot,
+}
+
+
+def main() -> int:
+    try:
+        raw = sys.stdin.read()
+        req = json.loads(raw) if raw.strip() else {}
+        cmd = req.get("cmd", "ping")
+        handler = HANDLERS.get(cmd)
+        if handler is None:
+            resp = {"ok": False, "error": f"未知命令：{cmd}"}
+        else:
+            try:
+                resp = {"ok": True, "data": handler(req)}
+            except Exception as exc:  # noqa: BLE001
+                resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    except json.JSONDecodeError as exc:
+        resp = {"ok": False, "error": f"请求 JSON 解析失败：{exc}"}
+    print(json.dumps(resp, ensure_ascii=False))
+    return 0 if resp.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

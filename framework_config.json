@@ -1,0 +1,12 @@
+{
+  "runs_dir": "runs",
+  "redact_patterns": ["gs://", "private-key", ".pem", "AKIA"],
+  "redaction_placeholder": "<REDACTED>",
+  "default_timeout": 30,
+  "factory_allowlist": ["examples/*fakes*.py"],
+  "vcr": {
+    "py_deps_dir": "",
+    "default_mode": "replay",
+    "cassettes_dir": "cassettes"
+  }
+}

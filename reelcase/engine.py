@@ -1,0 +1,302 @@
+"""Reelcase 主引擎 —— 净室复刻 KeelTest 的 agentic 闭环。
+
+    analyze(AST) → plan(AI 规划) → generate(AI 生成)
+    → validate(静态校验) → run(pytest 真实执行) → triage(失败分诊)
+    → retry(最多 N 轮自愈) → 写测试文件
+
+反作弊原则（继承 KeelTest 设计）：
+- 发现源码 bug 时只报告，绝不修改用户源码
+- 不通过删断言 / 改测试数据 / 替换被测实现来骗过测试
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import aiconfig, analyzer, validator
+from .validator import Issue
+
+
+@dataclass
+class RunResult:
+    passed: int = 0
+    failed: int = 0
+    errors: int = 0
+    failures: list[dict] = field(default_factory=list)
+    returncode: int = 0
+    output: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0 and self.failed == 0 and self.errors == 0
+
+
+# ---------- 提示词（借鉴 KeelTest 结构，净室重写） ----------
+
+SYSTEM_GENERATE = """You are an expert Python test engineer. Generate pytest tests that verify REAL behavior.
+HARD RULES:
+1. NEVER modify the source code under test. If you find a source bug, report it — do not work around it by weakening tests.
+2. NEVER delete or comment out assertions, never change test data to force a pass.
+3. Use the EXACT import paths given in the analysis. Do not guess module names.
+4. Use pytest.raises(..., match="...") for exceptions. Use one test function per scenario with clear assertions.
+5. Return ONLY the Python test file content, no explanations, no markdown fences.
+6. Do not redefine fixtures or the functions under test. Do not use pytest-mock's `mocker` fixture (not installed)."""
+
+
+def build_plan_prompt(analysis: dict) -> str:
+    funcs = analysis.get("functions", [])
+    lines = ["Analyze this Python module and produce a JSON test plan.",
+             f"Module: {analysis.get('path', '?')} ({analysis.get('lines', '?')} lines)",
+             f"Imports: {', '.join(analysis.get('module_imports', []))}",
+             "",
+             "For EACH function below, list 2-5 concrete test cases covering normal inputs,",
+             "edge cases (empty/None/boundary), and exceptions. Return JSON:",
+             '{"functions":[{"name":"...","cases":[{"name":"test_x","inputs":"...",',
+             '"expected":"...","category":"normal|edge|exception"}]}]}',
+             "",
+             "Functions:"]
+    for f in funcs:
+        params = ", ".join(f"{p['name']}: {p['annotation'] or '?'}" for p in f["params"])
+        bits = [f"- {f['name']}({params}) -> {f['returns'] or '?'}"]
+        if f["raises"]:
+            bits.append(f"  raises: {', '.join(f['raises'])}")
+        if f["exception_handlers"]:
+            bits.append(f"  handles: {', '.join(f['exception_handlers'])}")
+        if f.get("docstring"):
+            bits.append(f"  doc: {f['docstring'][:120]}")
+        lines.extend(bits)
+    return "\n".join(lines)
+
+
+def build_generate_prompt(analysis: dict, plan: dict, source: str,
+                          issues: list[Issue] | None = None,
+                          failures: list[dict] | None = None) -> str:
+    parts = [
+        "Generate a COMPLETE pytest test file for the module below.",
+        f"Module: {analysis.get('path', '?')}",
+        f"Imports to use: {', '.join(analysis.get('module_imports', []))}",
+        "",
+        "=== TEST PLAN (follow exactly) ===",
+        json.dumps(plan, ensure_ascii=False)[:6000],
+        "",
+        "=== SOURCE UNDER TEST ===",
+        source[:12000],
+    ]
+    if issues:
+        parts += ["", "=== FIX THESE STATIC VALIDATION ERRORS ===",
+                  "\n".join(str(i) for i in issues if i.severity == "error")]
+    if failures:
+        parts += ["", "=== FIX THESE PYTEST FAILURES (tracebacks) ==="]
+        for f in failures[:8]:
+            parts.append(f"- {f.get('name', '?')}: {f.get('message', '')[:600]}")
+        parts.append("If a failure reveals a genuine SOURCE BUG, keep the correct assertion")
+        parts.append("and add a comment '# SOURCE BUG:' — do NOT weaken the test.")
+    parts += ["", "Return ONLY the Python test file content."]
+    return "\n".join(parts)
+
+
+TRIAGE_PROMPT = """Classify each pytest failure into exactly one category. Return JSON:
+{"triage":[{"test":"...","category":"generation_error|source_bug|environment_issue",
+"confidence":0.0-1.0,"reason":"..."}]}
+- generation_error: bad test code (wrong import, bad mock, syntax) → fixable
+- source_bug: the implementation is genuinely wrong → report, do NOT fix by weakening test
+- environment_issue: missing dependency, config, path → not fixable in test code
+
+Failures:
+"""
+
+
+# ---------- 引擎 ----------
+
+class Reelcase:
+    def __init__(self, profile: aiconfig.AIProfile, *, rounds: int = 3,
+                 verbose: bool = True, keep_on_disk: bool = False):
+        self.profile = profile
+        self.rounds = max(1, rounds)
+        self.verbose = verbose
+        self.keep_on_disk = keep_on_disk
+        self.source_bug_reports: list[dict] = []
+
+    def log(self, msg: str):
+        if self.verbose:
+            print(msg, flush=True)
+
+    def generate(self, source_path: str | Path, output_path: str | Path | None = None,
+                 test_root: str | Path | None = None) -> dict:
+        """完整闭环。返回 {ok, test_source, output_path, rounds, source_bugs}。"""
+        source_path = Path(source_path).resolve()
+        source = source_path.read_text(encoding="utf-8", errors="replace")
+        a = analyzer.analyze_source(source, str(source_path))
+        analysis = a.to_dict()
+        self.log(f"① 静态分析：{len(analysis['functions'])} 个函数，{a.lines} 行")
+
+        # ② 规划
+        plan_prompt = build_plan_prompt(analysis)
+        try:
+            plan_raw = aiconfig.chat(self.profile, [
+                {"role": "system", "content": "You are a test planner. Return only JSON."},
+                {"role": "user", "content": plan_prompt},
+            ], stage="planner")
+            plan = aiconfig.extract_json(plan_raw)
+        except aiconfig.AIError as e:
+            # 规划失败时降级：用 AST 结果直接构造最小 plan
+            self.log(f"   ⚠️ 规划失败（{e}），降级为 AST 直接规划")
+            plan = {"functions": [{"name": f["name"],
+                                   "cases": [{"name": f"test_{f['name']}",
+                                              "inputs": "typical inputs",
+                                              "expected": "per implementation",
+                                              "category": "normal"}]}
+                                  for f in analysis["functions"]]}
+        self.log(f"② 语义规划：{len(plan.get('functions', []))} 个函数纳入计划")
+
+        # ③ 生成 → ④ 校验 → ⑤ 执行 → ⑥ 分诊 → 重试
+        test_source = ""
+        last_issues: list[Issue] = []
+        last_failures: list[dict] = []
+        run: RunResult | None = None
+        workdir = Path(test_root) if test_root else source_path.parent
+        test_name = f"test_{source_path.stem}.py"
+        out = Path(output_path) if output_path else workdir / test_name
+
+        for rnd in range(1, self.rounds + 1):
+            self.log(f"③ 生成测试（第 {rnd}/{self.rounds} 轮）…")
+            prompt = build_generate_prompt(analysis, plan, source,
+                                           issues=last_issues or None,
+                                           failures=last_failures or None)
+            try:
+                raw = aiconfig.chat(self.profile, [
+                    {"role": "system", "content": SYSTEM_GENERATE},
+                    {"role": "user", "content": prompt},
+                ], stage="generator")
+                test_source = aiconfig.strip_code_fence(raw)
+            except aiconfig.AIError as e:
+                return {"ok": False, "error": f"AI 生成失败：{e}", "rounds": rnd}
+
+            # ④ 静态校验
+            issues = validator.validate(test_source, source)
+            errors = [i for i in issues if i.severity == "error"]
+            self.log(f"④ 静态校验：{len(errors)} 错误 / {len(issues) - len(errors)} 警告")
+            if errors:
+                last_issues = errors
+                last_failures = []
+                for i in errors[:5]:
+                    self.log(f"     {i}")
+                continue
+
+            # ⑤ 真实执行 pytest
+            self.log("⑤ 本地执行 pytest…")
+            run = self._run_pytest(test_source, source_path, workdir)
+            self.log(f"     通过 {run.passed} / 失败 {run.failed} / 错误 {run.errors}")
+            if run.ok:
+                self.log("✅ 全部通过")
+                break
+
+            # ⑥ 分诊
+            triage = self._triage(run.failures)
+            gen_errs = [t for t in triage if t.get("category") == "generation_error"]
+            bugs = [t for t in triage if t.get("category") == "source_bug"]
+            env = [t for t in triage if t.get("category") == "environment_issue"]
+            self.log(f"⑥ 失败分诊：可修复 {len(gen_errs)} / 源码 Bug {len(bugs)} / 环境 {len(env)}")
+            self.source_bug_reports.extend(bugs)
+            if not gen_errs:
+                self.log("   无可修复的生成错误，停止重试")
+                break
+            last_issues = []
+            last_failures = run.failures
+
+        if run is None:
+            return {"ok": False, "error": "未产生可执行的测试", "rounds": self.rounds,
+                    "test_source": test_source}
+
+        # 写文件
+        if output_path or self.keep_on_disk:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(test_source, encoding="utf-8")
+            self.log(f"📝 测试已写入：{out}")
+
+        return {
+            "ok": run.ok,
+            "test_source": test_source,
+            "output_path": str(out) if (output_path or self.keep_on_disk) else None,
+            "rounds": self.rounds,
+            "passed": run.passed,
+            "failed": run.failed,
+            "errors": run.errors,
+            "source_bugs": self.source_bug_reports,
+            "output": run.output,
+        }
+
+    def _run_pytest(self, test_source: str, source_path: Path, workdir: Path) -> RunResult:
+        """在临时目录跑 pytest：源码 + 生成的测试放一起，避免污染项目。"""
+        with tempfile.TemporaryDirectory(prefix="reelcase_") as td:
+            tmp = Path(td)
+            src_copy = tmp / source_path.name
+            src_copy.write_text(source_path.read_text(encoding="utf-8", errors="replace"),
+                                encoding="utf-8")
+            test_file = tmp / f"test_{source_path.stem}.py"
+            test_file.write_text(test_source, encoding="utf-8")
+            env = os.environ.copy()
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            # 隔离环境第三方 pytest 插件（如 pylama 缺 pkg_resources 会污染结果）
+            env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", "--tb=short",
+                     "-p", "no:cacheprovider", str(test_file)],
+                    cwd=tmp, env=env, capture_output=True, text=True,
+                    timeout=120,
+                )
+                out = proc.stdout + proc.stderr
+            except subprocess.TimeoutExpired:
+                return RunResult(errors=1, output="pytest 超时（120s）", returncode=-1)
+            result = RunResult(returncode=proc.returncode, output=out[-4000:])
+            # 解析 pytest 摘要
+            m = re.search(r"(\d+) passed", out)
+            result.passed = int(m.group(1)) if m else 0
+            m = re.search(r"(\d+) failed", out)
+            result.failed = int(m.group(1)) if m else 0
+            m = re.search(r"(\d+) error", out)
+            result.errors = int(m.group(1)) if m else 0
+            # 提取失败详情（简化：FAILED 行 + 断言块）
+            for block in re.split(r"_{5,}", out):
+                if "FAILED" in block or "AssertionError" in block or "Error" in block:
+                    lines = [l.strip() for l in block.splitlines() if l.strip()]
+                    if lines:
+                        result.failures.append({
+                            "name": lines[0][:120],
+                            "message": "\n".join(lines[:12])[:800],
+                        })
+            return result
+
+    def _triage(self, failures: list[dict]) -> list[dict]:
+        if not failures:
+            return []
+        prompt = TRIAGE_PROMPT + json.dumps(failures, ensure_ascii=False)[:5000]
+        try:
+            raw = aiconfig.chat(self.profile, [
+                {"role": "system", "content": "Classify test failures. Return only JSON."},
+                {"role": "user", "content": prompt},
+            ], stage="triage", max_tokens=2048)
+            data = aiconfig.extract_json(raw)
+            return data.get("triage", []) if isinstance(data, dict) else []
+        except aiconfig.AIError:
+            # 降级：按关键词启发式分类
+            out = []
+            for f in failures:
+                msg = f.get("message", "")
+                if re.search(r"ModuleNotFoundError|ImportError|FileNotFoundError|No module", msg):
+                    cat = "environment_issue"
+                elif re.search(r"AssertionError|assert .* ==", msg):
+                    cat = "source_bug" if "SOURCE BUG" in msg else "generation_error"
+                else:
+                    cat = "generation_error"
+                out.append({"test": f.get("name", "?"), "category": cat,
+                            "confidence": 0.5, "reason": "heuristic fallback"})
+            return out

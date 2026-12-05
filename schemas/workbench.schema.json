@@ -1,0 +1,252 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Blackbox Workbench manifest",
+  "description": "Workbench manifest of the Python blackbox replay framework. Field whitelists mirror ALLOWED_TOP / ALLOWED_ENTRY / ALLOWED_OPTIONS in workbench.py; unknown fields are rejected.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "name",
+    "refs",
+    "entries"
+  ],
+  "properties": {
+    "_comment": {
+      "type": "string",
+      "description": "Free-form comment; dropped recursively during validation and never used at run time."
+    },
+    "schema_version": {
+      "const": "workbench-v1",
+      "description": "Manifest protocol version, fixed to workbench-v1."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Manifest name; required non-empty string."
+    },
+    "refs": {
+      "description": "Reference registry：Either an inline array or a relative/absolute path string pointing to refs.json. Absolute-path references must be registered and in SHA256 sync.",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to refs.json."
+        },
+        {
+          "type": "array",
+          "description": "Inline reference registry array.",
+          "items": {
+            "$ref": "#/definitions/ref"
+          }
+        }
+      ]
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Workbench entries, executed in order; each item uses either scenario or path.",
+      "items": {
+        "$ref": "#/definitions/entry"
+      }
+    },
+    "options": {
+      "$ref": "#/definitions/options"
+    }
+  },
+  "definitions": {
+    "ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "_comment": {
+          "type": "string",
+          "description": "Free-form comment."
+        },
+        "id": {
+          "type": "string",
+          "description": "Registration ID, usually \"file name - hash prefix\"."
+        },
+        "path": {
+          "type": "string",
+          "description": "Absolute path of the referenced source; registration never copies or modifies the target file."
+        },
+        "sha256": {
+          "type": "string",
+          "description": "SHA256 of the target at registration; verified before each run, mismatch rejected by default."
+        }
+      }
+    },
+    "options": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Run options for the whole manifest; entries may override timeout.",
+      "properties": {
+        "_comment": {
+          "type": "string",
+          "description": "Free-form comment."
+        },
+        "timeout": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Default timeout in seconds; entries may override with their own timeout."
+        },
+        "allow_sha256_mismatch": {
+          "type": "boolean",
+          "description": "Persistently allow SHA256 mismatch; the extension never writes this key, overrides are passed as --allow-sha256-mismatch for a single run."
+        }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A single workbench entry. scenario points to an existing scenario JSON; path + kind + symbol describe the target directly.",
+      "properties": {
+        "_comment": {
+          "type": "string",
+          "description": "Free-form comment."
+        },
+        "name": {
+          "type": "string",
+          "description": "Entry name; used by the test tree and run output."
+        },
+        "scenario": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to an existing scenario JSON; mutually exclusive with path."
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Target source path; framework-relative paths work as-is, absolute paths outside the framework must be registered. Mutually exclusive with scenario."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "ast_function",
+            "import_call",
+            "subprocess"
+          ],
+          "description": "Execution backend: ast_function (in-process function extraction), import_call (import then call), subprocess (child process). Required when path is used."
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Entry symbol; required for ast_function / import_call."
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Command-line arguments for the subprocess backend."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory of the target process."
+        },
+        "inputs": {
+          "type": "object",
+          "description": "Call inputs as key-value pairs."
+        },
+        "input_order": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Positional argument order."
+        },
+        "env": {
+          "type": "object",
+          "description": "Environment variables injected before import/call and restored afterwards."
+        },
+        "deps": {
+          "type": "object",
+          "description": "Dependency substitute declarations; types are limited to return / raise / identity / record / factory."
+        },
+        "expect": {
+          "type": "object",
+          "description": "Expectation declarations, e.g. return / raises / stdout_contains."
+        },
+        "network": {
+          "type": "object",
+          "description": "Network policy; subprocess no-network scenarios fail by default and the report never marks them as isolated."
+        },
+        "include_refs": {
+          "type": "boolean",
+          "description": "Whether to extract the reference closure."
+        },
+        "timeout": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Timeout in seconds for this entry, overriding options.timeout."
+        }
+      },
+      "allOf": [
+        {
+          "description": "scenario and path are mutually exclusive (exactly one required).",
+          "oneOf": [
+            {
+              "required": [
+                "scenario"
+              ],
+              "not": {
+                "required": [
+                  "path"
+                ]
+              }
+            },
+            {
+              "required": [
+                "path"
+              ],
+              "not": {
+                "required": [
+                  "scenario"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "description": "kind is required when path is used.",
+          "if": {
+            "required": [
+              "path"
+            ]
+          },
+          "then": {
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        {
+          "description": "symbol is required for ast_function / import_call.",
+          "if": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "ast_function",
+                  "import_call"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "symbol"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

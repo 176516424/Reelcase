@@ -1,0 +1,911 @@
+/**
+ * Blackbox Workbench（从 09_通用黑盒回放框架/vscode-extension 迁移）。
+ *
+ * 纯 Node 标准库，零 npm 依赖。与 Reelcase 一样通过 bridge.py 调 Python 核心：
+ * 原插件直接 spawn workbench.py，这里把同样的参数映射为 blackbox_* JSON 命令，
+ * 但 stdout 契约、命令 ID、引用四态与报告 Webview 行为保持不变。
+ */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const DEFAULT_CONFIG = Object.freeze({
+  manifest: 'workbench.json',
+  refs: 'refs.json',
+  python: 'python',
+  workbenchScript: 'workbench.py',
+  reportsDir: 'runs',
+  frameworkConfig: 'framework_config.json',
+});
+const RUNTIME_CONFIG_FILE = '.blackboxrc';
+const SHELL_METACHARS = /[&|;<>$]/;
+const DRIVE_PREFIX = /^[a-zA-Z]:/;
+
+function hasControlChars(value) {
+  for (const char of value) {
+    const code = char.codePointAt(0) || 0;
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isValidBasename(value) {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (value === '.' || value === '..' || value.includes('..')) return false;
+  if (/[\\/]/.test(value)) return false;
+  if (path.isAbsolute(value) || DRIVE_PREFIX.test(value)) return false;
+  return !hasControlChars(value);
+}
+
+function isValidPythonCommand(value) {
+  return typeof value === 'string'
+    && value.trim().length > 0
+    && !hasControlChars(value)
+    && !SHELL_METACHARS.test(value);
+}
+
+/** 读取 <root>/.blackboxrc；任意非法整份回退，只给一条告警。 */
+function loadConfig(root) {
+  const fallback = (warnings) => ({ config: { ...DEFAULT_CONFIG }, warnings, explicit: { python: false } });
+  if (!root) return fallback([]);
+  const configPath = path.join(root, RUNTIME_CONFIG_FILE);
+  let text;
+  try {
+    text = fs.readFileSync(configPath, 'utf8');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return fallback([]);
+    return fallback([`Cannot read ${RUNTIME_CONFIG_FILE}; fell back to the default config.`]);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch {
+    return fallback([`${RUNTIME_CONFIG_FILE} is not valid JSON; fell back to the default config.`]);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return fallback([`${RUNTIME_CONFIG_FILE} root must be a JSON object; fell back to the default config.`]);
+  }
+  const config = { ...DEFAULT_CONFIG };
+  for (const field of ['manifest', 'refs', 'workbenchScript', 'reportsDir', 'frameworkConfig']) {
+    if (parsed[field] === undefined) continue;
+    if (!isValidBasename(parsed[field])) {
+      return fallback([`${RUNTIME_CONFIG_FILE} field ${field} is invalid: only a single file name is allowed (no path separators, "..", or control characters); the whole file fell back to defaults.`]);
+    }
+    config[field] = parsed[field];
+  }
+  if (parsed.python !== undefined) {
+    if (!isValidPythonCommand(parsed.python)) {
+      return fallback([`${RUNTIME_CONFIG_FILE} field python is invalid: must be non-empty and contain no newlines, control characters, or shell metacharacters (& | ; < > $); the whole file fell back to defaults.`]);
+    }
+    config.python = parsed.python;
+  }
+  return { config, source: configPath, warnings: [], explicit: { python: parsed.python !== undefined } };
+}
+
+// ------------------------------------------------------------------ redaction
+const GS_SCHEME = ['g', 's', ':', '/', '/'].join('');
+const DEFAULT_REDACT_PATTERNS = [GS_SCHEME, 'private-key', '.pem', 'AKIA'];
+const DEFAULT_REDACTION_PLACEHOLDER = '<REDACTED>';
+let redactionRules = {
+  patterns: DEFAULT_REDACT_PATTERNS,
+  placeholder: DEFAULT_REDACTION_PLACEHOLDER,
+};
+
+function configureRedaction(root, config = DEFAULT_CONFIG) {
+  redactionRules = {
+    patterns: DEFAULT_REDACT_PATTERNS,
+    placeholder: DEFAULT_REDACTION_PLACEHOLDER,
+  };
+  if (!root) return redactionRules;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(root, config.frameworkConfig), 'utf8'));
+    const patterns = Array.isArray(parsed.redact_patterns)
+      ? parsed.redact_patterns.filter((p) => typeof p === 'string' && p.length > 0)
+      : DEFAULT_REDACT_PATTERNS;
+    const placeholder = typeof parsed.redaction_placeholder === 'string' && parsed.redaction_placeholder.length > 0
+      ? parsed.redaction_placeholder
+      : DEFAULT_REDACTION_PLACEHOLDER;
+    redactionRules = {
+      patterns: patterns.length ? patterns : DEFAULT_REDACT_PATTERNS,
+      placeholder,
+      source: path.join(root, config.frameworkConfig),
+    };
+  } catch {
+    // 配置缺失/损坏时保持硬编码默认，脱敏能力不失效。
+  }
+  return redactionRules;
+}
+
+function redactOutput(text) {
+  if (!text) return text;
+  let result = text;
+  for (const pattern of redactionRules.patterns) {
+    if (pattern) result = result.split(pattern).join(redactionRules.placeholder);
+  }
+  return result;
+}
+
+// --------------------------------------------------------------- run contract
+const HEAD_LINE = /^\[(PASS|FAIL)\]\s+(.+)$/;
+const RUN_DIR = /\s{2,}run_dir=(.+)$/;
+const CHECK_LINE = /^\s{2,}\[(PASS|FAIL)\]\s+([^:]+):\s*(.*)$/;
+const REF_CHECK = /^\s{2,}ref_check:\s*(.*)$/;
+const SUMMARY = /^汇总:\s*(\d+)\/(\d+)\s*通过/;
+
+/** 解析 workbench.py run 的 stdout 契约（唯一进度契约，不做二次加工）。 */
+function parseRunOutput(stdout) {
+  const results = [];
+  let current;
+  let summary;
+  for (const line of String(stdout).split(/\r?\n/)) {
+    const head = HEAD_LINE.exec(line);
+    if (head) {
+      let rest = head[2].trim();
+      let runDir;
+      const dirMatch = RUN_DIR.exec(rest);
+      if (dirMatch) {
+        runDir = dirMatch[1].trim();
+        rest = rest.slice(0, dirMatch.index).trim();
+      }
+      let reason;
+      if (head[1] === 'FAIL') {
+        const separator = rest.indexOf(': ');
+        if (separator >= 0) {
+          reason = rest.slice(separator + 2).trim();
+          rest = rest.slice(0, separator).trim();
+        }
+      }
+      current = {
+        index: results.length,
+        name: rest,
+        status: head[1] === 'PASS' ? 'pass' : 'fail',
+        runDir,
+        reason,
+        checks: [],
+      };
+      results.push(current);
+      continue;
+    }
+    const check = CHECK_LINE.exec(line);
+    if (check && current) {
+      current.checks.push({
+        status: check[1] === 'PASS' ? 'pass' : 'fail',
+        name: check[2].trim(),
+        detail: check[3].trim(),
+      });
+      continue;
+    }
+    const refCheck = REF_CHECK.exec(line);
+    if (refCheck && current) {
+      current.refCheck = refCheck[1].trim();
+      continue;
+    }
+    const sum = SUMMARY.exec(line);
+    if (sum) summary = { passed: Number(sum[1]), total: Number(sum[2]) };
+  }
+  return { results, summary };
+}
+
+function resolveRunDir(root, runDir, reportsDir = DEFAULT_CONFIG.reportsDir) {
+  const base = path.resolve(root, reportsDir);
+  const target = path.resolve(base, runDir);
+  if (!path.isAbsolute(runDir)) {
+    const relative = path.relative(base, target);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error(`Illegal run directory: ${runDir}`);
+    }
+  }
+  return target;
+}
+
+function listRunDirs(root, reportsDir = DEFAULT_CONFIG.reportsDir) {
+  const base = path.resolve(root, reportsDir);
+  let names;
+  try {
+    names = fs.readdirSync(base);
+  } catch {
+    return [];
+  }
+  const runs = [];
+  for (const name of names) {
+    const html = path.join(base, name, 'report.html');
+    try {
+      const stat = fs.statSync(html);
+      if (stat.isFile()) runs.push({ name, mtime: stat.mtimeMs });
+    } catch {
+      // 无 report.html 的目录不是可打开报告。
+    }
+  }
+  return runs.sort((a, b) => b.mtime - a.mtime);
+}
+
+function latestRunDir(root, reportsDir = DEFAULT_CONFIG.reportsDir) {
+  const runs = listRunDirs(root, reportsDir);
+  return runs.length ? runs[0].name : undefined;
+}
+
+// ------------------------------------------------------------------- activation
+let vscode;
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function findRoot() {
+  const folders = vscode.workspace.workspaceFolders || [];
+  if (!folders.length) return undefined;
+  for (const folder of folders) {
+    const base = folder.uri.fsPath;
+    const loaded = loadConfig(base);
+    if (fs.existsSync(path.join(base, loaded.config.manifest))
+      || fs.existsSync(path.join(base, DEFAULT_CONFIG.manifest))) {
+      return { root: base, loaded };
+    }
+  }
+  const fallbackRoot = folders[0].uri.fsPath;
+  return { root: fallbackRoot, loaded: loadConfig(fallbackRoot) };
+}
+
+function createOutputChannel(name) {
+  const base = vscode.window.createOutputChannel(name);
+  const buffer = [];
+  const wrap = {
+    name: base.name,
+    append(value) {
+      const safe = redactOutput(value);
+      for (const line of safe.split(/\r?\n/)) buffer.push(line);
+      if (buffer.length > 500) buffer.splice(0, buffer.length - 500);
+      base.append(safe);
+    },
+    appendLine(value) { this.append(String(value) + '\n'); },
+    replace(value) {
+      buffer.length = 0;
+      this.append(value);
+      base.replace(redactOutput(value));
+    },
+    clear() { buffer.length = 0; base.clear(); },
+    show(...args) { return base.show(...args); },
+    hide() { return base.hide(); },
+    dispose() { buffer.length = 0; base.dispose(); },
+    snapshot() { return [...buffer]; },
+  };
+  return wrap;
+}
+
+function precheckWorkbench(root, config, pythonCommand) {
+  const { spawnSync } = require('child_process');
+  const issues = [];
+  let result;
+  try {
+    result = spawnSync(pythonCommand, ['--version'], {
+      encoding: 'utf8', timeout: 5000, windowsHide: true,
+    });
+  } catch (error) {
+    result = { error };
+  }
+  if (result.error || result.status !== 0) {
+    issues.push(`"${pythonCommand}" not usable. Add Python 3 to PATH or set reelcase.pythonPath / .blackboxrc python.`);
+  }
+  const bundledWorkbench = path.join(__dirname, 'reelcase', 'blackbox', 'workbench.py');
+  if (!fs.existsSync(path.join(root, config.workbenchScript)) && !fs.existsSync(bundledWorkbench)) {
+    issues.push(`Cannot find ${config.workbenchScript}: the workspace folder should be the framework root (current: ${redactOutput(root)}).`);
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(root, config.frameworkConfig), 'utf8'));
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new Error('root must be a JSON object');
+    }
+  } catch {
+    issues.push(`${config.frameworkConfig} is missing or unparseable: check that the file is valid JSON and retry.`);
+  }
+  return { ok: issues.length === 0, issues };
+}
+
+/** 写临时清单（系统临时目录，跑完即删；不改动 workbench.json）。 */
+function writeTempManifest(manifestPath, entries, manifestName) {
+  const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const rawEntries = Array.isArray(raw.entries) ? raw.entries : [];
+  const wanted = new Set(entries.map((entry) => entry.index));
+  const selected = rawEntries.filter((_entry, index) => wanted.has(index));
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'blackbox-workbench-'));
+  const tempPath = path.join(tempDir, manifestName);
+  fs.writeFileSync(tempPath, JSON.stringify({ ...raw, entries: selected }, null, 2), 'utf8');
+  return tempPath;
+}
+
+/**
+ * 激活 Blackbox Workbench。callBridge 来自 extension.js，保持 Reelcase 的单一 Python 子进程入口。
+ */
+async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
+  vscode = vscodeApi;
+  let located = findRoot();
+  let root = located && located.root;
+  let config = located ? located.loaded.config : { ...DEFAULT_CONFIG };
+  let warnings = located ? located.loaded.warnings : [];
+  let configSource = located ? located.loaded.source : undefined;
+  // 解释器与框架根必须来自同一份 .blackboxrc；显式值即使等于默认值也要生效。
+  const effectivePython = () =>
+    (located && located.loaded.explicit.python ? config.python : pythonCommand());
+
+  configureRedaction(root, config);
+  const output = createOutputChannel('Blackbox Workbench');
+  context.subscriptions.push(output);
+  if (configSource) output.appendLine(`Configuration loaded: ${configSource}`);
+  for (const warning of warnings) output.appendLine(`[WARN] ${warning}`);
+
+  let manifestPath = root ? path.join(root, config.manifest) : '';
+  let running = false;
+  let lastStatus;
+  const lastReports = new Map();
+  const entryData = new Map();
+
+  const setRunning = async (value) => {
+    running = value;
+    await vscode.commands.executeCommand('setContext', 'blackbox.running', value);
+  };
+  void setRunning(false);
+  void vscode.commands.executeCommand(
+    'setContext', 'blackbox.hasManifest', Boolean(root && fs.existsSync(manifestPath)),
+  );
+
+  const applyPrecheck = () => {
+    if (!root) return;
+    const precheck = precheckWorkbench(root, config, effectivePython());
+    if (!precheck.ok) {
+      const message = precheck.issues.join('\n');
+      output.appendLine(`[ERROR] Workbench precheck failed: ${message}`);
+      void vscode.window.showErrorMessage(message);
+    }
+  };
+  applyPrecheck();
+
+  /** AI 在项目根生成清单后，把活动根切到该项目，无需用户重载窗口。 */
+  const relocate = (targetRoot) => {
+    located = { root: targetRoot, loaded: loadConfig(targetRoot) };
+    root = targetRoot;
+    config = located.loaded.config;
+    warnings = located.loaded.warnings;
+    configSource = located.loaded.source;
+    manifestPath = path.join(root, config.manifest);
+    configureRedaction(root, config);
+    output.appendLine(`Active workbench root: ${root}`);
+    applyPrecheck();
+  };
+
+  // -------------------------------------------------------- tree data providers
+  function makeTreeProvider(kind) {
+    const emitter = new vscode.EventEmitter();
+    const provider = {
+      records: [],
+      error: undefined,
+      onDidChangeTreeData: emitter.event,
+      getTreeItem(element) { return element; },
+      getChildren(element) {
+        if (element) return [];
+        if (this.error && this.records.length === 0) return [];
+        const nodes = this.records.map((record) => {
+          const item = new vscode.TreeItem(kind === 'refs' ? record.label : record.name);
+          item.collapsibleState = vscode.TreeItemCollapsibleState.None;
+          item.description = kind === 'refs' ? `${record.label} · ${record.id || ''}` : (record.description || '');
+          item.iconPath = new vscode.ThemeIcon(kind === 'refs' ? record.icon : record.icon);
+          item.contextValue = kind === 'refs' ? `blackboxRef.${record.status}` : `blackboxEntry.${record.runnable ? 'runnable' : 'blocked'}`;
+          item.tooltip = kind === 'refs'
+            ? `Path: ${record.path}\nRegistered SHA256: ${record.registered_sha256 || '-'}\nCurrent SHA256: ${record.current_sha256 || '-'}`
+            : `Index: ${record.index}\nPath type: ${record.path_type}\n${record.reason || ''}`;
+          if (kind === 'refs') item.resourceUri = vscode.Uri.file(record.path);
+          if (kind === 'entries' && record.runnable) {
+            item.command = {
+              command: 'blackbox.runEntryByIndex',
+              title: 'Run this entry',
+              arguments: [record.index],
+            };
+          }
+          if (kind === 'entries') {
+            item._entry = record;
+          } else {
+            item._record = record;
+          }
+          return item;
+        });
+        if (this.error) {
+          const messageItem = new vscode.TreeItem(this.error);
+          messageItem.iconPath = new vscode.ThemeIcon('info');
+          nodes.unshift(messageItem);
+        }
+        return nodes;
+      },
+      update(status) {
+        if (!status.manifest_ok && !this.records.length) {
+          this.error = 'Manifest validation failed; status may be incomplete';
+        } else {
+          this.error = undefined;
+          if (kind === 'refs') {
+            this.records = (status.refs || []).map((r) => ({
+              ...r,
+              label: { ok: '✅ In sync', mismatch: '⚠️ SHA256 mismatch', missing: '❌ File missing', unregistered: '➕ Not registered' }[r.status] || r.status,
+              icon: { ok: 'check', mismatch: 'warning', missing: 'error', unregistered: 'add' }[r.status] || 'info',
+            }));
+          } else {
+            this.records = (status.entries || []).map((e) => ({
+              ...e,
+              name: e.name || `entry_${e.index + 1}`,
+              description: e.runnable
+                ? (e.path_type === 'scenario' ? 'scenario' : (e.kind || ''))
+                : (e.reason || 'not runnable'),
+              icon: e.runnable ? 'play-circle' : 'warning',
+            }));
+          }
+        }
+        emitter.fire();
+      },
+      setError(message) { this.records = []; this.error = message; emitter.fire(); },
+      dispose() { emitter.dispose(); },
+    };
+    return provider;
+  }
+
+  const refsProvider = makeTreeProvider('refs');
+  const entriesProvider = makeTreeProvider('entries');
+  context.subscriptions.push(refsProvider, entriesProvider);
+  context.subscriptions.push(
+    vscode.window.createTreeView('blackboxRefs', { treeDataProvider: refsProvider }),
+    vscode.window.createTreeView('blackboxEntries', { treeDataProvider: entriesProvider }),
+  );
+
+  // --------------------------------------------------------------- Testing API
+  const controller = vscode.tests.createTestController('blackboxWorkbench', 'Blackbox Workbench');
+  context.subscriptions.push(controller);
+  controller.createRunProfile(
+    'Run Manifest',
+    vscode.TestRunProfileKind.Run,
+    async (request, token) => {
+      if (!requireRoot()) return;
+      const requested = [];
+      if (request.include) {
+        const visit = (item) => {
+          if (request.exclude && request.exclude.includes(item)) return;
+          if (item.children.size > 0) item.children.forEach(visit);
+          else requested.push(item);
+        };
+        request.include.forEach(visit);
+      }
+      await execute(requested.length ? requested : undefined, request, token);
+    },
+    true,
+  );
+
+  function refreshTesting(status) {
+    const oldIds = [];
+    controller.items.forEach((item) => oldIds.push(item.id));
+    oldIds.forEach((id) => controller.items.delete(id));
+    entryData.clear();
+    for (const entry of (status && status.entries) || []) {
+      const id = `entry_${entry.index}`;
+      const rawPath = entry.path
+        ? (path.isAbsolute(entry.path) ? entry.path : path.join(root || '', entry.path))
+        : (entry.scenario ? path.join(root || '', entry.scenario) : undefined);
+      const item = controller.createTestItem(
+        id, entry.name || id,
+        rawPath ? vscode.Uri.file(rawPath) : undefined,
+      );
+      item.description = [entry.kind || 'scenario', entry.path_type].filter(Boolean).join(' · ');
+      entryData.set(item, entry);
+      controller.items.add(item);
+    }
+  }
+
+  const requireRoot = () => {
+    if (!root) {
+      void vscode.window.showWarningMessage(`No workspace folder found; cannot locate ${config.manifest}.`);
+    }
+    return root;
+  };
+
+  const bbCall = (cmd, extra = {}) => callBridge({ cmd, root, ...extra }, undefined, effectivePython());
+
+  const refreshAll = async () => {
+    void vscode.commands.executeCommand(
+      'setContext', 'blackbox.hasManifest', Boolean(root && fs.existsSync(manifestPath)),
+    );
+    if (!root) {
+      refsProvider.setError('No workspace folder found');
+      entriesProvider.setError('No workspace folder found');
+      refreshTesting({ manifest_ok: false, entries: [] });
+      return;
+    }
+    try {
+      const result = await bbCall('blackbox_refs_status', { manifest: manifestPath });
+      if (result.code !== 0 || !result.stdout.trim()) {
+        throw new Error(result.stderr.trim() || `refs-status exit code ${result.code}`);
+      }
+      const status = JSON.parse(result.stdout.trim().split(/\r?\n/)[0]);
+      lastStatus = status;
+      refsProvider.update(status);
+      entriesProvider.update(status);
+      refreshTesting(status);
+      output.appendLine(`Workbench loaded: ${(status.entries || []).length} entries, ${(status.refs || []).length} refs from ${manifestPath}`);
+      if (!status.manifest_ok) {
+        output.appendLine('Manifest validation failed; test tree and reference status may be incomplete.');
+      }
+    } catch (error) {
+      lastStatus = undefined;
+      const message = errorText(error);
+      refsProvider.setError(message);
+      entriesProvider.setError(message);
+      refreshTesting({ manifest_ok: false, entries: [] });
+      output.appendLine(`[ERROR] ${message}`);
+    }
+  };
+
+  const confirmOverride = async () => {
+    const hasMismatch = (lastStatus && lastStatus.refs || []).some((r) => r.status === 'mismatch');
+    if (!hasMismatch) return false;
+    let manifestOptions;
+    try {
+      manifestOptions = JSON.parse(fs.readFileSync(manifestPath, 'utf8')).options;
+    } catch {
+      manifestOptions = undefined;
+    }
+    if (manifestOptions && manifestOptions.allow_sha256_mismatch === true) {
+      output.appendLine('Manifest options.allow_sha256_mismatch=true (persistent override); no extra flag for this run.');
+      return false;
+    }
+    const picked = await vscode.window.showQuickPick([
+      { label: 'No override (default)', description: 'Mismatched references make entries fail; run without the flag', value: false },
+      { label: 'Allow this run only', description: 'Add --allow-sha256-mismatch for this run only; nothing written to the manifest', value: true },
+    ], { placeHolder: 'Reference SHA256 mismatch detected. Allow override for this run only?' });
+    return picked ? picked.value === true : false;
+  };
+
+  const openReport = async (runDir) => {
+    const target = resolveRunDir(root, runDir, config.reportsDir);
+    const htmlPath = path.join(target, 'report.html');
+    if (!fs.existsSync(htmlPath)) {
+      void vscode.window.showWarningMessage(`Report not found: ${htmlPath}`);
+      return false;
+    }
+    const panel = vscode.window.createWebviewPanel(
+      'blackboxReport', `Report · ${runDir}`, vscode.ViewColumn.One,
+      { enableScripts: false, localResourceRoots: [] },
+    );
+    panel.webview.html = fs.readFileSync(htmlPath, 'utf8');
+    return true;
+  };
+
+  const showRunOutcome = async (outcome) => {
+    const summary = outcome.summary
+      ? `${outcome.summary.passed}/${outcome.summary.total} passed`
+      : `exit code ${outcome.code}`;
+    const runDir = [...outcome.results].reverse().map((r) => r.runDir).find(Boolean);
+    const actions = runDir ? ['Open Report'] : [];
+    const message = outcome.code === 0
+      ? `Run completed: ${summary}`
+      : `Run finished: ${summary} (exit code ${outcome.code})`;
+    const picked = outcome.code === 0
+      ? await vscode.window.showInformationMessage(message, ...actions)
+      : await vscode.window.showErrorMessage(message, ...actions);
+    if (picked === 'Open Report' && runDir) await openReport(runDir);
+  };
+
+  const runEntries = async (items, request, token) => {
+    let tempManifest;
+    let manifest = manifestPath;
+    try {
+      if (items) {
+        tempManifest = writeTempManifest(manifestPath, items.map((item) => entryData.get(item)).filter(Boolean), config.manifest);
+        manifest = tempManifest;
+      }
+      const allowOverride = await confirmOverride();
+      const args = ['run', manifest];
+      if (allowOverride) args.push('--allow-sha256-mismatch');
+      output.appendLine(`$ ${effectivePython()} -m reelcase.blackbox.workbench ${args.join(' ')}`);
+      const result = await bbCall('blackbox_run_workbench', {
+        manifest,
+        allowOverride,
+      });
+      for (const line of String(result.stdout || '').split(/\r?\n/)) {
+        if (line) output.appendLine(line);
+      }
+      for (const line of String(result.stderr || '').split(/\r?\n/)) {
+        if (line) output.appendLine(`[stderr] ${line}`);
+      }
+      const parsed = parseRunOutput(result.stdout || '');
+      return { code: result.code, stdout: result.stdout || '', stderr: result.stderr || '', ...parsed };
+    } finally {
+      if (tempManifest) fs.rmSync(path.dirname(tempManifest), { recursive: true, force: true });
+    }
+  };
+
+  const execute = async (items, request, token) => {
+    if (running) {
+      void vscode.window.showWarningMessage('A run is already in progress; please wait for it to finish.');
+      return;
+    }
+    const allItems = [];
+    controller.items.forEach((item) => allItems.push(item));
+    const targets = items || allItems;
+    if (!targets.length) {
+      void vscode.window.showWarningMessage(`No entries in the manifest. Add entries to ${config.manifest} first.`);
+      return;
+    }
+    await setRunning(true);
+    let run;
+    let outcome;
+    let failure;
+    let noRunnable = false;
+    try {
+      run = controller.createTestRun(request || new vscode.TestRunRequest(targets));
+      const runnable = [];
+      for (const item of targets) {
+        run.enqueued(item);
+        const entry = entryData.get(item);
+        if (entry && entry.runnable) runnable.push(item);
+        else {
+          run.skipped(item);
+          output.appendLine(`[SKIP] ${item.label}: ${entry ? entry.reason : 'entry not runnable'}`);
+        }
+      }
+      const wholeManifest = runnable.length === allItems.length && targets.length === allItems.length;
+      if (!runnable.length) {
+        noRunnable = true;
+        output.appendLine('No runnable entries (unregistered / SHA256 mismatch / missing file).');
+      } else {
+        runnable.forEach((item) => run.started(item));
+        outcome = await runEntries(wholeManifest ? undefined : runnable, request, token);
+        outcome.results.forEach((result, index) => {
+          const item = runnable[index];
+          if (!item) return;
+          const entry = entryData.get(item);
+          if (entry && result.runDir) lastReports.set(entry.index, result.runDir);
+          if (result.status === 'pass') {
+            run.passed(item);
+            return;
+          }
+          const failed = result.checks.find((check) => check.status === 'fail');
+          const detail = failed ? `${failed.name}: ${failed.detail}` : (result.reason || `exit code ${outcome.code}`);
+          run.failed(item, new vscode.TestMessage(detail));
+        });
+        if (outcome.results.length < runnable.length) {
+          const missing = `Workbench output is missing ${runnable.length - outcome.results.length} entry result(s)`;
+          output.appendLine(`[ERROR] ${missing}`);
+          runnable.slice(outcome.results.length).forEach((item) => run.errored(item, new vscode.TestMessage(missing)));
+        }
+        await refreshAll();
+      }
+    } catch (error) {
+      failure = errorText(error);
+      output.appendLine(`[ERROR] ${failure}`);
+      if (run) targets.forEach((item) => run.errored(item, new vscode.TestMessage(failure)));
+      output.show(true);
+      await refreshAll();
+    } finally {
+      if (run) run.end();
+      await setRunning(false);
+    }
+    if (outcome) await showRunOutcome(outcome);
+    else if (noRunnable) void vscode.window.showWarningMessage('No runnable entries; resolve the reference status first.');
+    else if (failure) void vscode.window.showErrorMessage(`Run failed: ${failure}`);
+  };
+
+  // ------------------------------------------------------------------- commands
+  context.subscriptions.push(
+    vscode.commands.registerCommand('blackbox.validateManifest', async () => {
+      const base = requireRoot();
+      if (!base) return;
+      try {
+        const result = await bbCall('blackbox_validate', { manifest: manifestPath });
+        if (result.stdout.trim()) output.appendLine(result.stdout.trimEnd());
+        if (result.stderr.trim()) output.appendLine(result.stderr.trimEnd());
+        if (result.code === 0) {
+          void vscode.window.showInformationMessage(result.stdout.trim() || 'Manifest validation passed');
+        } else {
+          output.show(true);
+          void vscode.window.showErrorMessage(`Manifest validation failed (exit code ${result.code})`);
+        }
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(message);
+      }
+      await refreshAll();
+    }),
+
+    vscode.commands.registerCommand('blackbox.runAll', async () => {
+      const base = requireRoot();
+      if (base) await execute();
+    }),
+
+    vscode.commands.registerCommand('blackbox.runEntry', async (node) => {
+      const base = requireRoot();
+      if (!base) return;
+      const allItems = [];
+      controller.items.forEach((item) => allItems.push(item));
+      if (node && entryData.has(node)) {
+        await execute([node]);
+        return;
+      }
+      const entries = (lastStatus && lastStatus.entries) || [];
+      if (!entries.length) {
+        void vscode.window.showWarningMessage('The manifest has no entries.');
+        return;
+      }
+      const picked = await vscode.window.showQuickPick(entries.map((entry) => ({
+        label: entry.name || `entry_${entry.index + 1}`,
+        description: [entry.path_type === 'scenario' ? 'scenario' : (entry.kind || 'path'), entry.path_type, entry.runnable ? 'runnable' : (entry.reason || 'not runnable')].join(' · '),
+        entry,
+      })), { placeHolder: 'Select an entry to run' });
+      if (!picked) return;
+      const target = allItems.find((item) => entryData.get(item).index === picked.entry.index);
+      if (!target) {
+        void vscode.window.showWarningMessage('Test tree has not refreshed yet; refresh and try again.');
+        return;
+      }
+      await execute([target]);
+    }),
+
+    vscode.commands.registerCommand('blackbox.runEntryByIndex', async (index) => {
+      const base = requireRoot();
+      if (!base || typeof index !== 'number') return;
+      const allItems = [];
+      controller.items.forEach((item) => allItems.push(item));
+      const target = allItems.find((item) => entryData.get(item).index === index);
+      if (!target) {
+        void vscode.window.showWarningMessage('Test tree has not refreshed yet; click Refresh in the Blackbox panel and retry.');
+        return;
+      }
+      await execute([target]);
+    }),
+
+    vscode.commands.registerCommand('blackbox.registerRef', async (node) => {
+      const base = requireRoot();
+      if (!base) return;
+      let target = node && node._record && node._record.status === 'unregistered' ? node._record.path : undefined;
+      if (!target) {
+        const picked = await vscode.window.showOpenDialog({
+          canSelectFiles: true,
+          canSelectMany: false,
+          openLabel: 'Register Reference',
+          title: 'Select out-of-framework source to register (fingerprint only; nothing is copied or modified)',
+        });
+        target = picked && picked[0] && picked[0].fsPath;
+      }
+      if (!target) return;
+      try {
+        const result = await bbCall('blackbox_register_ref', { path: target });
+        if (result.stdout.trim()) output.appendLine(result.stdout.trimEnd());
+        if (result.stderr.trim()) output.appendLine(result.stderr.trimEnd());
+        if (result.code === 0) {
+          void vscode.window.showInformationMessage(result.stdout.trim() || 'Reference registered');
+        } else {
+          output.show(true);
+          void vscode.window.showErrorMessage(`Register reference failed (exit code ${result.code})`);
+        }
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(message);
+      }
+      await refreshAll();
+    }),
+
+    vscode.commands.registerCommand('blackbox.openReport', async (node) => {
+      const base = requireRoot();
+      if (!base) return;
+      const entry = node && entryData.has(node) ? entryData.get(node) : undefined;
+      const nodeRunDir = entry ? lastReports.get(entry.index) : undefined;
+      const runDir = nodeRunDir || latestRunDir(root, config.reportsDir);
+      if (!runDir) {
+        void vscode.window.showWarningMessage(`No openable report under ${config.reportsDir}/ yet.`);
+        return;
+      }
+      await openReport(runDir);
+    }),
+
+    vscode.commands.registerCommand('blackbox.generateWorkbench', async () => {
+      const folders = vscode.workspace.workspaceFolders || [];
+      if (!folders.length) {
+        void vscode.window.showWarningMessage('请先打开一个项目文件夹，再让 AI 生成黑盒 Case。');
+        return;
+      }
+      const target = folders[0].uri.fsPath;
+      const targetManifest = path.join(target, 'workbench.json');
+      if (fs.existsSync(targetManifest)) {
+        const picked = await vscode.window.showQuickPick(
+          ['覆盖原清单（自动备份）', '取消'],
+          { placeHolder: `${targetManifest} 已存在，是否让 AI 重新生成？` },
+        );
+        if (picked !== '覆盖原清单（自动备份）') return;
+      } else {
+        const picked = await vscode.window.showInformationMessage(
+          `当前项目 ${path.basename(target)} 没有 workbench.json。是否让已配置的 AI 扫描源码并生成 Case 清单？`,
+          '生成 Case', '取消',
+        );
+        if (picked !== '生成 Case') return;
+      }
+
+      output.show(true);
+      output.appendLine(`$ AI generate workbench → ${targetManifest}`);
+      try {
+        const result = await vscode.window.withProgress({
+          location: vscode.ProgressLocation.Notification,
+          title: 'Blackbox: AI 正在生成 Case',
+          cancellable: false,
+        }, async (progress) => {
+          progress.report({ message: '扫描项目 Python 源码…' });
+          return bbCall('blackbox_generate_workbench', { root: target, manifest: targetManifest });
+        });
+        output.appendLine(`AI 生成完成：${(result.entries || []).length} 个 Case（模型 ${result.model || '?'}）`);
+        for (const name of result.entries || []) output.appendLine(`  - ${name}`);
+        if (result.backup) output.appendLine(`原清单已备份：${result.backup}`);
+        if (result.framework_config_copied) output.appendLine('已自动补齐 framework_config.json');
+        for (const warning of result.warnings || []) output.appendLine(`[WARN] ${warning}`);
+        relocate(target);
+        await refreshAll();
+        void vscode.window.showInformationMessage(
+          `已生成 ${(result.entries || []).length} 个黑盒 Case，Testing 树已刷新。`,
+          '查看 Testing 视图',
+        ).then((picked) => {
+          if (picked === '查看 Testing 视图') void vscode.commands.executeCommand('workbench.view.testing.focus');
+        });
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`AI 生成工作台失败：${message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand('blackbox.refresh', async () => {
+      await refreshAll();
+    }),
+  );
+
+  for (const fileName of [config.manifest, config.refs]) {
+    const watcher = vscode.workspace.createFileSystemWatcher(`**/${fileName}`);
+    context.subscriptions.push(
+      watcher,
+      watcher.onDidChange(() => void refreshAll()),
+      watcher.onDidCreate(() => void refreshAll()),
+      watcher.onDidDelete(() => void refreshAll()),
+    );
+  }
+
+  await refreshAll();
+  const detected = lastStatus;
+  if (detected && detected.manifest_ok && detected.entries.length > 0) {
+    const runnable = detected.entries.filter((entry) => entry.runnable).length;
+    output.appendLine(`Auto-detected: ${detected.entries.length} entrie(s), ${runnable} runnable; listed in the Blackbox panel.`);
+    const message = runnable === detected.entries.length
+      ? `Blackbox Workbench ready: all ${detected.entries.length} entries are runnable and listed in the Blackbox panel.`
+      : `Blackbox Workbench ready: ${detected.entries.length} entries, ${runnable} runnable (see the Blackbox panel for the rest).`;
+    void vscode.window.showInformationMessage(message, 'View Entries', 'Open Testing View').then((picked) => {
+      if (picked === 'View Entries') void vscode.commands.executeCommand('workbench.view.extension.blackbox');
+      else if (picked === 'Open Testing View') void vscode.commands.executeCommand('workbench.view.testing.focus');
+    });
+  }
+
+  return {
+    entryCount: () => controller.items.size,
+    outputLines: () => output.snapshot(),
+    parseRunOutput,
+    redactOutput,
+    loadConfig,
+    resolveRunDir,
+  };
+}
+
+module.exports = {
+  DEFAULT_CONFIG,
+  loadConfig,
+  isValidBasename,
+  isValidPythonCommand,
+  configureRedaction,
+  redactOutput,
+  parseRunOutput,
+  resolveRunDir,
+  listRunDirs,
+  findRoot,
+  activateBlackbox,
+};

@@ -1,0 +1,19 @@
+{
+  "schema_version": "v1",
+  "name": "ex_refs_closure",
+  "description": "include_refs：checkout 引用 Price/_tax/_normalize 闭包，框架从同文件自动抽取，无需 fakes",
+  "_comment": "对照：同一场景去掉 include_refs 会因 Price 未定义而 NameError",
+  "target": {
+    "path": "examples/refs_target.py",
+    "kind": "ast_function",
+    "symbol": "checkout",
+    "include_refs": true
+  },
+  "inputs": {
+    "base": 100,
+    "coupon": 5
+  },
+  "expect": {
+    "return": { "equals": 105.0 }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "schema_version": "v1",
+  "name": "ex_glb_renew",
+  "description": "GLB cert renew 主链 happy：真实 renew_cert + 工厂替身，renew_sslcert.sh 返回 RESULT=updated",
+  "_comment": "工厂返回 namespace dict 由框架展开注入；calls_list 由框架并入 deps_calls",
+  "target": {
+    "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/agent/main.py",
+    "kind": "ast_function",
+    "symbol": "renew_cert"
+  },
+  "inputs": {},
+  "deps": {
+    "__glb_renew_fakes__": {
+      "kind": "factory",
+      "module": "examples/glbrenew_fakes.py",
+      "factory": "make_happy",
+      "args": {
+        "cert_table": {
+          "proxy-sh": {
+            "api.example.com": {
+              "cert": "gs://fixture-bucket/certs/api.example.com.crt",
+              "key": "gs://fixture-bucket/certs/api.example.com.key",
+              "allow_san_removal": true
+            }
+          }
+        },
+        "script_results": {
+          "api.example.com": "updated"
+        }
+      }
+    }
+  },
+  "expect": {
+    "return": { "contains": "updated" },
+    "logs_any": ["renew_sslcert.sh", "RESULT=updated", "certificate renewal completed"],
+    "logs_none": ["Traceback"],
+    "deps_called": {
+      "_run_script_group": {
+        "min": 1,
+        "max": 1,
+        "args_contain": ["proxy-sh"]
+      }
+    }
+  }
+}

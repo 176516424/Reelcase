@@ -1,0 +1,57 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Blackbox Workbench reference registry",
+  "description": "Reference registry for absolute-path sources outside the framework. Written by workbench.py register-ref; registration records the SHA256 only — nothing is copied or modified.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "refs"
+  ],
+  "properties": {
+    "_comment": {
+      "type": "string",
+      "description": "Free-form comment."
+    },
+    "schema_version": {
+      "const": "refs-v1",
+      "description": "Reference registry protocol version, fixed to refs-v1."
+    },
+    "refs": {
+      "type": "array",
+      "description": "Registered references.",
+      "items": {
+        "$ref": "#/definitions/ref"
+      }
+    }
+  },
+  "definitions": {
+    "ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "_comment": {
+          "type": "string",
+          "description": "Free-form comment."
+        },
+        "id": {
+          "type": "string",
+          "description": "Registration ID, usually \"file name - hash prefix\"."
+        },
+        "path": {
+          "type": "string",
+          "description": "Absolute path of the referenced source."
+        },
+        "sha256": {
+          "type": "string",
+          "description": "SHA256 of the target at registration; verified before each run, mismatch rejected by default."
+        }
+      }
+    }
+  }
+}

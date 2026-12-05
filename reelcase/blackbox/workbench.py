@@ -1,0 +1,617 @@
+"""工作台薄 CLI：声明式清单 + 引用登记 + 一键跑。
+
+零第三方依赖，标准库实现。清单（workbench.json）才是源，CLI 只做四件事：
+    python workbench.py init [清单]                 从模板生成清单
+    python workbench.py validate [清单]             只校验，不跑目标代码
+    python workbench.py register-ref <path>         登记引用（计算 SHA256，不复制源码）
+    python workbench.py run [清单] [--allow-sha256-mismatch]
+                                                    按清单顺序跑真实目标代码
+
+引用规则：框架内相对路径直接可用；绝对路径必须已登记（refs.json）且指纹一致，
+否则默认拒绝；显式允许覆盖时继续，并在报告 ref_check 字段标记指纹失配。
+"""
+from __future__ import annotations
+
+from . import paths
+
+import argparse
+import hashlib
+import json
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+from . import scene_loader
+ROOT = paths.ROOT
+REFS_FILE = ROOT / "refs.json"
+TEMPLATE = ROOT / "templates" / "workbench_template.json"
+DEFAULT_MANIFEST = ROOT / "workbench.json"
+
+SCHEMA_VERSION = "workbench-v1"
+ALLOWED_TOP = {"schema_version", "name", "refs", "entries", "options"}
+ALLOWED_ENTRY = {
+    "name", "scenario", "path", "kind", "symbol", "argv", "cwd", "inputs",
+    "input_order", "env", "deps", "expect", "network", "include_refs", "timeout",
+}
+ALLOWED_OPTIONS = {"timeout", "allow_sha256_mismatch"}
+TARGET_KINDS = {"ast_function", "import_call", "subprocess"}
+
+
+class ManifestError(ValueError):
+    """工作台清单或引用登记不合法。"""
+
+
+def _resolve(path):
+    """清单/模板路径相对框架根目录解析（命令约定在框架根执行）。"""
+    candidate = Path(path)
+    return candidate if candidate.is_absolute() else ROOT / candidate
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# ---------------------------------------------------------------- refs.json
+def load_refs(path=None):
+    """读取引用登记；文件不存在时返回空登记（不是错误）。"""
+    target = Path(path) if path else REFS_FILE
+    if not target.is_file():
+        return {"schema_version": "refs-v1", "refs": []}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ManifestError(f"refs 文件 JSON 解析失败 {target}: {exc}") from exc
+    refs = raw.get("refs") if isinstance(raw, dict) else None
+    if not isinstance(refs, list):
+        raise ManifestError("refs.refs 必须是数组")
+    return {"schema_version": raw.get("schema_version", "refs-v1"), "refs": refs}
+
+
+def save_refs(data, path=None):
+    target = Path(path) if path else REFS_FILE
+    target.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def _norm_abs(path):
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        candidate = ROOT / candidate
+    return candidate.resolve()
+
+
+def find_ref(path, refs):
+    """按绝对路径查登记记录。"""
+    wanted = str(_norm_abs(path))
+    for ref in refs or []:
+        if isinstance(ref, dict) and str(_norm_abs(ref.get("path", ""))) == wanted:
+            return ref
+    return None
+
+
+def register_ref(path, refs_path=None):
+    """计算当前 SHA256 并写入/更新登记；不复制、不修改目标文件。"""
+    target = _norm_abs(path)
+    if not target.is_file():
+        raise ManifestError(f"引用文件不存在: {target}")
+    digest = _sha256(target)
+    data = load_refs(refs_path)
+    remaining = [
+        ref for ref in data["refs"]
+        if not (isinstance(ref, dict) and str(_norm_abs(ref.get("path", ""))) == str(target))
+    ]
+    record = {
+        "id": f"{target.stem}-{digest[:8]}",
+        "path": str(target),
+        "sha256": digest,
+    }
+    remaining.append(record)
+    data["refs"] = remaining
+    save_refs(data, refs_path)
+    return record
+
+
+def _check_target_ref(raw_path, refs, allow_override):
+    """校对目标源码引用，返回 ref_check 字典（无需登记时返回 None）。
+
+    未登记的框架外绝对路径直接拒绝；指纹失配默认拒绝，显式允许覆盖才继续。
+    """
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        return None
+    absolute = candidate.resolve()
+    try:
+        absolute.relative_to(ROOT)
+        return None  # 框架内绝对路径与相对路径同等对待
+    except ValueError:
+        pass
+
+    ref = find_ref(raw_path, refs)
+    if ref is None:
+        raise ManifestError(
+            f"未登记的绝对路径: {raw_path}；请先执行 python workbench.py register-ref <path>"
+        )
+    registered = ref.get("sha256")
+    current = _sha256(absolute) if absolute.is_file() else None
+    record = {
+        "id": ref.get("id"),
+        "path": ref.get("path"),
+        "registered_sha256": registered,
+        "current_sha256": current,
+        "mismatch": registered != current,
+        "override": False,
+    }
+    if record["mismatch"] and not allow_override:
+        raise ManifestError(
+            f"引用指纹失配: id={record['id']} path={record['path']} "
+            f"登记 sha256={registered} 当前 sha256={current}；"
+            "默认拒绝运行，确认源码变更后可加 --allow-sha256-mismatch 覆盖"
+        )
+    if record["mismatch"]:
+        record["override"] = True
+    return record
+
+
+# ------------------------------------------------------------ workbench.json
+def validate_manifest(data):
+    """严格校验清单：未知字段 reject；返回归一化后的新对象。"""
+    if not isinstance(data, dict):
+        raise ManifestError("工作台清单根节点必须是 JSON object")
+    data = scene_loader.strip_comments(data)
+    errors = []
+
+    unknown = sorted(set(data) - ALLOWED_TOP)
+    if unknown:
+        errors.append("未知字段: " + ", ".join(unknown))
+    if data.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"schema_version(必须是 {SCHEMA_VERSION})")
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        errors.append("name(必填非空字符串)")
+
+    refs = data.get("refs")
+    if isinstance(refs, str):
+        if not refs.strip():
+            errors.append("refs(路径字符串不能为空)")
+    elif isinstance(refs, list):
+        for index, ref in enumerate(refs):
+            if not isinstance(ref, dict) or not {"id", "path", "sha256"} <= set(ref):
+                errors.append(f"refs[{index}](至少含 id/path/sha256 的 object)")
+    else:
+        errors.append("refs(引用数组或指向 refs.json 的路径字符串)")
+
+    entries = data.get("entries")
+    if not isinstance(entries, list) or not entries:
+        errors.append("entries(必填非空数组)")
+    else:
+        for index, entry in enumerate(entries):
+            where = f"entries[{index}]"
+            if not isinstance(entry, dict):
+                errors.append(f"{where}(object)")
+                continue
+            extra = sorted(set(entry) - ALLOWED_ENTRY)
+            if extra:
+                errors.append(f"{where} 未知字段: " + ", ".join(extra))
+            has_scenario = "scenario" in entry
+            has_path = "path" in entry
+            if has_scenario == has_path:
+                errors.append(f"{where}(必须二选一: scenario 或 path)")
+            if has_scenario and (not isinstance(entry["scenario"], str) or not entry["scenario"].strip()):
+                errors.append(f"{where}.scenario(非空字符串)")
+            if has_path:
+                if not isinstance(entry["path"], str) or not entry["path"].strip():
+                    errors.append(f"{where}.path(非空字符串)")
+                kind = entry.get("kind")
+                if kind not in TARGET_KINDS:
+                    errors.append(f"{where}.kind(必须是 ast_function/import_call/subprocess)")
+                if kind in ("ast_function", "import_call"):
+                    symbol = entry.get("symbol")
+                    if not isinstance(symbol, str) or not symbol.strip():
+                        errors.append(f"{where}.symbol(进程内后端必填)")
+            for key in ("name", "symbol", "cwd"):
+                if key in entry and entry[key] is not None and not isinstance(entry[key], str):
+                    errors.append(f"{where}.{key}(字符串)")
+            for key in ("inputs", "env", "deps", "expect"):
+                if key in entry and entry[key] is not None and not isinstance(entry[key], dict):
+                    errors.append(f"{where}.{key}(object)")
+            if "include_refs" in entry and not isinstance(entry["include_refs"], bool):
+                errors.append(f"{where}.include_refs(布尔)")
+            if "timeout" in entry and (
+                isinstance(entry["timeout"], bool)
+                or not isinstance(entry["timeout"], (int, float))
+                or entry["timeout"] <= 0
+            ):
+                errors.append(f"{where}.timeout(正数)")
+    options = data.get("options", {})
+    if not isinstance(options, dict):
+        errors.append("options(object)")
+    else:
+        extra = sorted(set(options) - ALLOWED_OPTIONS)
+        if extra:
+            errors.append("options 未知字段: " + ", ".join(extra))
+        timeout = options.get("timeout")
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or timeout <= 0
+        ):
+            errors.append("options.timeout(正数)")
+        allow = options.get("allow_sha256_mismatch", False)
+        if not isinstance(allow, bool):
+            errors.append("options.allow_sha256_mismatch(布尔)")
+
+    if errors:
+        raise ManifestError("工作台清单校验失败: " + "; ".join(errors))
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "name": name,
+        "refs": refs,
+        "entries": [dict(entry) for entry in entries],
+        "options": dict(options),
+    }
+
+
+def load_manifest(path=None):
+    target = _resolve(path) if path else DEFAULT_MANIFEST
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ManifestError(f"清单文件不存在: {target}") from exc
+    except ValueError as exc:
+        raise ManifestError(f"清单 JSON 解析失败 {target}: {exc}") from exc
+    return validate_manifest(raw)
+
+
+def effective_refs(manifest):
+    """清单 refs 既可是内联数组，也可是指向 refs.json 的路径字符串。"""
+    refs = manifest.get("refs")
+    if isinstance(refs, str):
+        target = _resolve(refs)
+        if not target.is_file():
+            raise ManifestError(f"refs 文件不存在: {target}")
+        return load_refs(target)["refs"]
+    return refs or []
+
+
+# ------------------------------------------------------------------- commands
+def cmd_init(path=None):
+    target = _resolve(path) if path else DEFAULT_MANIFEST
+    if target.exists():
+        raise ManifestError(f"清单已存在，不覆盖: {target}")
+    if not TEMPLATE.is_file():
+        raise ManifestError(f"模板不存在: {TEMPLATE}")
+    shutil.copyfile(TEMPLATE, target)
+    print(f"已生成工作台清单: {target}")
+    return 0
+
+
+def cmd_validate(path=None):
+    manifest = load_manifest(path)
+    refs = effective_refs(manifest)
+    print(
+        f"清单校验通过: {manifest['name']} "
+        f"({len(manifest['entries'])} 个入口, {len(refs)} 条引用登记)"
+    )
+    return 0
+
+
+def cmd_register_ref(path):
+    record = register_ref(path)
+    print(
+        f"已登记引用: id={record['id']} path={record['path']} sha256={record['sha256']}"
+    )
+    return 0
+
+
+def _scene_for_entry(entry, index, options, refs, allow_override):
+    """把清单入口变成临时场景文件；返回 (路径, ref_check, 临时目录)。"""
+    ref_check = None
+    if "scenario" in entry:
+        scenario_path = _resolve(entry["scenario"])
+        if not scenario_path.is_file():
+            raise ManifestError(f"场景文件不存在: {scenario_path}")
+        try:
+            scene = json.loads(scenario_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise ManifestError(f"场景 JSON 解析失败 {scenario_path}: {exc}") from exc
+        if not isinstance(scene, dict):
+            raise ManifestError(f"场景根节点必须是 object: {scenario_path}")
+        target_path = (scene.get("target") or {}).get("path")
+        if isinstance(target_path, str):
+            ref_check = _check_target_ref(target_path, refs, allow_override)
+    else:
+        target = {
+            "path": entry["path"],
+            "kind": entry["kind"],
+            "argv": list(entry.get("argv") or []),
+            "cwd": entry.get("cwd"),
+        }
+        if entry.get("symbol") is not None:
+            target["symbol"] = entry["symbol"]
+        if "include_refs" in entry:
+            target["include_refs"] = entry["include_refs"]
+        scene = {
+            "schema_version": "v1",
+            "name": entry.get("name") or f"wb_{index}",
+            "description": "工作台清单入口（path + kind + symbol）",
+            "target": target,
+            "inputs": dict(entry.get("inputs") or {}),
+            "input_order": list(entry.get("input_order") or []),
+            "env": dict(entry.get("env") or {}),
+            "deps": dict(entry.get("deps") or {}),
+            "expect": dict(entry.get("expect") or {}),
+        }
+        if "network" in entry:
+            scene["network"] = entry["network"]
+        ref_check = _check_target_ref(entry["path"], refs, allow_override)
+
+    # options.timeout 作为缺省超时，入口可覆盖；只在场景未自带 timeout 时写入。
+    timeout = options.get("timeout")
+    if timeout is not None and (scene.get("target") or {}).get("timeout") is None:
+        scene.setdefault("target", {})["timeout"] = timeout
+    if entry.get("name"):
+        scene["name"] = entry["name"]
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="blackbox_wb_"))
+    scene_path = tmp_dir / "scene.json"
+    scene_path.write_text(json.dumps(scene, ensure_ascii=False), encoding="utf-8")
+    return scene_path, ref_check, tmp_dir
+
+
+def _print_result(name, result):
+    status = "PASS" if result["passed"] else "FAIL"
+    print(f"[{status}] {name}  run_dir={result['run_dir']}")
+    for check in result["checks"]:
+        flag = "PASS" if check["passed"] else "FAIL"
+        print(f"    [{flag}] {check['name']}: {check['detail']}")
+    ref_check = (result["report"] or {}).get("ref_check")
+    if ref_check:
+        print(
+            f"    ref_check: id={ref_check.get('id')} mismatch={ref_check.get('mismatch')} "
+            f"override={ref_check.get('override')}"
+        )
+
+
+def cmd_run(path=None, allow_override=False):
+    from . import harness
+    manifest = load_manifest(path)
+    refs = effective_refs(manifest)
+    default_override = bool(manifest["options"].get("allow_sha256_mismatch", False))
+    allow = default_override or allow_override
+    results = []
+    for index, entry in enumerate(manifest["entries"], start=1):
+        name = entry.get("name") or entry.get("scenario") or entry.get("path") or f"entry_{index}"
+        try:
+            scene_path, ref_check, tmp_dir = _scene_for_entry(
+                entry, index, manifest["options"], refs, allow
+            )
+        except ManifestError as exc:
+            print(f"[FAIL] {name}: {exc}")
+            return 1
+        try:
+            result = harness.run_scenario(
+                str(scene_path), root=ROOT, ref_check=ref_check
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        _print_result(name, result)
+        results.append(result["passed"])
+    passed = sum(results)
+    print(f"汇总: {passed}/{len(results)} 通过")
+    return 0 if all(results) else 1
+
+
+# ------------------------------------------------------------- refs-status
+REFS_STATUS_SCHEMA = "refs-status-v1"
+
+
+def _refs_status_sha(path):
+    """返回文件当前 SHA256；文件不存在或不可读时返回 None。"""
+    try:
+        return _sha256(path)
+    except OSError:
+        return None
+
+
+def _refs_status_target(entry):
+    """返回入口目标绝对路径与是否场景入口。
+
+    scenario 入口读取场景 JSON 的 target.path；无法读取时 target 为 None。
+    """
+    if "scenario" in entry:
+        scenario_path = _resolve(entry["scenario"])
+        if not scenario_path.is_file():
+            return None, True
+        try:
+            scene = json.loads(scenario_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, True
+        target = scene.get("target") if isinstance(scene, dict) else None
+        raw = target.get("path") if isinstance(target, dict) else None
+        return (raw if isinstance(raw, str) and raw.strip() else None), True
+    raw = entry.get("path")
+    return (raw if isinstance(raw, str) and raw.strip() else None), False
+
+
+def _refs_status_classify(raw_path):
+    """分类路径：返回 (path_type, 绝对路径, 是否框架内)。"""
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        return "in-framework", _resolve(raw_path).resolve(), True
+    absolute = candidate.resolve()
+    try:
+        absolute.relative_to(ROOT)
+        return "in-framework", absolute, True
+    except ValueError:
+        return None, absolute, False
+
+
+def _refs_status_runnable(raw_path, refs):
+    """按与 run 一致的规则判定入口可运行性，返回 (path_type, runnable, reason)。"""
+    if raw_path is None:
+        return "scenario", False, "文件缺失"
+    path_type, absolute, in_framework = _refs_status_classify(raw_path)
+    if in_framework:
+        return (path_type or "in-framework"), absolute.is_file(), (
+            None if absolute.is_file() else "文件缺失"
+        )
+    ref = find_ref(raw_path, refs)
+    if ref is None:
+        return "absolute-unregistered", False, "未登记"
+    if not absolute.is_file():
+        return "absolute-registered", False, "文件缺失"
+    current = _refs_status_sha(absolute)
+    if current != ref.get("sha256"):
+        return "absolute-registered", False, "指纹失配"
+    return "absolute-registered", True, None
+
+
+def _refs_status_refs(manifest, refs):
+    """登记项状态 + 清单入口中出现的未登记绝对路径。"""
+    records = []
+    registered = set()
+    for ref in refs or []:
+        if not isinstance(ref, dict) or not isinstance(ref.get("path"), str):
+            continue
+        target = _norm_abs(ref["path"])
+        key = str(target)
+        registered.add(key)
+        digest = _refs_status_sha(target)
+        if digest is None:
+            status = "missing"
+        elif digest == ref.get("sha256"):
+            status = "ok"
+        else:
+            status = "mismatch"
+        records.append({
+            "id": ref.get("id"),
+            "path": key,
+            "registered_sha256": ref.get("sha256"),
+            "current_sha256": digest,
+            "status": status,
+        })
+
+    raw_entries = manifest.get("entries") if manifest else []
+    for entry in raw_entries if isinstance(raw_entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        raw_path, is_scenario = _refs_status_target(entry)
+        if raw_path is None:
+            continue
+        path_type, absolute, in_framework = _refs_status_classify(raw_path)
+        if in_framework:
+            continue
+        key = str(absolute)
+        if key in registered:
+            continue
+        registered.add(key)
+        records.append({
+            "id": None,
+            "path": key,
+            "registered_sha256": None,
+            "current_sha256": _refs_status_sha(absolute),
+            "status": "unregistered",
+        })
+    return records
+
+
+def cmd_refs_status(path=None):
+    """只读输出清单入口与引用登记状态；不写任何文件。"""
+    manifest_target = _resolve(path) if path else DEFAULT_MANIFEST
+    manifest = None
+    refs = []
+    manifest_ok = True
+    error = None
+    try:
+        manifest = load_manifest(path)
+        refs = effective_refs(manifest)
+    except ManifestError as exc:
+        manifest_ok = False
+        error = str(exc)
+        manifest = None
+        try:
+            refs = load_refs()["refs"]
+        except ManifestError:
+            refs = []
+
+    entries = []
+    if manifest is not None:
+        for index, entry in enumerate(manifest["entries"]):
+            raw_path, is_scenario = _refs_status_target(entry)
+            path_type, runnable, reason = _refs_status_runnable(raw_path, refs)
+            if is_scenario:
+                path_type = "scenario"
+                if raw_path is None:
+                    runnable, reason = False, "文件缺失"
+            entries.append({
+                "index": index,
+                "name": entry.get("name") or entry.get("scenario")
+                        or entry.get("path") or f"entry_{index + 1}",
+                "kind": entry.get("kind"),
+                "symbol": entry.get("symbol"),
+                "path": entry.get("path"),
+                "scenario": entry.get("scenario"),
+                "path_type": path_type,
+                "runnable": runnable,
+                "reason": reason,
+            })
+
+    payload = {
+        "schema_version": REFS_STATUS_SCHEMA,
+        "manifest": str(manifest_target.resolve()),
+        "manifest_ok": manifest_ok,
+        "refs": _refs_status_refs(manifest, refs),
+        "entries": entries,
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    if not manifest_ok:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("init", help="从模板生成清单").add_argument(
+        "manifest", nargs="?", default=None
+    )
+    sub.add_parser("validate", help="只校验，不跑目标代码").add_argument(
+        "manifest", nargs="?", default=None
+    )
+    sub.add_parser("refs-status", help="只读输出清单入口与引用登记状态").add_argument(
+        "manifest", nargs="?", default=None
+    )
+    sub.add_parser("register-ref", help="登记绝对路径引用").add_argument("path")
+    run_parser = sub.add_parser("run", help="按清单顺序跑真实目标代码")
+    run_parser.add_argument("manifest", nargs="?", default=None)
+    run_parser.add_argument(
+        "--allow-sha256-mismatch", action="store_true",
+        help="显式允许指纹失配覆盖（报告仍标记 mismatch）",
+    )
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "init":
+            return cmd_init(args.manifest)
+        if args.command == "validate":
+            return cmd_validate(args.manifest)
+        if args.command == "refs-status":
+            return cmd_refs_status(args.manifest)
+        if args.command == "register-ref":
+            return cmd_register_ref(args.path)
+        if args.command == "run":
+            return cmd_run(args.manifest, args.allow_sha256_mismatch)
+    except ManifestError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

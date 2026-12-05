@@ -1,0 +1,18 @@
+{
+  "schema_version": "v1",
+  "name": "ex_import_call",
+  "description": "import 后端：importlib 加载目标模块并调用 log_then_return，报告显式标注 import 副作用警告。",
+  "target": {
+    "path": "examples/sample_target.py",
+    "kind": "import_call",
+    "symbol": "log_then_return",
+    "argv": [],
+    "cwd": null
+  },
+  "inputs": { "value": "import-demo" },
+  "expect": {
+    "return": { "equals": "ok:import-demo" },
+    "logs_any": ["processing"],
+    "stdout_contains": []
+  }
+}
