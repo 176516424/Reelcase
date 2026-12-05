@@ -1,24 +1,172 @@
 {
-  "total_cases": 26,
+  "total_cases": 34,
+  "new_cases": [
+    "gcp_is_jks_classmethod",
+    "gcp_is_jks_classmethod_plain",
+    "gcp_mask_sensitive",
+    "gcp_mask_sensitive_unicode",
+    "aws_get_nested_value_none",
+    "fw_exception_matches_custom_subclass",
+    "fw_exception_matches_wrong_base",
+    "gcp_joinurl_unicode"
+  ],
   "checks": [
     {
       "scenario": "snapshot baseline",
+      "total": 34,
       "first_run_pass": true,
       "second_run_pass": true,
       "baseline_created": true,
-      "baseline": "G:\\code\\Zero Touch\\testforge-vscode\\snapshots\\aws_parse_arn_snapshot.snapshot.json"
+      "baseline": "G:\\code\\Zero Touch\\testforge-vscode\\snapshots\\aws_parse_arn_snapshot.snapshot.json",
+      "verified": true
     },
     {
-      "scenario": "negative control",
+      "scenario": "negative control (baseline case)",
+      "case": "gcp_joinurl_basic",
       "exit_nonzero": true,
       "case_marked_fail": true,
-      "summary": "汇总: 25/26 通过"
+      "summary": "汇总: 33/34 通过",
+      "verified": true
     },
     {
-      "scenario": "source drift",
+      "scenario": "source drift (baseline case)",
+      "case": "gcp_joinurl_basic",
       "bridge_ok": true,
       "status": "drifted",
-      "detected": true
+      "detected": true,
+      "verified": true
+    },
+    {
+      "scenario": "new-case negative controls",
+      "cases": [
+        {
+          "case": "gcp_is_jks_classmethod",
+          "broken_field": "expect.return.equals",
+          "exit_nonzero": true,
+          "case_marked_fail": true,
+          "summary": "汇总: 33/34 通过"
+        },
+        {
+          "case": "gcp_is_jks_classmethod_plain",
+          "broken_field": "expect.return.equals",
+          "exit_nonzero": true,
+          "case_marked_fail": true,
+          "summary": "汇总: 33/34 通过"
+        },
+        {
+          "case": "gcp_mask_sensitive",
+          "broken_field": "expect.return.equals",
+          "exit_nonzero": true,
+          "case_marked_fail": true,
+          "summary": "汇总: 33/34 通过"
+        },
+        {
+          "case": "gcp_mask_sensitive_unicode",
+          "broken_field": "expect.return.equals",
+          "exit_nonzero": true,
+          "case_marked_fail": true,
+          "summary": "汇总: 33/34 通过"
+        },
+        {
+          "case": "aws_get_nested_value_none",
+          "broken_field": "expect.return.type",
+          "exit_nonzero": true,
+          "case_marked_fail": true,
+          "summary": "汇总: 33/34 通过"
+        },
+        {
+          "case": "fw_exception_matches_custom_subclass",
+          "broken_field": "expect.return.equals",
+          "exit_nonzero": true,
+          "case_marked_fail": true,
+          "summary": "汇总: 33/34 通过"
+        },
+        {
+          "case": "fw_exception_matches_wrong_base",
+          "broken_field": "expect.return.equals",
+          "exit_nonzero": true,
+          "case_marked_fail": true,
+          "summary": "汇总: 33/34 通过"
+        },
+        {
+          "case": "gcp_joinurl_unicode",
+          "broken_field": "expect.return.equals",
+          "exit_nonzero": true,
+          "case_marked_fail": true,
+          "summary": "汇总: 33/34 通过"
+        }
+      ],
+      "all_fail": true,
+      "verified": true
+    },
+    {
+      "scenario": "new-case source drift",
+      "cases": [
+        {
+          "case": "gcp_is_jks_classmethod",
+          "bridge_ok": true,
+          "status": "drifted",
+          "detected": true
+        },
+        {
+          "case": "gcp_is_jks_classmethod_plain",
+          "bridge_ok": true,
+          "status": "drifted",
+          "detected": true
+        },
+        {
+          "case": "gcp_mask_sensitive",
+          "bridge_ok": true,
+          "status": "drifted",
+          "detected": true
+        },
+        {
+          "case": "gcp_mask_sensitive_unicode",
+          "bridge_ok": true,
+          "status": "drifted",
+          "detected": true
+        },
+        {
+          "case": "aws_get_nested_value_none",
+          "bridge_ok": true,
+          "status": "drifted",
+          "detected": true
+        },
+        {
+          "case": "fw_exception_matches_custom_subclass",
+          "bridge_ok": true,
+          "status": "drifted",
+          "detected": true
+        },
+        {
+          "case": "fw_exception_matches_wrong_base",
+          "bridge_ok": true,
+          "status": "drifted",
+          "detected": true
+        },
+        {
+          "case": "gcp_joinurl_unicode",
+          "bridge_ok": true,
+          "status": "drifted",
+          "detected": true
+        }
+      ],
+      "all_drifted": true,
+      "verified": true
+    },
+    {
+      "scenario": "extends deep merge",
+      "merged": true,
+      "deps_removed_fails": true,
+      "detected": true,
+      "verified": true
+    },
+    {
+      "scenario": "factory dep_name callback",
+      "dep_name_removed_fails": true,
+      "detected": true,
+      "verified": true
     }
-  ]
+  ],
+  "all_verified": true
 }

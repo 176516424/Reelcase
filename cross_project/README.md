@@ -1,6 +1,6 @@
 # Reelcase 跨项目实用性验证矩阵
 
-5 个真实项目 / 26 个代码块 / 8 条引用登记（只读，不改目标源码）。
+5 个真实项目 / 34 个代码块 / 10 条引用登记（只读，不改目标源码）。
 
 生成：`python cross_project/build_matrix.py`  
 校验：`python -m reelcase.blackbox.workbench validate cross_project/workbench.json`  
@@ -34,5 +34,13 @@
 | 09_框架 | 正则断言引擎 | `fw_match_pattern_regex` |
 | 09_框架 | 异常继承判定 | `fw_exception_matches` |
 | 09_框架 | 不可序列化入参处理 | `fw_json_safe` |
+| 01_GCP | 类方法回放·ClassDef 体抽取 | `gcp_is_jks_classmethod` |
+| 01_GCP | 类方法回放·非 JKS 阴性变体 | `gcp_is_jks_classmethod_plain` |
+| 01_GCP | factory 多全局·脱敏三正则 | `gcp_mask_sensitive` |
+| 01_GCP | extends 深合并·中文 UTF-8 往返 | `gcp_mask_sensitive_unicode` |
+| 03_AWS | None 返回值·type NoneType | `aws_get_nested_value_none` |
+| 09_框架 | 异常继承·自定义子类识别 | `fw_exception_matches_custom_subclass` |
+| 09_框架 | 异常继承·非父类拒绝 | `fw_exception_matches_wrong_base` |
+| 01_GCP | Unicode 字符串断言·UTF-8 往返 | `gcp_joinurl_unicode` |
 
 源码改动后重跑生成脚本刷新 SHA256；指纹失配会被拒绝，避免测到旧代码。

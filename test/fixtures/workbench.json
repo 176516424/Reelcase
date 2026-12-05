@@ -1,0 +1,40 @@
+{
+  "schema_version": "workbench-v1",
+  "name": "reelcase-e2e-isolated",
+  "refs": "refs.json",
+  "entries": [
+    {
+      "name": "e2e_add_case",
+      "path": "fixtures/sample_calc.py",
+      "kind": "ast_function",
+      "symbol": "add",
+      "inputs": {
+        "a": 2,
+        "b": 3
+      },
+      "expect": {
+        "return": {
+          "equals": 5
+        }
+      },
+      "timeout": 30
+    },
+    {
+      "name": "e2e_snapshot_case",
+      "path": "fixtures/sample_calc.py",
+      "kind": "ast_function",
+      "symbol": "is_even",
+      "inputs": {
+        "n": 4
+      },
+      "expect": {
+        "snapshot": true
+      },
+      "timeout": 30
+    }
+  ],
+  "options": {
+    "timeout": 30,
+    "allow_sha256_mismatch": false
+  }
+}

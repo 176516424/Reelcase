@@ -1697,7 +1697,8 @@ class ReviewFixTest(unittest.TestCase):
 
     def test_version_matches_product(self):
         from reelcase import __version__
-        self.assertEqual(__version__, "0.13.1")
+        pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, pkg["version"])
 
     @staticmethod
     def _fake_vcr(fail=False, payload=None):

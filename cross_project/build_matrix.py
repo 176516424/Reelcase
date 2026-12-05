@@ -154,6 +154,69 @@ CASES = [
          path="09_通用黑盒回放框架/deps.py", kind="ast_function", symbol="_json_safe",
          inputs={"value": [1, 2]},
          expect={"return": {"equals": [1, 2]}, "logs_none": ["Traceback"]}),
+
+    # ---------- 新增：类方法回放（ClassDef 体抽取，无需 self 的一层类方法）----------
+    dict(project="01_GCP", scene="类方法回放·ClassDef 体抽取", name="gcp_is_jks_classmethod",
+         path="01_GCP/ZeroTouch-GCP-Agent/common/helper/cert_helper.py",
+         kind="ast_function", symbol="is_jks",
+         inputs={"cert_content": {"$bytes": "/u3+7Q=="}},  # FE ED FE ED = JKS magic
+         expect={"return": {"equals": True}, "logs_none": ["Traceback"]}),
+    dict(project="01_GCP", scene="类方法回放·非 JKS 阴性变体", name="gcp_is_jks_classmethod_plain",
+         extends="gcp_is_jks_classmethod",
+         inputs={"cert_content": {"$bytes": "bm90LWEtamtzLWhlYWRlcg=="}},
+         expect={"return": {"equals": False}, "logs_none": ["Traceback"]}),
+
+    # ---------- 新增：deps.factory 多全局注入（回调带 dep_name）----------
+    dict(project="01_GCP", scene="factory 多全局·脱敏三正则", name="gcp_mask_sensitive",
+         path="01_GCP/ZeroTouch-CntralAgent/helper/logHelper.py",
+         kind="ast_function", symbol="mask_sensitive_data",
+         inputs={"text": "-----BEGIN PRIVATE KEY-----\nABCDEFGH\n-----END PRIVATE KEY----- "
+                         "AuthorizationToken: SensitiveToken123456 Bearer AnotherToken654321"},
+         deps={"MASK_PATTERNS": {"kind": "factory",
+                                 "module": "examples/cross_project_fakes.py",
+                                 "factory": "make_mask_patterns",
+                                 "args": {"dep_name": "MASK_PATTERNS", "variant": "base"}}},
+         expect={"return": {"equals": "***MASKED_PRIVATE_KEY*** AuthorizationToken: ***MASKED_TOKEN*** "
+                                      "Bearer ***MASKED_TOKEN***"},
+                 "logs_none": ["Traceback"]}),
+    # extends 深合并：inputs.text 覆盖、deps.MASK_PATTERNS.args 逐键覆盖（kind/module/factory 继承）
+    dict(project="01_GCP", scene="extends 深合并·中文 UTF-8 往返", name="gcp_mask_sensitive_unicode",
+         extends="gcp_mask_sensitive",
+         inputs={"text": "证书续期 中文分支 AuthorizationToken: SensitiveToken123456 "
+                         "Bearer AnotherToken654321"},
+         deps={"MASK_PATTERNS": {"args": {"dep_name": "MASK_PATTERNS_ZH", "variant": "zh"}}},
+         expect={"return": {"equals": "证书续期 中文分支 AuthorizationToken: ***MASKED_TOKEN*** "
+                                      "Bearer ***MASKED_TOKEN***"},
+                 "logs_none": ["Traceback"]}),
+
+    # ---------- 新增：None 返回值 + type NoneType ----------
+    # extends 无法把父条目的 expect.return.equals 清空（scene schema 要求 return 只含一个断言键），故写独立条目
+    dict(project="03_AWS", scene="None 返回值·type NoneType", name="aws_get_nested_value_none",
+         path="03_AWS/ZeroTouch-AWS-Jenkins/onboardingTerraform-v2/lambda_code/certAgent/lambda_function.py",
+         kind="ast_function", symbol="get_nested_value",
+         inputs={"data": {"a": {"b": [{"other": "x"}]}}, "key": "target"},
+         expect={"return": {"type": "NoneType"}, "logs_none": ["Traceback"]}),
+
+    # ---------- 新增：异常继承判定（自定义异常子类被 exception_matches 识别）----------
+    dict(project="09_框架", scene="异常继承·自定义子类识别", name="fw_exception_matches_custom_subclass",
+         path="09_通用黑盒回放框架/assertions.py", kind="ast_function", symbol="_exception_matches",
+         inputs={"exception": {"type": "RenewalConfigError", "framework_error": False},
+                 "expected_name": "Exception"},
+         deps={"CUSTOM_EXC": {"kind": "factory",
+                              "module": "examples/cross_project_fakes.py",
+                              "factory": "make_custom_exception",
+                              "args": {"dep_name": "RenewalConfigError", "base": "ValueError"}}},
+         expect={"return": {"equals": True}, "logs_none": ["Traceback"]}),
+    dict(project="09_框架", scene="异常继承·非父类拒绝", name="fw_exception_matches_wrong_base",
+         extends="fw_exception_matches_custom_subclass",
+         inputs={"expected_name": "KeyError"},
+         expect={"return": {"equals": False}, "logs_none": ["Traceback"]}),
+
+    # ---------- 新增：含中文/Unicode 输出的字符串断言 ----------
+    dict(project="01_GCP", scene="Unicode 字符串断言·UTF-8 往返", name="gcp_joinurl_unicode",
+         extends="gcp_joinurl_basic",
+         inputs={"pathList": ["/证书目录/", "中文接口/"]},
+         expect={"return": {"equals": "证书目录/中文接口"}, "logs_none": ["Traceback"]}),
 ]
 
 

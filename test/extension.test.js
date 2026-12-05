@@ -7,6 +7,7 @@ const vscode = require('vscode');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const RESULT_FILE = path.join(os.tmpdir(), 'tf-ext-test-result.json');
 
 function dump(obj) {
@@ -28,6 +29,20 @@ function check(name, fn) {
     results.push({ name, ok: false, error: e.message });
     console.error(`  ❌ ${name}: ${e.message}`);
   });
+}
+
+// 无人值守宿主里通知/QuickPick 不会有人点击：扩展在 runAll 结尾用
+// await showInformationMessage(...) 等待用户动作，不自动取消会把测试永久挂住。
+// vscode API 对象在扩展与测试模块间共享，这里只短路通知类方法。
+for (const key of ['showInformationMessage', 'showWarningMessage',
+                   'showErrorMessage', 'showQuickPick']) {
+  try {
+    Object.defineProperty(vscode.window, key, {
+      value: () => Promise.resolve(undefined), configurable: true, writable: true,
+    });
+  } catch (e) {
+    console.error(`无法短路 ${key}: ${e.message}`);
+  }
 }
 
 async function run() {
@@ -158,6 +173,100 @@ async function run() {
     // 面板打开后不应抛异常；稍后关闭
     await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
   });
+
+  // --------------------------------------------------------------------------
+  // 新增 case 的隔离工作区准备：写入并打开 workbench.json，然后显式 refresh。
+  // VS Code 给每个扩展独立的 vscode API 对象，测试侧无法通过包装另一个扩展的
+  // createTreeView/setContext 来读取其内部状态；因此下面用扩展对外暴露的
+  // bridge/API 与输出日志验证 TreeView 的数据源确实按清单加载了非空 children。
+  // --------------------------------------------------------------------------
+  const wsRoot = vscode.workspace.workspaceFolders[0].uri.fsPath;
+  const manifestPath = path.join(wsRoot, 'workbench.json');
+  const calcPath = path.join(wsRoot, 'fixtures', 'sample_calc.py');
+  fs.copyFileSync(path.join(__dirname, 'fixtures', 'workbench.json'), manifestPath);
+  fs.writeFileSync(path.join(wsRoot, 'refs.json'), JSON.stringify({
+    schema_version: 'refs-v1',
+    refs: [{
+      id: 'e2e-sample-calc',
+      path: calcPath,
+      sha256: crypto.createHash('sha256').update(fs.readFileSync(calcPath)).digest('hex'),
+    }],
+  }, null, 2));
+  const manifestDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(manifestPath));
+  await vscode.window.showTextDocument(manifestDoc, { preview: true });
+  await vscode.commands.executeCommand('blackbox.refresh');
+  const statusResult = await api.callBridge({
+    cmd: 'blackbox_refs_status', root: wsRoot, manifest: manifestPath,
+  });
+  assert.strictEqual(statusResult.code, 0, `refs-status 退出码 ${statusResult.code}`);
+  const treeStatus = JSON.parse(statusResult.stdout.trim().split(/\r?\n/)[0]);
+
+  await check('24 个命令全部注册（package.json 单一来源）', async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ext.extensionPath, 'package.json'), 'utf8'));
+    const contributed = pkg.contributes.commands.map((c) => c.command);
+    assert(contributed.length >= 24, `清单命令数不足：${contributed.length}`);
+    const registered = new Set(await vscode.commands.getCommands(true));
+    const missing = contributed.filter((c) => !registered.has(c));
+    assert.strictEqual(missing.length, 0, `命令未注册：${missing.join(', ')}`);
+  });
+
+  await check('blackbox.hasManifest 在打开 workbench.json 的工作区中生效', async () => {
+    const editor = vscode.window.activeTextEditor;
+    assert(editor, '没有活动编辑器');
+    assert(/workbench\.json$/i.test(editor.document.uri.fsPath), '活动编辑器不是 workbench.json');
+    assert(fs.existsSync(manifestPath), '工作区没有 workbench.json');
+    assert.strictEqual(treeStatus.manifest_ok, true, '工作区清单未被识别为有效 manifest');
+    const lines = api.blackbox.outputLines().join('\n');
+    assert(/Workbench loaded: \d+ entries, \d+ refs from /.test(lines),
+      `打开 workbench.json 后工作台未按清单加载：${lines.slice(-400)}`);
+  });
+
+  await check('TreeView blackboxEntries 数据源提供非空 children', async () => {
+    assert(Array.isArray(treeStatus.entries) && treeStatus.entries.length > 0,
+      'blackboxEntries children 为空');
+    const labels = treeStatus.entries.map((e) => e.name);
+    assert(labels.some((label) => String(label).includes('e2e_')),
+      `children 不含预期条目：${labels}`);
+    assert(api.blackbox.entryCount() > 0, '测试树（同一份 entries 数据）为空');
+  });
+
+  await check('TreeView blackboxRefs 数据源提供非空 children', async () => {
+    assert(Array.isArray(treeStatus.refs) && treeStatus.refs.length > 0,
+      'blackboxRefs children 为空');
+    assert(treeStatus.refs.every((r) => r.status === 'ok'),
+      `引用未处于同步状态：${JSON.stringify(treeStatus.refs)}`);
+  });
+
+  // 这两个命令内部会 await showInformationMessage(...)；无人值守宿主不会有人
+  // 点击通知，所以周期性清理通知，让这些 Thenable 正常 resolve。
+  const notificationCleaner = setInterval(() => {
+    try {
+      Promise.resolve(vscode.commands.executeCommand('notifications.clearAll'))
+        .then(undefined, () => {});
+    } catch (_) { /* 宿主不支持该命令时忽略 */ }
+  }, 200);
+
+  await check('blackbox.runAll 可通过 executeCommand 直接调用且不抛异常', async () => {
+    await vscode.commands.executeCommand('blackbox.runAll');
+    const lines = api.blackbox.outputLines().join('\n');
+    assert(/\[PASS\]|汇总:/.test(lines), `回放输出缺少结果汇总：${lines.slice(-400)}`);
+    assert(api.blackbox.lastRunStatus.size > 0, 'runAll 未产生任何条目回放状态');
+  });
+
+  await check('blackbox.showSnapshotDiff 无基线时复用原生 vscode.diff', async () => {
+    // runAll 首跑会按 expect.snapshot 建立金母版；本 check 要验证“无基线”路径。
+    fs.rmSync(path.join(wsRoot, 'snapshots', 'e2e_snapshot_case.snapshot.json'), { force: true });
+    const diffs = api.blackbox.snapshotDiffsRef();
+    const before = diffs.size;
+    await vscode.commands.executeCommand('blackbox.showSnapshotDiff', { name: 'e2e_snapshot_case' });
+    assert(diffs.size >= before + 2, `虚拟 diff 文档未生成（${before} -> ${diffs.size}）`);
+    const keys = [...diffs.keys()].join(' ');
+    assert(keys.includes('/baseline/') && keys.includes('/actual/'),
+      `未生成 vscode.diff 左右两侧文档：${keys}`);
+    assert([...diffs.values()].some((text) => String(text).includes('基线缺失')),
+      '未标记“基线缺失，首跑尚未建立”');
+  });
+  clearInterval(notificationCleaner);
 
   const failed = results.filter((r) => !r.ok);
   const summary = {

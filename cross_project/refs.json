@@ -40,6 +40,16 @@
       "id": "deps-e712ed24",
       "path": "G:\\code\\Zero Touch\\09_通用黑盒回放框架\\deps.py",
       "sha256": "e712ed2407251d9087e1db8da148e1144578d8c8dbd357efbf2773bce71095de"
+    },
+    {
+      "id": "cert_helper-8bc79bb9",
+      "path": "G:\\code\\Zero Touch\\01_GCP\\ZeroTouch-GCP-Agent\\common\\helper\\cert_helper.py",
+      "sha256": "8bc79bb954f578ead92174fc7f2a8279aacdb1dc50001f3bfbaa68ee9282f91d"
+    },
+    {
+      "id": "logHelper-cd633c1b",
+      "path": "G:\\code\\Zero Touch\\01_GCP\\ZeroTouch-CntralAgent\\helper\\logHelper.py",
+      "sha256": "cd633c1be16b0af624ce0226e3bcf39937ad27e181c11e8cf462bc8feb19c4ce"
     }
   ]
 }
