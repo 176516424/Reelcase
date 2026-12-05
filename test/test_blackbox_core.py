@@ -713,6 +713,67 @@ class CaseDriftTest(unittest.TestCase):
         import bridge  # noqa: PLC0415
         self.assertIn("blackbox_bless_case", bridge.HANDLERS)
         self.assertIn("blackbox_edit_case", bridge.HANDLERS)
+        self.assertIn("blackbox_snapshot_preview", bridge.HANDLERS)
+
+    def test_snapshot_preview_returns_baseline_and_actual(self):
+        """v0.13.0 原生 diff 数据源：返回基线与清洗后实际输出文本，不改盘。"""
+        import bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text(
+                "def get_value():\n    return {'v': 2}\n", encoding="utf-8")
+            snapshots = root / "snapshots"
+            snapshots.mkdir()
+            (snapshots / "t1.snapshot.json").write_text(
+                "{\n  \"v\": 1\n}\n", encoding="utf-8")  # 过期基线
+            manifest = root / "workbench.json"
+            before = json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "snap-wb", "refs": [],
+                "entries": [{
+                    "name": "t1", "path": "calc.py", "kind": "ast_function",
+                    "symbol": "get_value", "inputs": {},
+                    "expect": {"return": {"equals": {"v": 2}},
+                               "snapshot": True},
+                }],
+            }, ensure_ascii=False)
+            manifest.write_text(before, encoding="utf-8")
+            result = bridge.cmd_blackbox_snapshot_preview({
+                "root": tmp, "manifest": str(manifest), "name": "t1",
+            })
+            self.assertFalse(result["matches"])
+            self.assertIn('"v": 1', result["baseline_text"])
+            self.assertIn('"v": 2', result["actual_text"])
+            self.assertTrue(Path(result["baseline_path"]).is_file())
+            # 只读对比：清单与基线均未被改动
+            self.assertEqual(
+                json.loads(manifest.read_text(encoding="utf-8")),
+                json.loads(before))
+            self.assertIn('"v": 1',
+                          (snapshots / "t1.snapshot.json").read_text(encoding="utf-8"))
+
+    def test_snapshot_preview_requires_snapshot_expect(self):
+        """没有快照断言的 Case 不能做快照对比，报错可操作。"""
+        import bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "wb", "refs": [],
+                "entries": [{
+                    "name": "t1", "path": "calc.py", "kind": "ast_function",
+                    "symbol": "add", "inputs": {"a": 1, "b": 2},
+                }],
+            }), encoding="utf-8")
+            (Path(tmp) / "calc.py").write_text(
+                "def add(a, b):\n    return a + b\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                bridge.cmd_blackbox_snapshot_preview({
+                    "root": tmp, "manifest": str(manifest), "name": "t1",
+                })
+            self.assertIn("expect.snapshot", str(ctx.exception))
 
     def test_drift_analyze_returns_ai_verdicts(self):
         """v0.11.0 漂移智能分析：drifted 条目交 AI 判行为是否变更并给建议动作。"""

@@ -193,6 +193,11 @@ code --install-extension reelcase-0.1.0.vsix
    - `Blackbox: Re-bless Current Output (采纳实际输出)`：断言过期（行为对、期望旧）时一键把本次实际返回值写为 `expect.return.equals`、重建 snapshot 基线；回放异常/超时或仅 logs 断言失败时拒绝采纳并说明。写盘前自动备份（`.bak-bless-<时间戳>`）且先复跑验证。
    - `Blackbox: AI Edit Case in Natural Language (自然语言改 Case)`：对任意 Case 用中文下指令（"把 clock 返回改成 2026-01-01"、"加一个超时变体"、"给 inputs 加 None 边界"），AI 返回原地修改或 `extends` 变体；**回放验证通过才落盘**（先备份），AI 改坏时清单保持原样，多轮自动带失败原因重试（默认 2 轮上限 3）。
 
+6b. **VS Code 原生体验（v0.13.0）**：失败从"输出面板文字"升级为编辑器一等公民——
+   - **Problems 诊断**：回放失败的断言注册为标准诊断（失败行红波浪线、Problems 面板跨文件汇总、F8 逐个跳转），每次回放后重设，始终反映最近一次结果。
+   - **灯泡 Quick Fix**：光标放失败行，灯泡直接给「采纳实际输出 / AI 修桩 / AI 编辑 Case / AI 分诊全部失败项」，不用再翻命令面板。
+   - **原生快照对比**：`Blackbox: Show Snapshot Diff (快照基线对比)`——只读回放一次，把快照基线与清洗后的实际输出用 `vscode.diff` 原生左右分栏打开；无快照断言/回放异常/输出一致时直接说明。
+
 7. **真实调用录制**：不猜输入，直接录真实调用并转为已验证的 Case：
 
 ```python

@@ -747,6 +747,74 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     codeLensEmitter,
   );
 
+  // --------------------------------------------- diagnostics + quick fixes (v0.13.0)
+  // 回放失败断言注册为标准诊断：红波浪线 + Problems 面板汇总 + F8 跳转；
+  // 光标放诊断行时灯泡给一键动作（Re-bless / AI 修桩 / AI 编辑 / AI 分诊）。
+  const diagCollection = vscode.languages.createDiagnosticCollection('Reelcase');
+  const diagEntryNames = new Map(); // "absPath:line" -> entry name
+  context.subscriptions.push(diagCollection);
+
+  const clearDiagnostics = () => {
+    diagCollection.clear();
+    diagEntryNames.clear();
+  };
+
+  const setDiagnosticsFromRun = (runEntryInfo) => {
+    clearDiagnostics();
+    const byUri = new Map(); // Uri -> diagnostics[]
+    for (const info of runEntryInfo) {
+      if (!info.path || info.status === 'pass') continue;
+      const line = info.line || 1;
+      const diag = new vscode.Diagnostic(
+        new vscode.Range(line - 1, 0, line - 1, 200),
+        `Case「${info.name}」回放失败：${info.detail || info.status}`,
+        vscode.DiagnosticSeverity.Error,
+      );
+      diag.source = 'Reelcase';
+      diag.code = info.name;
+      diagEntryNames.set(`${info.path}:${line}`, info.name);
+      const uri = vscode.Uri.file(info.path);
+      if (!byUri.has(uri)) byUri.set(uri, []);
+      byUri.get(uri).push(diag);
+    }
+    for (const [uri, diags] of byUri) diagCollection.set(uri, diags);
+  };
+
+  context.subscriptions.push(
+    vscode.languages.registerCodeActionsProvider(
+      { language: 'python' },
+      {
+        provideCodeActions(document, range, codeActionContext) {
+          const actions = [];
+          for (const diag of codeActionContext.diagnostics || []) {
+            if (diag.source !== 'Reelcase' || !diag.code) continue;
+            const name = String(diag.code);
+            const mk = (title, command, arg) => {
+              const action = new vscode.CodeAction(title, vscode.CodeActionKind.QuickFix);
+              action.command = { command, title, arguments: [arg] };
+              return action;
+            };
+            actions.push(mk(`Reelcase: 采纳实际输出 (Re-bless)「${name}」`, 'blackbox.blessCase', { name }));
+            actions.push(mk(`Reelcase: AI 修桩「${name}」`, 'blackbox.healStub', { name }));
+            actions.push(mk(`Reelcase: AI 编辑 Case「${name}」`, 'blackbox.editCase', { name }));
+            actions.push(mk('Reelcase: AI 分诊全部失败项', 'blackbox.triageFailures', undefined));
+          }
+          return actions;
+        },
+      },
+      { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] },
+    ),
+  );
+
+  // ---------------------------------------------------- snapshot diff (v0.13.0)
+  // 快照基线 vs 实际输出用 vscode.diff 原生左右分栏打开；两侧内容走虚拟文档。
+  const snapshotDiffs = new Map(); // virtual path -> text
+  const snapshotProvider = vscode.workspace.registerTextDocumentContentProvider(
+    'reelcase-snapshot',
+    { provideTextDocumentContent: (uri) => snapshotDiffs.get(uri.path) || '' },
+  );
+  context.subscriptions.push(snapshotProvider);
+
   const refreshAll = async () => {
     void vscode.commands.executeCommand(
       'setContext', 'blackbox.hasManifest', Boolean(root && fs.existsSync(manifestPath)),
@@ -913,6 +981,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         output.appendLine('No runnable entries (unregistered / SHA256 mismatch / missing file).');
       } else {
         runnable.forEach((item) => run.started(item));
+        clearDiagnostics();
         outcome = await runEntries(wholeManifest ? undefined : runnable, request, token);
         const runEntryInfo = [];
         outcome.results.forEach((result, index) => {
@@ -953,6 +1022,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         for (const info of runEntryInfo) {
           if (info.status && info.status !== 'pass') lastFailures.push(info);
         }
+        // v0.13.0：失败断言注册为 Problems 诊断（红波浪线 + 面板汇总 + 灯泡 Quick Fix）
+        setDiagnosticsFromRun(runEntryInfo);
         for (const result of outcome.results) {
           if (result.runDir) runEntriesByDir.set(result.runDir, runEntryInfo);
         }
@@ -1250,6 +1321,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       let entry;
       if (node && entryData.has(node)) {
         entry = entryData.get(node);
+      } else if (node && typeof node.name === 'string') {
+        entry = node; // v0.13.0：CodeAction 灯泡直接带 {name} 载荷
       } else {
         const entries = (lastStatus && lastStatus.entries) || [];
         if (!entries.length) {
@@ -1366,6 +1439,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       let entry;
       if (node && entryData.has(node)) {
         entry = entryData.get(node);
+      } else if (node && typeof node.name === 'string') {
+        entry = node; // v0.13.0：CodeAction 灯泡直接带 {name} 载荷
       } else {
         const entries = (lastStatus && lastStatus.entries) || [];
         if (!entries.length) {
@@ -1414,6 +1489,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       let entry;
       if (node && entryData.has(node)) {
         entry = entryData.get(node);
+      } else if (node && typeof node.name === 'string') {
+        entry = node; // v0.13.0：CodeAction 灯泡直接带 {name} 载荷
       } else {
         const entries = (lastStatus && lastStatus.entries) || [];
         if (!entries.length) {
@@ -1470,6 +1547,65 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         output.appendLine(`[ERROR] ${message}`);
         output.show(true);
         void vscode.window.showErrorMessage(`AI 编辑 Case 失败：${message}`);
+      }
+    }),
+
+    // v0.13.0：快照基线 vs 实际输出——原生 vscode.diff 左右分栏对比。
+    vscode.commands.registerCommand('blackbox.showSnapshotDiff', async (node) => {
+      const base = requireRoot();
+      if (!base) return;
+      let entry;
+      if (node && entryData.has(node)) {
+        entry = entryData.get(node);
+      } else if (node && typeof node.name === 'string') {
+        entry = node;
+      } else {
+        const entries = (lastStatus && lastStatus.entries) || [];
+        if (!entries.length) {
+          void vscode.window.showWarningMessage('The manifest has no entries.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          entries.map((e) => ({
+            label: e.name || `entry_${e.index + 1}`,
+            description: [e.kind, e.path].filter(Boolean).join(' · '),
+            entry: e,
+          })),
+          { placeHolder: '选择要对比快照的 Case（需要 expect.snapshot 断言）' },
+        );
+        if (!picked) return;
+        entry = picked.entry;
+      }
+      output.show(true);
+      output.appendLine(`快照对比 → ${entry.name}`);
+      try {
+        const result = await bbCall('blackbox_snapshot_preview', { manifest: manifestPath, name: entry.name });
+        if (result.exception) {
+          void vscode.window.showWarningMessage(
+            `Reelcase：Case「${result.name}」回放异常（${result.exception}），没有实际输出可对比。`);
+          return;
+        }
+        if (result.matches) {
+          void vscode.window.showInformationMessage(
+            `Reelcase：Case「${result.name}」实际输出与快照基线一致，无需对比。`);
+          return;
+        }
+        const stamp = result.baseline_text ? '基线' : '基线（缺失）';
+        snapshotDiffs.set(`/baseline/${entry.name}.snapshot.json`, result.baseline_text || '(基线缺失，首跑尚未建立)');
+        snapshotDiffs.set(`/actual/${entry.name}.snapshot.json`, result.actual_text || '(无实际输出)');
+        await vscode.commands.executeCommand(
+          'vscode.diff',
+          vscode.Uri.parse(`reelcase-snapshot:/baseline/${entry.name}.snapshot.json`),
+          vscode.Uri.parse(`reelcase-snapshot:/actual/${entry.name}.snapshot.json`),
+          `${stamp} ← 实际输出 · ${entry.name}`,
+          { preview: true },
+        );
+        output.appendLine(`  已在 diff 编辑器打开：${result.baseline_path}`);
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`快照对比失败：${message}`);
       }
     }),
 

@@ -44,9 +44,18 @@ class Selection {
 class MarkdownString {
   constructor(value) { this.value = value; }
 }
+class Diagnostic {
+  constructor(range, message, severity) {
+    this.range = range; this.message = message; this.severity = severity;
+  }
+}
+class CodeAction {
+  constructor(title, kind) { this.title = title; this.kind = kind; }
+}
 const itemMap = new Map();
 const selectionListeners = [];
 const shownMessages = [];
+const diagnosticCollections = [];
 let runProfileHandler;
 let lastRunRequest;
 const itemsCollection = {
@@ -88,7 +97,12 @@ const vscodeMock = {
   Uri: {
     file: (fsPath) => ({ fsPath }),
     joinPath: (uri, ...parts) => ({ fsPath: path.join(uri.fsPath, ...parts) }),
+    parse: (value) => ({ value }),
   },
+  Diagnostic: Diagnostic,
+  DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+  CodeAction: CodeAction,
+  CodeActionKind: { QuickFix: { value: 'QuickFix' } },
   workspace: {
     workspaceFolders: [{ uri: { fsPath: EXT_ROOT } }],
     getConfiguration: () => ({
@@ -100,6 +114,7 @@ const vscodeMock = {
       onDidDelete: () => ({ dispose() {} }),
       dispose() {},
     }),
+    registerTextDocumentContentProvider: () => ({ dispose() {} }),
   },
   window: {
     createOutputChannel: (name) => ({
@@ -135,6 +150,11 @@ const vscodeMock = {
   tests: { createTestController: () => testController },
   languages: {
     registerCodeLensProvider: () => ({ dispose() {} }),
+    createDiagnosticCollection: (name) => {
+      diagnosticCollections.push(name);
+      return { name, clear() {}, set() {}, delete() {}, dispose() {} };
+    },
+    registerCodeActionsProvider: () => ({ dispose() {} }),
   },
 };
 
@@ -158,7 +178,7 @@ test('activate 注册全部命令并暴露 blackbox API', async () => {
     'blackbox.refresh', 'blackbox.generateWorkbench',
     'blackbox.runCoverage', 'blackbox.resyncCases',
     'blackbox.healStub', 'blackbox.driftAnalyze', 'blackbox.triageFailures',
-    'blackbox.blessCase', 'blackbox.editCase',
+    'blackbox.blessCase', 'blackbox.editCase', 'blackbox.showSnapshotDiff',
   ]) {
     assert(registered.has(id), `命令未注册：${id}`);
   }

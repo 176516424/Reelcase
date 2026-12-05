@@ -2027,6 +2027,51 @@ def cmd_blackbox_edit_case(req: dict) -> dict:
     }
 
 
+def cmd_blackbox_snapshot_preview(req: dict) -> dict:
+    """原生 diff 视图数据源（v0.13.0）：回放单条 Case，返回清洗后的实际输出
+    文本与快照基线文本，供 UI 用 vscode.diff 左右分栏对比。不落盘、不改基线。
+    """
+    _, harness, workbench = _bb_context(req)
+    manifest = _resolve_manifest(req)
+    name = str(req.get("name") or "")
+    if not name:
+        raise ValueError("缺少 name（要对比的 Case 名）")
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    resolved = workbench.validate_manifest(
+        json.loads(json.dumps(raw, ensure_ascii=False)))
+    entry = next(
+        (e for e in resolved.get("entries") or [] if e.get("name") == name), None)
+    if entry is None:
+        raise ValueError(f"清单中没有 Case「{name}」")
+    if not (entry.get("expect") or {}).get("snapshot"):
+        raise ValueError(f"Case「{name}」没有快照断言（expect.snapshot），无基线可对比")
+    from reelcase.blackbox import assertions  # noqa: PLC0415
+
+    result = _replay_wb_entry(workbench, harness, resolved, entry)
+    report = result.get("report") or {}
+    exc_info = report.get("exception") or {}
+    options = resolved.get("options") or {}
+    snapshots_dir = Path(options.get("snapshots_dir", "snapshots"))
+    if not snapshots_dir.is_absolute():
+        snapshots_dir = Path(blackbox_paths.ROOT) / snapshots_dir
+    baseline_path = snapshots_dir / f"{harness._safe_name(name)}.snapshot.json"
+    baseline_text = (
+        baseline_path.read_text(encoding="utf-8")
+        if baseline_path.is_file() else "")
+    scrubbed = assertions.apply_scrubbers(
+        report.get("return_value"),
+        assertions.resolve_scrubbers(entry.get("scrubbers") or [])[0])
+    actual_text = assertions._pretty_text(scrubbed)
+    return {
+        "name": name,
+        "baseline_path": str(baseline_path),
+        "baseline_text": baseline_text,
+        "actual_text": actual_text,
+        "exception": exc_info.get("type"),
+        "matches": bool(baseline_text) and baseline_text.rstrip("\n") == actual_text,
+    }
+
+
 HANDLERS = {
     "ping": cmd_ping,
     "config_get": cmd_config_get,
@@ -2054,6 +2099,7 @@ HANDLERS = {
     "blackbox_triage_failures": cmd_blackbox_triage_failures,
     "blackbox_bless_case": cmd_blackbox_bless_case,
     "blackbox_edit_case": cmd_blackbox_edit_case,
+    "blackbox_snapshot_preview": cmd_blackbox_snapshot_preview,
     "blackbox_snapshot": cmd_blackbox_snapshot,
 }
 

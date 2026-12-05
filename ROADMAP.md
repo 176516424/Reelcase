@@ -124,6 +124,17 @@ remaining two require real time-arithmetic semantics in the stub (by design).
 真实 GLB 项目验证：12/14 通过（含五个类方法）；其余两条需在替身中补真实时间
 算术语义（设计如此）。
 
+## v0.13.0 — Shipped ✅ (2026-12-05)
+
+**Status: shipped (Problems diagnostics, lightbulb quick fixes, native snapshot diff).**
+**状态：已发布（Problems 诊断、灯泡 Quick Fix、原生快照 diff）。**
+
+| # | Item / 条目 | Detail / 说明 |
+|---|---|---|
+| 1 | Problems diagnostics / 诊断面板 ✅ | Failed assertions registered as standard error diagnostics on the source line (red squiggle + Problems list + F8); reset from the latest replay each run. / 失败断言注册为标准诊断（红波浪线 + Problems 汇总 + F8 跳转），每次回放后重设。 |
+| 2 | Lightbulb quick fixes / 灯泡 Quick Fix ✅ | CodeActionProvider offers Re-bless / AI heal stub / AI edit / AI triage directly on a failure line, carrying the entry name. / 诊断行灯泡一键触发 v0.11/v0.12 的修复命令，直接携带 Case 名。 |
+| 3 | Native snapshot diff / 原生快照对比 ✅ | `blackbox_snapshot_preview` returns baseline & scrubbed actual text read-only; UI opens a native `vscode.diff` via virtual documents. / 只读回放提取基线与实际文本，原生左右分栏 diff 打开。 |
+
 ## v0.12.0 — Shipped ✅ (2026-12-05)
 
 **Status: shipped (Re-bless, natural-language case editing).**

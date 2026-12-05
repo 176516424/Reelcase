@@ -3,6 +3,18 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.13.0] - 2026-12-05
+
+Theme: native VS Code experience — replay failures become first-class editor citizens instead of output-panel text.
+
+### Added
+- Problems-panel diagnostics (`DiagnosticCollection 'Reelcase'`): every failed assertion in a replay is registered as a standard error diagnostic on the target source line (red squiggle, Problems list aggregation, F8 navigation). Cleared before each run and re-set from the results, so diagnostics always reflect the last replay. / 回放失败断言注册为标准诊断：红波浪线、Problems 面板汇总、F8 跳转；每次回放前清空重设，始终反映最近一次结果。
+- Lightbulb Quick Fixes (`CodeActionProvider`): cursor on a failure line offers one-click actions — Re-bless / AI heal stub / AI edit case / AI triage all — reusing the v0.11/v0.12 commands; the actions carry the entry name directly (no picker round-trip). / 诊断行灯泡一键动作，直接携带 Case 名，不再弹选择器。
+- Native snapshot diff (`blackbox_snapshot_preview` + `Blackbox: Show Snapshot Diff`): replays a case read-only, extracts the scrubbed actual output text and the baseline text, and opens them side-by-side in a `vscode.diff` editor via a virtual document provider (`reelcase-snapshot:` scheme). Guarded: no snapshot assertion → actionable error; replay exception or identical output → early message, no diff opened. / 快照基线 vs 实际输出原生左右分栏对比（只读、不改基线）；无快照断言/回放异常/输出一致时直接说明。
+
+### Tests
+- Python 59/59 (2 new: snapshot preview baseline-vs-actual read-only, snapshot-expect requirement + HANDLERS), Node 25/25 (vscode mock extended with Diagnostic/CodeAction/content-provider stubs).
+
 ## [0.12.0] - 2026-12-05
 
 Theme: case-maintenance closed loop — after AI triage tells you *why* a case failed, the AI can now also fix the case itself.
