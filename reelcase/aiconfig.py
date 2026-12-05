@@ -10,14 +10,102 @@ WebChatBridge 本地桥接等）。零第三方依赖，纯标准库 urllib。
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
 import re
+import socket
+import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
+
+
+class AIError(RuntimeError):
+    """AI 链路统一异常（超时 / HTTP / 连接 / 解析失败都归一到这里）。"""
+
+
+# 请求总期限兜底常量；实际默认取 profile.timeout（120s）
+CHAT_TOTAL_DEADLINE = 120
+# 服务端"模型不存在/404/invalid model"错误关键字，用于触发回退主 model
+_MODEL_ERROR_HINTS = ("404", "invalid model", "model not found",
+                      "does not exist", "unknown model", "model does not")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """同目录临时文件 + fsync + os.replace 原子写；失败时清理临时文件。
+
+    用 0600 创建临时文件，避免 write_text 与 chmod 之间的权限窗口。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _harden_config_acl(path: Path) -> None:
+    """收紧配置文件权限：POSIX chmod 0600；Windows icacls 去继承并仅授当前用户。
+
+    任何失败只记 warning，不抛异常；但绝不留空实现静默跳过。
+    """
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError as e:
+            print(f"警告：无法收紧配置文件权限（{path}）：{e}", file=sys.stderr)
+        return
+
+    user = ""
+    try:
+        user = getpass.getuser()
+    except Exception:
+        pass
+    user = user or os.environ.get("USERNAME") or os.environ.get("USER") or ""
+
+    cmd = ["icacls", str(path), "/inheritance:r"]
+    if user:
+        cmd += ["/grant:r", f"{user}:(F)"]
+    else:
+        # 无法可靠获取用户时，至少去掉继承，绝不静默跳过
+        print(f"警告：无法确定当前用户，仅移除 {path} 的 ACL 继承，请手动确认权限。",
+              file=sys.stderr)
+    try:
+        # 不使用 text=True：icacls 在中文 Windows 输出 GBK，强制 UTF-8 解码会抛异常
+        done = subprocess.run(cmd, shell=False, capture_output=True, timeout=15)
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout).decode("utf-8", "replace").strip()[:200]
+            print(f"警告：icacls 收紧配置权限失败（{path}）：{detail}", file=sys.stderr)
+        else:
+            # Windows 的 os.chmod/stat mode 位不反映 NTFS ACL，显式记录该平台限制
+            try:
+                bits = os.stat(path).st_mode & 0o777
+                if bits & 0o077:
+                    print(f"警告：{path} 的 mode 位为 {bits:o}（Windows 不反映 NTFS ACL）；"
+                          "已用 icacls 收紧，实际权限请以 icacls 查询为准。",
+                          file=sys.stderr)
+            except OSError:
+                pass
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"警告：icacls 收紧配置权限失败（{path}）：{e}", file=sys.stderr)
+
 
 # ---------- 配置路径 ----------
 
@@ -120,37 +208,49 @@ class AIProfile:
 class AIConfig:
     active: str = ""
     profiles: dict[str, AIProfile] = field(default_factory=dict)
+    # 载入坏文件且无可用 .bak 时的标记，供 UI 显示；非 force 时禁止 save 覆盖
+    load_error: str = ""
 
     # ---------- 持久化 ----------
-    def save(self, path: Path | None = None) -> Path:
+    def save(self, path: Path | None = None, *, force: bool = False) -> Path:
         path = path or config_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if self.load_error and not force:
+            raise AIError(
+                f"配置文件 {path} 载入时出错（{self.load_error}）；"
+                "为避免静默丢失配置，拒绝覆盖坏文件，确认后请使用 force=True。"
+            )
         data = {
             "active": self.active,
             "profiles": {k: asdict(v) for k, v in self.profiles.items()},
         }
-        # 用 0600 创建，避免 write_text 再 chmod 之间的权限窗口。
-        # Windows 上 os.open 的 mode 只影响 CRT 标志，ACL 由 icacls 管理，
-        # 标准库无法可靠收紧；这里不额外调用外部命令，记录限制即可。
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(data, ensure_ascii=False, indent=2))
-        if os.name != "nt":
+        try:
+            payload = json.dumps(data, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError) as e:
+            raise AIError(f"配置序列化失败，未写入任何文件：{e}") from e
+
+        # 替换前把旧配置备份为 .bak（原子）；只备份合法内容，避免坏文件覆盖好的 .bak
+        if path.exists():
             try:
-                os.chmod(path, 0o600)  # 含 key，收紧权限（POSIX）
+                old_text = path.read_text(encoding="utf-8")
             except OSError:
-                pass
+                old_text = ""
+            if old_text:
+                try:
+                    json.loads(old_text)
+                except json.JSONDecodeError:
+                    pass  # 坏文件不备份，保留已有 .bak
+                else:
+                    try:
+                        _atomic_write_text(Path(str(path) + ".bak"), old_text)
+                    except OSError as e:
+                        print(f"警告：备份旧配置失败（{path}.bak）：{e}", file=sys.stderr)
+
+        _atomic_write_text(path, payload)
+        _harden_config_acl(path)
         return path
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "AIConfig":
-        path = path or config_file()
-        if not path.exists():
-            return cls()
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return cls()
+    def _from_data(cls, data: dict) -> "AIConfig":
         if not isinstance(data, dict):
             print("警告：AI 配置文件根节点不是 object，已忽略。", file=sys.stderr)
             return cls()
@@ -171,6 +271,46 @@ class AIConfig:
                 print(f"警告：配置档 {k!r} 字段非法（{exc}），已跳过。", file=sys.stderr)
         active = data.get("active", "")
         return cls(active=active if isinstance(active, str) else "", profiles=profiles)
+
+    @classmethod
+    def _recover(cls, path: Path, reason: str) -> "AIConfig":
+        """坏文件恢复：优先 .bak；否则返回带 load_error 标记的空配置。"""
+        bak = Path(str(path) + ".bak")
+        if bak.exists():
+            try:
+                bak_text = bak.read_text(encoding="utf-8")
+            except OSError:
+                bak_text = ""
+            if bak_text:
+                try:
+                    bak_data = json.loads(bak_text)
+                except json.JSONDecodeError:
+                    bak_data = None
+                if isinstance(bak_data, dict):
+                    print(f"警告：配置文件 {path} 损坏（{reason}），已从 {bak} 恢复。",
+                          file=sys.stderr)
+                    return cls._from_data(bak_data)
+        msg = (f"配置文件 {path} 损坏（{reason}），且 .bak 不可用；"
+               "未加载任何配置，已阻止静默覆盖。")
+        print(f"警告：{msg}", file=sys.stderr)
+        cfg = cls()
+        cfg.load_error = msg
+        return cfg
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "AIConfig":
+        path = path or config_file()
+        if not path.exists():
+            return cls()
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError as e:
+            return cls._recover(path, f"读取失败：{e}")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as e:
+            return cls._recover(path, f"JSON 解析失败：{e}")
+        return cls._from_data(data)
 
     # ---------- 管理 ----------
     def add(self, name: str, preset: str = "custom", **overrides) -> AIProfile:
@@ -231,50 +371,124 @@ class AIConfig:
 
 # ---------- OpenAI 兼容 API 调用 ----------
 
-class AIError(RuntimeError):
-    pass
+def _is_model_error(exc: BaseException) -> bool:
+    """判断是否为服务端"模型不存在/404/invalid model"类错误。"""
+    msg = str(exc).lower()
+    return any(hint in msg for hint in _MODEL_ERROR_HINTS)
 
 
 def chat(profile: AIProfile, messages: list[dict], *, stage: str = "generator",
          temperature: float | None = None, max_tokens: int | None = None,
-         response_format: dict | None = None) -> str:
+         response_format: dict | None = None,
+         fallback_model: str | None = None) -> str:
     """调用 OpenAI 兼容 /chat/completions，返回 assistant 文本。
 
     response_format={"type":"json_object"} 时要求服务端返回 JSON
     （不支持的服务端会忽略，调用方需自行容错解析）。
+
+    [S-AI-1] urlopen 的 timeout 只作用于单次 socket read；慢速滴流端点会让
+    resp.read() 永久 pending。这里叠加独立线程计时看门狗作为总期限，到期强制
+    关闭 response，并把原生 TimeoutError/socket.timeout 归一为 AIError。
+    [S-AI-6] 分层模型名错误（404/invalid model）时回退一次主 model。
     """
+    model = profile.model_for(stage)
+    if fallback_model is None and model != profile.model:
+        fallback_model = profile.model
+    total = float(profile.timeout or CHAT_TOTAL_DEADLINE)
     url = profile.base_url.rstrip("/") + "/chat/completions"
-    body: dict = {
-        "model": profile.model_for(stage),
-        "messages": messages,
-        "temperature": profile.temperature if temperature is None else temperature,
-        "max_tokens": profile.max_tokens if max_tokens is None else max_tokens,
-    }
-    if response_format:
-        body["response_format"] = response_format
-    if profile.extra_body:
-        body.update(profile.extra_body)
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {profile.api_key}",
     }
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=profile.timeout) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "ignore")[:400]
-        raise AIError(f"HTTP {e.code}: {detail}") from e
-    except urllib.error.URLError as e:
-        raise AIError(f"连接失败：{e.reason}（检查 base_url 与网络）") from e
-    except json.JSONDecodeError as e:
-        raise AIError(f"返回非 JSON：{e}") from e
+
+    def _body(use_model: str) -> bytes:
+        payload: dict = {
+            "model": use_model,
+            "messages": messages,
+            "temperature": profile.temperature if temperature is None else temperature,
+            "max_tokens": profile.max_tokens if max_tokens is None else max_tokens,
+        }
+        if response_format:
+            payload["response_format"] = response_format
+        if profile.extra_body:
+            payload.update(profile.extra_body)
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def _request(use_model: str) -> str:
+        req = urllib.request.Request(url, data=_body(use_model),
+                                     headers=headers, method="POST")
+        state: dict = {"resp": None, "timed_out": False}
+
+        def _expire():
+            state["timed_out"] = True
+            resp = state["resp"]
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+        timer = threading.Timer(total, _expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            with urllib.request.urlopen(req, timeout=profile.timeout) as resp:
+                state["resp"] = resp
+                deadline_at = time.monotonic() + total
+                chunks: list[bytes] = []
+                while True:
+                    if state["timed_out"] or time.monotonic() >= deadline_at:
+                        raise AIError(f"请求 timeout：总期限 {total:g}s 内未收到完整响应（慢速滴流）")
+                    # read1 只取当前可读字节，避免 read(n) 在滴流下等到凑满 n 字节
+                    chunk = resp.read1(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                if state["timed_out"]:
+                    raise AIError(f"请求 timeout：总期限 {total:g}s 内响应读取被中断")
+                result = json.loads(b"".join(chunks).decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "ignore")[:400]
+            raise AIError(f"HTTP {e.code}: {detail}") from e
+        except urllib.error.URLError as e:
+            raise AIError(f"连接失败：{e.reason}（检查 base_url 与网络）") from e
+        except AIError:
+            raise
+        except (TimeoutError, socket.timeout) as e:
+            # 原生 TimeoutError / socket.timeout 不是 URLError 子类，需显式归一
+            raise AIError(f"请求 timeout（总期限 {total:g}s）：{e}") from e
+        except json.JSONDecodeError as e:
+            if state["timed_out"]:
+                raise AIError(f"请求 timeout：总期限 {total:g}s 内响应未完成即结束") from e
+            raise AIError(f"返回非 JSON：{e}") from e
+        except OSError as e:
+            if state["timed_out"]:
+                raise AIError(f"请求 timeout（总期限 {total:g}s）：响应读取被中断") from e
+            raise AIError(f"连接失败：{e}") from e
+        except Exception as e:
+            if state["timed_out"]:
+                raise AIError(f"请求 timeout（总期限 {total:g}s）：响应读取被中断（{e}）") from e
+            raise AIError(f"AI 请求异常：{e}") from e
+        finally:
+            timer.cancel()
+
+        try:
+            return result["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError) as e:
+            raise AIError(f"返回结构异常：{str(result)[:300]}") from e
 
     try:
-        return result["choices"][0]["message"]["content"] or ""
-    except (KeyError, IndexError, TypeError) as e:
-        raise AIError(f"返回结构异常：{str(result)[:300]}") from e
+        return _request(model)
+    except AIError as exc:
+        if fallback_model and fallback_model != model and _is_model_error(exc):
+            try:
+                return _request(fallback_model)
+            except AIError as exc2:
+                raise AIError(
+                    f"{exc2}（分层模型 {model} 返回 404/invalid model，"
+                    f"已回退主 model {fallback_model} 仍失败）"
+                ) from exc2
+        raise
 
 
 def strip_code_fence(text: str) -> str:
@@ -321,7 +535,14 @@ def test_connection(profile: AIProfile) -> tuple[bool, str]:
 
 def cli(args: list[str]) -> int:
     cfg = AIConfig.load()
+    force = "--force" in args
+    args = [a for a in args if a != "--force"]
     cmd = args[0] if args else "show"
+
+    # 坏文件载入后禁止静默覆盖：写操作必须显式 --force
+    if cfg.load_error and cmd in ("add", "use", "remove"):
+        print(f"错误：{cfg.load_error} 请在确认后加 --force 重试。", file=sys.stderr)
+        return 2
 
     def need(name: str) -> str:
         if name not in cfg.profiles:
@@ -354,7 +575,7 @@ def cli(args: list[str]) -> int:
             opts["api_key"] = opts.pop("key")
         p = cfg.add(name, preset, **opts)
         p.note = opts.get("note", PRESETS.get(preset, {}).get("note", ""))
-        path = cfg.save()
+        path = cfg.save(force=force)
         print(f"已添加配置档「{name}」→ {path}")
         print(cfg.describe())
         return 0
@@ -364,7 +585,7 @@ def cli(args: list[str]) -> int:
             print("用法：reelcase ai use <名称>", file=sys.stderr)
             return 2
         p = cfg.use(need(args[1]))
-        cfg.save()
+        cfg.save(force=force)
         print(f"已切换当前 AI：{p.name}（{p.model}）")
         return 0
 
@@ -376,7 +597,7 @@ def cli(args: list[str]) -> int:
         del cfg.profiles[name]
         if cfg.active == name:
             cfg.active = next(iter(cfg.profiles), "")
-        cfg.save()
+        cfg.save(force=force)
         print(f"已删除配置档：{name}")
         return 0
 
