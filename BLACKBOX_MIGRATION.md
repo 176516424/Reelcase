@@ -52,7 +52,7 @@
 ## 五、验证
 
 ```bash
-cd G:/code/Zero Touch/reelcase-vscode
+cd /path/to/Reelcase
 python -m reelcase.blackbox.verify_compat      # 11/11
 python -m unittest test.test_blackbox_core      # 核心回归
 node --test test/blackbox-ui.test.js            # UI 纯 Node 单测

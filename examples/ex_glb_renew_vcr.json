@@ -4,7 +4,7 @@
   "description": "GLB cert renew 主链 + VCR.py 回放：POST /replace 由 cassette 提供 RESULT=updated",
   "_comment": "用 factory 注入 VCR 版替身；_run_script_group 真实发 HTTP 请求但被 VCR cassette 离线回放",
   "target": {
-    "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/agent/main.py",
+    "path": "GLB_PROJECT_ROOT/agent/main.py",
     "kind": "ast_function",
     "symbol": "renew_cert"
   },

@@ -111,8 +111,12 @@ def check_workbench_status():
     payload = json.loads(buf.getvalue().splitlines()[0])
     assert payload["schema_version"] == "refs-status-v1"
     assert payload["manifest_ok"] is True
-    assert payload["entries"]
-    return f"refs-status 只读契约通过（{len(payload['entries'])} 个入口）"
+    expected_local_entries = ["smoke_ast", "direct_symbol"]
+    actual_entries = [entry["name"] for entry in payload["entries"]]
+    assert actual_entries == expected_local_entries, actual_entries
+    assert all(entry["runnable"] for entry in payload["entries"])
+    assert payload["refs"] == []
+    return "refs-status 只读契约通过（默认工作台的两个本地入口均可运行且无外部引用）"
 
 
 def check_quickrun():

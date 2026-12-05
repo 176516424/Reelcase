@@ -1,0 +1,277 @@
+{
+  "schema_version": "workbench-v1",
+  "name": "glb-project-blackbox-template",
+  "_comment": "GLB 项目专用入口模板，refs.json 初始为空。先将 GLB_PROJECT_ROOT 替换为本机项目的实际绝对路径，再对两个源码文件分别使用 Register Reference（python3 -m reelcase.blackbox.workbench register-ref <绝对路径>）重新登记 SHA256；之后运行本模板。包含 examples/upgrader_exec_fakes.py 的入口还要求启动 VS Code 前设置 REELCASE_UPGRADER_PATH 指向同一个 upgrader.py 文件。不要把占位路径或旧 SHA 当作有效登记。",
+  "refs": "refs.json",
+  "entries": [
+    {
+      "name": "glb_master_clip_output",
+      "path": "GLB_PROJECT_ROOT/agent/main.py",
+      "kind": "ast_function",
+      "symbol": "_clip_output",
+      "inputs": {
+        "text": "RUN-LOG: renewal script finished with RESULT=updated",
+        "limit": 20
+      },
+      "expect": {
+        "return": {
+          "equals": "RUN-LOG: renewal scr...<truncated>"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_master_redact_secret_paths",
+      "path": "GLB_PROJECT_ROOT/agent/main.py",
+      "kind": "ast_function",
+      "symbol": "_redact_secret_paths",
+      "deps": {
+        "__glb_renew_master_re__": {
+          "kind": "factory",
+          "module": "examples/glbrenew_master_fakes.py",
+          "factory": "make_re_globals",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "text": "uploading gs://fixture-bucket/certs/api.example.com.crt done",
+        "secret_paths": [
+          "gs://fixture-bucket/certs/api.example.com.crt"
+        ]
+      },
+      "expect": {
+        "return": {
+          "equals": "uploading <redacted-path> done"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_upgrader_vpc_short_name",
+      "path": "GLB_PROJECT_ROOT/version-upgrader-service/src/upgrader.py",
+      "kind": "ast_function",
+      "symbol": "normalize_vpc_connector",
+      "inputs": {
+        "connector": "my-connector",
+        "target_project": "proj-fixture",
+        "target_region": "asia-east1"
+      },
+      "expect": {
+        "return": {
+          "equals": "projects/proj-fixture/locations/asia-east1/connectors/my-connector"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_upgrader_vpc_full_path",
+      "path": "GLB_PROJECT_ROOT/version-upgrader-service/src/upgrader.py",
+      "kind": "ast_function",
+      "symbol": "normalize_vpc_connector",
+      "deps": {
+        "__glb_renew_master_re__": {
+          "kind": "factory",
+          "module": "examples/glbrenew_master_fakes.py",
+          "factory": "make_re_globals",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "connector": "projects/proj-fixture/locations/asia-east1/connectors/my-connector",
+        "target_project": "proj-fixture",
+        "target_region": "asia-east1"
+      },
+      "expect": {
+        "return": {
+          "equals": "projects/proj-fixture/locations/asia-east1/connectors/my-connector"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_upgrader_exec_conflict",
+      "path": "GLB_PROJECT_ROOT/version-upgrader-service/src/upgrader.py",
+      "kind": "import_call",
+      "symbol": "_exec_entry",
+      "deps": {
+        "__glb_upgrader_exec_fakes__": {
+          "kind": "factory",
+          "module": "examples/upgrader_exec_fakes.py",
+          "factory": "make_conflict",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "release": {
+          "$dep": "release_spec"
+        },
+        "execution_id": "exec-blackbox-conflict"
+      },
+      "expect": {
+        "raises": "QuarantineError",
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_upgrader_exec_stale",
+      "path": "GLB_PROJECT_ROOT/version-upgrader-service/src/upgrader.py",
+      "kind": "import_call",
+      "symbol": "_exec_entry",
+      "deps": {
+        "__glb_upgrader_exec_fakes__": {
+          "kind": "factory",
+          "module": "examples/upgrader_exec_fakes.py",
+          "factory": "make_stale",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "release": {
+          "$dep": "release_spec"
+        },
+        "execution_id": "exec-blackbox-stale"
+      },
+      "expect": {
+        "return": {
+          "equals": {
+            "status": "SKIPPED_STALE_SEQUENCE",
+            "release_sequence": 7,
+            "highest_accepted_sequence": 9,
+            "last_sequence": 9
+          }
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_upgrader_exec_sa_mismatch",
+      "path": "GLB_PROJECT_ROOT/version-upgrader-service/src/upgrader.py",
+      "kind": "import_call",
+      "symbol": "_exec_entry",
+      "deps": {
+        "__glb_upgrader_exec_fakes__": {
+          "kind": "factory",
+          "module": "examples/upgrader_exec_fakes.py",
+          "factory": "make_sa_mismatch",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "release": {
+          "$dep": "release_spec"
+        },
+        "execution_id": "exec-blackbox-sa"
+      },
+      "expect": {
+        "return": {
+          "equals": {
+            "status": "SKIPPED_TARGET_MISMATCH",
+            "target_runtime_sa": "agent-sa@proj-fixture.iam",
+            "actual_runtime_sa": "other-sa@proj-fixture.iam"
+          }
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_upgrader_exec_already_serving",
+      "path": "GLB_PROJECT_ROOT/version-upgrader-service/src/upgrader.py",
+      "kind": "import_call",
+      "symbol": "_exec_entry",
+      "deps": {
+        "__glb_upgrader_exec_fakes__": {
+          "kind": "factory",
+          "module": "examples/upgrader_exec_fakes.py",
+          "factory": "make_already_serving",
+          "args": {}
+        }
+      },
+      "inputs": {
+        "release": {
+          "$dep": "release_spec"
+        },
+        "execution_id": "exec-blackbox-serving"
+      },
+      "expect": {
+        "return": {
+          "equals": {
+            "status": "SKIPPED_ALREADY_SERVING",
+            "revision": "rev-serving-100",
+            "image": "us-docker.pkg.dev/proj-fixture/repo/agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_master_renew_main_chain",
+      "path": "GLB_PROJECT_ROOT/agent/main.py",
+      "kind": "ast_function",
+      "symbol": "renew_cert",
+      "inputs": {},
+      "deps": {
+        "__glb_renew_fakes__": {
+          "kind": "factory",
+          "module": "examples/glbrenew_fakes.py",
+          "factory": "make_happy",
+          "args": {
+            "cert_table": {
+              "proxy-sh": {
+                "api.example.com": {
+                  "cert": "gs://fixture-bucket/certs/api.example.com.crt",
+                  "key": "gs://fixture-bucket/certs/api.example.com.key",
+                  "allow_san_removal": true
+                }
+              }
+            },
+            "script_results": {
+              "api.example.com": "updated"
+            }
+          }
+        }
+      },
+      "expect": {
+        "return": {
+          "contains": "updated"
+        },
+        "logs_any": [
+          "renew_sslcert.sh",
+          "RESULT=updated",
+          "certificate renewal completed"
+        ],
+        "logs_none": [
+          "Traceback"
+        ],
+        "deps_called": {
+          "_run_script_group": {
+            "min": 1,
+            "max": 1,
+            "args_contain": [
+              "proxy-sh"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "options": {
+    "timeout": 30,
+    "allow_sha256_mismatch": false
+  }
+}

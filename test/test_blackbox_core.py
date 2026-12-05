@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -52,7 +53,6 @@ class BlackboxCoreTest(unittest.TestCase):
         import bridge
         from reelcase import aiconfig
 
-        original_chat = aiconfig.chat
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "calc.py"
             source.write_text(
@@ -60,20 +60,79 @@ class BlackboxCoreTest(unittest.TestCase):
                 + "    return a + b" + chr(10),
                 encoding="utf-8",
             )
-            aiconfig.chat = lambda *a, **k: json.dumps({"cases": [{
+            profile = aiconfig.AIProfile(
+                name="test", base_url="http://stub.invalid", model="stub-model"
+            )
+            cfg = mock.Mock()
+            cfg.active_profile.return_value = profile
+            chat_reply = json.dumps({"cases": [{
                 "name": "smoke_add", "file": "calc.py", "symbol": "add",
                 "inputs": {"a": 2, "b": 3},
                 "expect": {"logs_none": ["Traceback"]},
             }]})
-            try:
+            with mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg), \
+                    mock.patch.object(aiconfig, "chat", return_value=chat_reply):
                 result = bridge.cmd_blackbox_generate_workbench({"root": tmp})
-            finally:
-                aiconfig.chat = original_chat
             self.assertEqual(result["entries"], ["smoke_add"])
             data = json.loads(Path(result["manifest"]).read_text(encoding="utf-8"))
             self.assertEqual(data["entries"][0]["inputs"], {"a": 2, "b": 3})
             self.assertEqual(data["entries"][0]["input_order"], ["a", "b"])
             self.assertTrue((Path(tmp) / "framework_config.json").is_file())
+            cfg.active_profile.assert_called_once_with()
+
+    def test_ai_workbench_preview_does_not_require_profile(self):
+        """preview 可在没有 active AI profile 时完成候选扫描。"""
+        import bridge
+        from reelcase import aiconfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "calc.py"
+            source.write_text("def add(a: int, b: int) -> int:\n    return a + b\n",
+                              encoding="utf-8")
+            cfg = mock.Mock()
+            cfg.active_profile.return_value = None
+            with mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg):
+                result = bridge.cmd_blackbox_generate_workbench({"root": tmp, "preview": True})
+            self.assertTrue(result["preview"])
+            self.assertEqual([item["symbol"] for item in result["candidates"]], ["add"])
+            cfg.active_profile.assert_not_called()
+
+    def test_workbench_run_continues_after_entry_exception_and_summarizes(self):
+        """单入口运行异常应标记失败，并继续后续入口且打印完整汇总。"""
+        import json
+
+        entries = [
+            {"name": "first", "path": "dummy.py", "kind": "ast_function", "symbol": "target"},
+            {"name": "second", "path": "dummy.py", "kind": "ast_function", "symbol": "target"},
+        ]
+        manifest_data = {
+            "schema_version": workbench.SCHEMA_VERSION,
+            "name": "exception regression",
+            "refs": [],
+            "entries": entries,
+            "options": {},
+        }
+        passing_result = {
+            "passed": True,
+            "run_dir": "stub-run-dir",
+            "checks": [],
+            "report": {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "workbench.json"
+            manifest.write_text(json.dumps(manifest_data), encoding="utf-8")
+            with mock.patch.object(
+                    harness, "run_scenario",
+                    side_effect=[RuntimeError("simulated boom"), passing_result],
+            ) as run_scenario, contextlib.redirect_stdout(io.StringIO()) as captured:
+                rc = workbench.cmd_run(str(manifest))
+
+        output = captured.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertEqual(run_scenario.call_count, 2)
+        self.assertIn("[FAIL] first: RuntimeError: simulated boom", output)
+        self.assertIn("[PASS] second", output)
+        self.assertIn("汇总: 1/2 通过", output)
 
     def test_cli_all_with_every_scenario_skipped_fails(self):
         original = (cli._scenario_files, cli.is_private_scenario, cli.include_private)

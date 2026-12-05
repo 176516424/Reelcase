@@ -23,6 +23,7 @@ cassettes/*.rec
 # --- Reports / evidence ---
 *.log
 report.html
+test/fixtures/*_reelcase_test.py
 
 # --- OS ---
 Thumbs.db

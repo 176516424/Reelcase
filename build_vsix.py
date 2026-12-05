@@ -55,6 +55,7 @@ FILES = [
     "media/panel.html", "media/blackbox.svg", "media/blackbox-icon.png",
     "schemas/workbench.schema.json", "schemas/refs.schema.json",
     "framework_config.json", "workbench.json", "refs.json",
+    "workbench.glb-project.template.json",
     "templates/scenario_template.json", "templates/workbench_template.json",
 ]
 DATA_TREES = ("examples", "examples_external", "cassettes")

@@ -3,7 +3,7 @@
   "name": "ex_glb_renew_vcr_skip",
   "description": "GLB cert renew 主链 + VCR.py 回放：POST /replace 返回 RESULT=skipped_stale",
   "target": {
-    "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/agent/main.py",
+    "path": "GLB_PROJECT_ROOT/agent/main.py",
     "kind": "ast_function",
     "symbol": "renew_cert"
   },

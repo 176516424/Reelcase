@@ -430,11 +430,6 @@ def cmd_blackbox_generate_workbench(req: dict) -> dict:
     if not root.is_dir():
         raise ValueError(f"项目目录不存在：{root}")
 
-    cfg = aiconfig.AIConfig.load()
-    profile = cfg.active_profile()
-    if profile is None:
-        raise ValueError("尚未配置 AI 后端，请先在配置面板选择 Strata 等配置档")
-
     max_files = max(1, min(int(req.get("maxFiles", 40) or 40), 200))
     max_cases = max(1, min(int(req.get("maxCases", 12) or 12), 40))
     skip_dirs = {
@@ -516,6 +511,11 @@ def cmd_blackbox_generate_workbench(req: dict) -> dict:
             "candidates": candidates,
             "skipped": skipped,
         }
+
+    cfg = aiconfig.AIConfig.load()
+    profile = cfg.active_profile()
+    if profile is None:
+        raise ValueError("尚未配置 AI 后端，请先在配置面板选择 Strata 等配置档")
 
     prompt = (
         "你是 Reelcase 黑盒工作台生成器。请从候选 Python 函数里挑选最适合做"

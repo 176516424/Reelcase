@@ -387,24 +387,29 @@ def cmd_run(path=None, allow_override=False):
     results = []
     for index, entry in enumerate(manifest["entries"], start=1):
         name = entry.get("name") or entry.get("scenario") or entry.get("path") or f"entry_{index}"
+        tmp_dir = None
         try:
             scene_path, ref_check, tmp_dir = _scene_for_entry(
                 entry, index, manifest["options"], refs, allow
             )
-        except ManifestError as exc:
-            print(f"[FAIL] {name}: {exc}")
-            return 1
-        try:
             result = harness.run_scenario(
                 str(scene_path), root=ROOT, ref_check=ref_check
             )
+            _print_result(name, result)
+            results.append(bool(result["passed"]))
+        except ManifestError as exc:
+            print(f"[FAIL] {name}: {exc}")
+            results.append(False)
+        except Exception as exc:  # noqa: BLE001 - isolate failures to this entry
+            print(f"[FAIL] {name}: {type(exc).__name__}: {exc}")
+            results.append(False)
         finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-        _print_result(name, result)
-        results.append(result["passed"])
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
     passed = sum(results)
-    print(f"汇总: {passed}/{len(results)} 通过")
-    return 0 if all(results) else 1
+    total = len(manifest["entries"])
+    print(f"汇总: {passed}/{total} 通过")
+    return 0 if passed == total else 1
 
 
 # ------------------------------------------------------------- refs-status

@@ -4,7 +4,7 @@
   "description": "GLB cert renew 主链 happy：真实 renew_cert + 工厂替身，renew_sslcert.sh 返回 RESULT=updated",
   "_comment": "工厂返回 namespace dict 由框架展开注入；calls_list 由框架并入 deps_calls",
   "target": {
-    "path": "G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new/agent/main.py",
+    "path": "GLB_PROJECT_ROOT/agent/main.py",
     "kind": "ast_function",
     "symbol": "renew_cert"
   },

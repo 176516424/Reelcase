@@ -4,7 +4,7 @@
   "description": "GLB upgrade run_upgrade + include_refs：领域类从同文件自动抽取，fakes 只剩 runner/config/logger",
   "_comment": "对照 glb_upgrade_* 系列：那些场景的 fakes 需要额外提供 UpgradeResult/两个异常类；本场景验证 include_refs 后替身缩到 3 个对象",
   "target": {
-    "path": "G:/code/Zero Touch/04_GLB/glb-agent-version-upgrader/upgrade_runner.py",
+    "path": "GLB_PROJECT_ROOT/version-upgrader-service/src/upgrader.py",
     "kind": "ast_function",
     "symbol": "run_upgrade",
     "include_refs": true

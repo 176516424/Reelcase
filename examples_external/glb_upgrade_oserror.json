@@ -3,7 +3,7 @@
   "name": "glb_upgrade_oserror",
   "description": "GLB agent upgrade 启动失败分支：run_upgrade 把 OSError 转成 UpgradeExecutionError",
   "target": {
-    "path": "G:/code/Zero Touch/04_GLB/glb-agent-version-upgrader/upgrade_runner.py",
+    "path": "GLB_PROJECT_ROOT/version-upgrader-service/src/upgrader.py",
     "kind": "ast_function",
     "symbol": "run_upgrade"
   },

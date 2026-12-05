@@ -4,7 +4,7 @@
   "description": "GLB agent upgrade happy：真实 run_upgrade 执行 bash upgrade_agent.sh 成功，返回 UpgradeResult(0, stdout, stderr)",
   "_comment": "factory 注入同文件顶层 class + runner/config/logger；inputs 用 $dep 把对象绑到函数入参",
   "target": {
-    "path": "G:/code/Zero Touch/04_GLB/glb-agent-version-upgrader/upgrade_runner.py",
+    "path": "GLB_PROJECT_ROOT/version-upgrader-service/src/upgrader.py",
     "kind": "ast_function",
     "symbol": "run_upgrade"
   },

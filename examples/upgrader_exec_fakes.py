@@ -26,14 +26,15 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import threading
 from pathlib import Path
 
-_TARGET_PATH = Path(
-    r"G:/code/Zero Touch/04_GLB/glb-certificate-renewal-master_new"
-    r"/version-upgrader-service/src/upgrader.py"
-)
+_TARGET_PATH = Path(os.environ.get(
+    "REELCASE_UPGRADER_PATH",
+    "GLB_PROJECT_ROOT/version-upgrader-service/src/upgrader.py",
+)).expanduser()
 _MODULE_NAME = "_upg_fakes_target_"
 
 _PROJECT = "proj-fixture"

@@ -60,6 +60,8 @@ Requirements: VS Code ≥ 1.85, Python 3.8+ on PATH (or configured via `reelcase
 | `Blackbox: Open Report` | Render `runs/<dir>/report.html` read-only in a Webview |
 | `Blackbox: Refresh` | Reload manifest and reference fingerprints |
 
+For a real external project, start from `workbench.glb-project.template.json` (the GLB-project example template). Replace every placeholder path with a path that exists in your project, then re-register the selected external source files so the project's `refs.json` contains their current SHA-256 fingerprints. Cases using `examples/upgrader_exec_fakes.py` also require `REELCASE_UPGRADER_PATH` to point to that same `upgrader.py` before VS Code is started. A copied template is only a starting point: stale or placeholder references will correctly fail validation/replay.
+
 CLI equivalents (run from the extension root):
 
 ```bash
@@ -108,15 +110,10 @@ python -m reelcase.blackbox.verify_compat        # migration self-check
 ### Testing
 
 ```bash
-# Python regression (stdlib unittest)
-PYTHONPATH=. python -m unittest discover -s test -p "test_*.py"
-
-# Node unit tests
-node --test test/blackbox-activation.test.js test/blackbox-ui.test.js
-
-# Full integration (real VS Code process)
-code --extensionDevelopmentPath=. --extensionTestsPath=test/extension.test.js
+bash scripts/test.sh
 ```
+
+This one-command script runs Python unittest, Node tests, compatibility verification, default and external-template workbench validation, the portable default workbench replay, and a VSIX build. It then runs real VS Code integration against the just-built VSIX (extracted into an isolated extension directory) when a direct VS Code binary and display (`DISPLAY`, `xvfb-run`, or `Xvfb`) are available. Integration uses a disposable workspace, `HOME`, VS Code profile, result directory, and bundled localhost-only mock AI server; it never calls an external AI service or writes configuration to your real home. It launches the direct Electron executable, not the `code` CLI wrapper. Set `VS_CODE_BIN=/path/to/direct/electron-binary` to select/override it. Missing VS Code/display is clearly reported as a skip; set `REQUIRE_VSCODE_INTEGRATION=1` to make that fatal, or `SKIP_VSCODE_INTEGRATION=1` to skip explicitly. The script validates the integration JSON and fails if any check failed, even if the VS Code test host exits successfully. No npm packages are required.
 
 ### License
 
@@ -163,10 +160,12 @@ code --install-extension reelcase-0.1.0.vsix
 ### 测试
 
 ```bash
-PYTHONPATH=. python -m unittest discover -s test -p "test_*.py"
-node --test test/blackbox-activation.test.js test/blackbox-ui.test.js
-code --extensionDevelopmentPath=. --extensionTestsPath=test/extension.test.js
+bash scripts/test.sh
 ```
+
+该脚本一键运行 Python unittest、Node tests、compatibility verify、默认清单及外部模板校验、默认工作台回放和 VSIX 构建；检测到可用的 VS Code 直接 Electron 程序及显示环境（`DISPLAY`、`xvfb-run` 或 `Xvfb`）时，还会对刚构建的 VSIX（解压到隔离扩展目录）运行真实集成测试。集成测试使用临时工作区、`HOME`、VS Code profile 和结果目录，并启动仅监听 localhost 的本地 mock AI，不会访问外部 AI 服务，也不向真实 HOME 写配置。脚本使用 Electron 可执行文件而非 `code` CLI wrapper；可通过 `VS_CODE_BIN=/path/to/direct/electron-binary` 指定。缺少 VS Code/显示环境时会明确提示跳过；`REQUIRE_VSCODE_INTEGRATION=1` 可要求缺失时失败，`SKIP_VSCODE_INTEGRATION=1` 可显式跳过。集成结束后脚本会解析结果 JSON，任一 failed 都会令脚本失败。无需安装 npm 包。
+
+真实外部项目可从 `workbench.glb-project.template.json`（GLB 项目用例模板）开始：先将所有占位路径替换为项目中确实存在的路径，再重新登记所选外部源码，使项目自己的 `refs.json` 写入当前 SHA-256 指纹。使用 `examples/upgrader_exec_fakes.py` 的用例还需在启动 VS Code 前设置 `REELCASE_UPGRADER_PATH` 指向同一个 `upgrader.py`。该模板仅供起步，未替换的占位路径或未更新的 refs 会导致校验/回放失败。
 
 ### 许可证
 

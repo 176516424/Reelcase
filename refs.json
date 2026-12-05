@@ -1,15 +1,4 @@
 {
   "schema_version": "refs-v1",
-  "refs": [
-    {
-      "id": "main-881ce234",
-      "path": "G:\\code\\Zero Touch\\04_GLB\\glb-certificate-renewal-master_new\\agent\\main.py",
-      "sha256": "881ce234e08209c79135571e68e321f186f5b45cfccc562357ac5619615cf29a"
-    },
-    {
-      "id": "upgrader-d4aaf21e",
-      "path": "G:\\code\\Zero Touch\\04_GLB\\glb-certificate-renewal-master_new\\version-upgrader-service\\src\\upgrader.py",
-      "sha256": "d4aaf21ea8f4a916454f8970dd5daa99312de533e8f4be7ef021b7575e0a82aa"
-    }
-  ]
+  "refs": []
 }

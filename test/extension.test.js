@@ -106,16 +106,31 @@ async function run() {
   });
 
   await check('blackbox_run_workbench 保持 stdout 契约', async () => {
-    const path = require('path');
     const extRoot = ext.extensionPath;
-    const d = await api.callBridge({
-      cmd: 'blackbox_run_workbench',
-      root: extRoot,
-      manifest: path.join(extRoot, 'workbench.json'),
-    });
-    assert.strictEqual(typeof d.stdout, 'string', 'stdout 非字符串');
-    assert(/^\[(PASS|FAIL)\]/m.test(d.stdout), 'stdout 缺少 [PASS]/[FAIL] 行');
-    assert(/汇总:\s*\d+\/\d+\s*通过/.test(d.stdout), 'stdout 缺少汇总行');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-workbench-contract-'));
+    const manifest = path.join(tempDir, 'workbench.json');
+    try {
+      // 使用内存构造的临时清单，不读取/运行扩展根目录的用户 workbench.json。
+      // 这个包内场景唯一引用 examples/sample_target.py。
+      fs.writeFileSync(manifest, JSON.stringify({
+        schema_version: 'workbench-v1',
+        name: 'stdout-contract-test',
+        refs: [],
+        entries: [{ name: 'bundled_ast_example', scenario: 'examples/ex_ast_function.json' }],
+        options: { timeout: 30 },
+      }, null, 2));
+      const d = await api.callBridge({
+        cmd: 'blackbox_run_workbench',
+        root: extRoot,
+        manifest,
+      });
+      assert.strictEqual(d.code, 0, `workbench 退出码 ${d.code}: ${d.stderr || ''}`);
+      assert.strictEqual(typeof d.stdout, 'string', 'stdout 非字符串');
+      assert(/^\[PASS\]\s+bundled_ast_example\b/m.test(d.stdout), 'stdout 缺少预期 [PASS] 行');
+      assert(/汇总:\s*1\/1\s*通过/.test(d.stdout), `stdout 汇总不完整：${d.stdout}`);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   await check('blackbox_refs_status 为树视图提供只读状态', async () => {
@@ -150,8 +165,30 @@ async function run() {
   if (failed.length) {
     failed.forEach((f) => console.error(`  FAIL ${f.name}: ${f.error}`));
   }
-  if (!dump(summary)) process.exitCode = 1;
+  const saved = dump(summary);
+  if (failed.length || !saved) process.exitCode = 1;
   return summary;
 }
 
-module.exports = { run };
+// VS Code 的测试宿主在部分版本/启动方式下可能不传播 extensionTestsPath
+// 模块的异步失败，因此同时写结果 JSON、设置 process.exitCode，并在意外异常时
+// 也尽最大努力保存可供外部脚本检查的失败记录。
+async function runWithFailureCapture() {
+  try {
+    return await run();
+  } catch (e) {
+    const result = {
+      total: results.length + 1,
+      passed: results.filter((r) => r.ok).length,
+      failed: results.filter((r) => !r.ok).length + 1,
+      results: [...results, { name: 'integration test harness', ok: false, error: e.message }],
+      finishedAt: new Date().toISOString(),
+    };
+    console.error(`❌ integration test harness: ${e.stack || e.message}`);
+    dump(result);
+    process.exitCode = 1;
+    return result;
+  }
+}
+
+module.exports = { run: runWithFailureCapture };
