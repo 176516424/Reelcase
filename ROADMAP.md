@@ -39,7 +39,7 @@ v0.1.0 的 AI 生成只产出"草稿"：需要人工补 `include_refs`、编造�
 | # | Item / 条目 | Detail / 说明 | Status |
 |---|---|---|---|
 | 1 | In-editor report / 报告面板 | Open the replay HTML report in a VS Code Webview panel; failed entries link back to source lines (`blackbox.openSource`). / 回放 HTML 报告在 VS Code Webview 内打开，失败条目跳回源码行。 | ✅ Shipped (banner + command links) |
-| 2 | CI / 持续集成 | GitHub Actions running Python + Node tests and manifest validation on ubuntu/windows; status badge in README. / GitHub Actions 跑 Python/Node 测试与清单校验（ubuntu/windows），README 加状态徽章。 | Planned |
+| 2 | CI / 持续集成 | GitHub Actions running Python + Node tests and manifest validation on ubuntu/windows; status badge in README. / GitHub Actions 跑 Python/Node 测试与清单校验（ubuntu/windows），README 加状态徽章。 | ✅ Shipped (in v0.4.0) |
 | 3 | Marketplace / 应用市场 | Publish to VS Code Marketplace and Open VSX (currently manual VSIX). / 发布到 VS Code Marketplace 与 Open VSX（目前手工 VSIX）。 | Planned |
 | 4 | Selection UX / 选中提示优化 | Skip hints for test files and `_*` helpers; show the proposed inputs in the prompt. / 测试文件与 `_*` 辅助函数不再弹提示；提示中直接展示拟生成的输入。 | Planned |
 | 5 | Editor-wide UX / 编辑器级体验 | Failed-test → source jump via `TestMessage.location`; per-function CodeLens (`▶ 回放` + last result); status bar item with one-click full replay. / 失败 Case 点击跳源码行；函数上方 CodeLens 一键单跑 + 上次结果标记；状态栏一键全量回放。 | ✅ Shipped |
@@ -52,6 +52,9 @@ editor UX, but peers are record-first and offer richer assertions. v0.4.0 closes
 biggest gaps. 对比同类开源项目（VCR.py/pytest-recording、ApprovalTests、playback、Keploy、
 pytest-replay）后的结论：Reelcase 的差异化在 AI 生成与编辑器体验，但竞品普遍
 record-first 且断言更丰富。v0.4.0 补齐两个最大差距。
+
+**Status: shipped (real-call recording, golden master snapshots, noise scrubbers, CI).**
+**状态：已发布（真实调用录制、金母版快照断言、噪声掩码、CI）。**
 
 | # | Item / 条目 | Detail / 说明 |
 |---|---|---|

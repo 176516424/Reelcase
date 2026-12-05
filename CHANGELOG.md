@@ -6,9 +6,21 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ## [Unreleased]
 
 ### Planned
-- v0.3.0 remainder: GitHub Actions CI, Marketplace/Open VSX publishing, selection-hint UX.
-- v0.4.0: real-call recording (capture a live function invocation into a case), golden master assertions, noise masking (timestamps/UUIDs).
 - v0.5.0 (candidate): pytest plugin, PyPI package, old-vs-new diff replay.
+
+## [0.4.0] - 2026-12-05
+
+### Added
+- Real-call recording (record-first): `reelcase.blackbox.recorder` captures a live function invocation — `record_once(module, symbol, args, kwargs)` or the `@record()` decorator (records the actual call, never re-invokes); JSON-safe serialization with honest degradation (`$repr` markers, base64 `$bytes` round-trip restored by the executor).
+- Bridge command `blackbox_record_case` + VS Code command `Blackbox: Convert Recordings to Cases`: recordings (JSONL) are converted to manifest cases with SHA-256 ref registration, static `include_refs` detection, replay verification before write (no AI repair — recorded inputs are real data), manifest backup, and consumed-recordings bookkeeping (converted lines removed, unconvertible kept).
+- Expectation policy from recordings: exception → `raises`; scalar → `return.equals`; complex object → `snapshot` (golden master).
+- Golden master snapshot assertions: `expect.snapshot: true` stores a scrubbed baseline under `snapshots/<case>.snapshot.json` on first run (explicit "please review" note), diffs subsequent runs with unified diff in the failure detail; `{"refresh": true}` rebuilds the baseline.
+- Noise masking scrubbers: manifest/entry/scenario `scrubbers` accept presets `timestamps`/`uuids` or custom `{pattern, replacement}` regexes; applied before snapshot compare (keys untouched, original values unchanged).
+- Schema: `expect.snapshot`, `scrubbers` (scene + manifest validators accept and shape-check the new fields).
+- GitHub Actions CI (from v0.3.0 scope): ubuntu+windows × Python 3.10/3.12 matrix running Python unittest, Node tests, compat verify, manifest validation, default replay, VSIX build; CI badge in README.
+
+### Fixed
+- `recorder.load_function` now temporarily adds the module's parent dir to `sys.path` so same-directory local imports resolve (mirrors the import_call backend).
 
 ## [0.3.0] - 2026-12-05
 

@@ -33,13 +33,33 @@ ALLOWED_TOP = {"schema_version", "name", "refs", "entries", "options"}
 ALLOWED_ENTRY = {
     "name", "scenario", "path", "kind", "symbol", "argv", "cwd", "inputs",
     "input_order", "env", "deps", "expect", "network", "include_refs", "timeout",
+    "scrubbers",
 }
-ALLOWED_OPTIONS = {"timeout", "allow_sha256_mismatch"}
+ALLOWED_OPTIONS = {"timeout", "allow_sha256_mismatch", "scrubbers"}
 TARGET_KINDS = {"ast_function", "import_call", "subprocess"}
 
 
 class ManifestError(ValueError):
     """工作台清单或引用登记不合法。"""
+
+
+def _validate_scrubbers(value, label, errors):
+    """清单里的 scrubbers 与场景同构：预设名或 {pattern, replacement}。"""
+    if not isinstance(value, list):
+        errors.append(f"{label}(数组)")
+        return
+    for index, item in enumerate(value):
+        if isinstance(item, str):
+            if item not in scene_loader.PRESET_SCRUBBERS:
+                available = ", ".join(sorted(scene_loader.PRESET_SCRUBBERS))
+                errors.append(f"{label}[{index}](未知预设: {item}，可用: {available})")
+        elif isinstance(item, dict):
+            if not isinstance(item.get("pattern"), str) or not item["pattern"].strip():
+                errors.append(f"{label}[{index}].pattern(必填正则字符串)")
+            if "replacement" in item and not isinstance(item["replacement"], str):
+                errors.append(f"{label}[{index}].replacement(字符串)")
+        else:
+            errors.append(f"{label}[{index}](预设名或 {{pattern, replacement}})")
 
 
 def _resolve(path):
@@ -222,6 +242,8 @@ def validate_manifest(data):
                     errors.append(f"{where}.{key}(object)")
             if "include_refs" in entry and not isinstance(entry["include_refs"], bool):
                 errors.append(f"{where}.include_refs(布尔)")
+            if "scrubbers" in entry:
+                _validate_scrubbers(entry["scrubbers"], f"{where}.scrubbers", errors)
             if "timeout" in entry and (
                 isinstance(entry["timeout"], bool)
                 or not isinstance(entry["timeout"], (int, float))
@@ -245,6 +267,8 @@ def validate_manifest(data):
         allow = options.get("allow_sha256_mismatch", False)
         if not isinstance(allow, bool):
             errors.append("options.allow_sha256_mismatch(布尔)")
+        if "scrubbers" in options:
+            _validate_scrubbers(options["scrubbers"], "options.scrubbers", errors)
 
     if errors:
         raise ManifestError("工作台清单校验失败: " + "; ".join(errors))
@@ -349,6 +373,9 @@ def _scene_for_entry(entry, index, options, refs, allow_override):
         }
         if "network" in entry:
             scene["network"] = entry["network"]
+        scrubbers = entry.get("scrubbers") or options.get("scrubbers")
+        if scrubbers:
+            scene["scrubbers"] = list(scrubbers)
         ref_check = _check_target_ref(entry["path"], refs, allow_override)
 
     # options.timeout 作为缺省超时，入口可覆盖；只在场景未自带 timeout 时写入。

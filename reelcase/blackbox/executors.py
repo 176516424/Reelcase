@@ -129,22 +129,25 @@ def _inject_top_level(tree, namespace, path, result):
 
 
 def _resolve_input(value, dep_objects):
-    """解析入参里的 {\"$dep\": name} 引用，把 deps.factory 生成的对象绑到函数入参。
+    """解析入参里的引用形状，把替身对象/录制数据绑到函数入参。
 
     JSON 无法表达任意 Python 对象（runner / logger / config 等）。
     场景可在 inputs 里写 {\"$dep\": \"<替身全局名>\"}，框架从 deps 的 namespace 取真实对象注入。
+    录制产生的 {\"$bytes\": base64} 形状解码回真实 bytes（recorder 约定，双向对称）。
     非该形状的值原样返回，完全向后兼容。
     """
-    if (
-        isinstance(value, dict)
-        and len(value) == 1
-        and "$dep" in value
-        and isinstance(value["$dep"], str)
-    ):
-        name = value["$dep"]
-        if dep_objects is None or name not in dep_objects:
-            raise KeyError(f"inputs.$dep 引用了不存在的替身: {name!r}")
-        return dep_objects[name]
+    if isinstance(value, dict) and len(value) == 1:
+        if "$dep" in value and isinstance(value["$dep"], str):
+            name = value["$dep"]
+            if dep_objects is None or name not in dep_objects:
+                raise KeyError(f"inputs.$dep 引用了不存在的替身: {name!r}")
+            return dep_objects[name]
+        if "$bytes" in value and isinstance(value["$bytes"], str):
+            import base64 as _b64
+            try:
+                return _b64.b64decode(value["$bytes"])
+            except (ValueError, TypeError):
+                return value
     return value
 
 

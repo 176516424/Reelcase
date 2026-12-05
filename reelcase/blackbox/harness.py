@@ -191,6 +191,15 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None):
             "stdout": stdout_all,
             "logs": logs,
             "deps_calls": registry.calls,
+            "snapshot": {
+                "dir": root / config.get("snapshots_dir", "snapshots"),
+                "case": _safe_name(scenario["name"]),
+                "scrubbers": assertions.resolve_scrubbers(scenario.get("scrubbers") or [])[0],
+                "refresh": bool(
+                    isinstance((scenario.get("expect") or {}).get("snapshot"), dict)
+                    and (scenario.get("expect") or {}).get("snapshot", {}).get("refresh")
+                ),
+            },
         },
     )
     checks.append(

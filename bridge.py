@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 
 from reelcase import __version__, aiconfig, analyzer, demo, engine  # noqa: E402
 from reelcase.blackbox import paths as blackbox_paths  # noqa: E402
+from reelcase.blackbox import recorder as blackbox_recorder  # noqa: E402
 
 
 def _presets() -> dict:
@@ -364,8 +365,163 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
     }
 
 
-_SAFE_ANNOTATION_TOKENS = {
-    "str", "int", "float", "bool", "list", "dict", "tuple", "set", "bytes",
+def _record_expect(record: dict) -> dict:
+    """根据录制结果构造断言：异常→raises；标量→equals；复杂对象→snapshot。"""
+    expect = {"logs_none": ["Traceback"]}
+    if record.get("exception"):
+        expect["raises"] = record["exception"].get("type") or "Exception"
+        return expect
+    value = record.get("return_value")
+    if value is None or isinstance(value, (bool, int, float, str)):
+        expect["return"] = {"equals": value}
+    else:
+        expect["snapshot"] = True
+    return expect
+
+
+def cmd_blackbox_record_case(req: dict) -> dict:
+    """把录制文件（JSONL）转成清单 Case：登记引用 → 回放验证 → 合并写盘。
+
+    录制来源：reelcase.blackbox.recorder 的 record_once / @record 装饰器。
+    录制输入是真实数据，不做 AI 修复（healRounds 固定 0，只验证不回喂）。
+    """
+    _, harness, workbench = _bb_context(req)
+    root = blackbox_paths.ROOT.resolve()
+    recordings_path = Path(req.get("recordings") or "workbench.recordings.jsonl")
+    if not recordings_path.is_absolute():
+        recordings_path = root / recordings_path
+    records = blackbox_recorder.load_recordings(recordings_path)
+    if not records:
+        raise ValueError(
+            f"没有可用录制：{recordings_path} 不存在或为空。"
+            "先跑一次真实调用（record_once 或 @record）生成录制文件。"
+        )
+
+    manifest = Path(req.get("manifest") or (root / "workbench.json"))
+    if not manifest.is_absolute():
+        manifest = root / manifest
+    if not manifest.is_file():
+        raise ValueError(f"工作台清单不存在：{manifest}")
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    existing_names = {e.get("name") for e in (data.get("entries") or []) if isinstance(e, dict)}
+
+    skipped = []
+    new_entries = []
+    skipped_records = []
+    ref_records = []
+    for record in records:
+        symbol = record.get("symbol") or "?"
+        label = f"record_{symbol}"
+        if not record.get("replayable"):
+            skipped.append({"symbol": symbol, "reason": "; ".join(record.get("warnings") or ["未知原因"])})
+            skipped_records.append(record)
+            continue
+        src = Path(record.get("path") or "")
+        if not src.is_file():
+            skipped.append({"symbol": symbol, "reason": f"源码文件不存在: {src}"})
+            skipped_records.append(record)
+            continue
+        entry = {
+            "name": label,
+            "path": src.as_posix(),
+            "kind": "ast_function",
+            "symbol": symbol,
+            "inputs": record.get("inputs") or {},
+            "input_order": record.get("input_order") or [],
+            "expect": _record_expect(record),
+        }
+        # 与 generate_case 同款静态检测：引用模块级符号时自动补 include_refs。
+        try:
+            src_tree = ast.parse(src.read_text(encoding="utf-8", errors="replace"))
+            top_level = {
+                node.name: node for node in src_tree.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            fn_node = top_level.get(symbol)
+            if fn_node is not None and not _function_is_self_contained(fn_node, set()):
+                entry["include_refs"] = True
+        except (OSError, SyntaxError, ValueError):
+            pass
+        suffix = 2
+        while entry["name"] in existing_names:
+            entry["name"] = f"{label}_{suffix}"
+            suffix += 1
+        existing_names.add(entry["name"])
+        try:
+            src.relative_to(root)
+        except ValueError:
+            ref_records.append(workbench.register_ref(str(src)))
+        new_entries.append(entry)
+
+    warnings = []
+    if not new_entries:
+        return {
+            "manifest": str(manifest),
+            "added": [],
+            "skipped": skipped,
+            "dropped": [],
+            "backup": None,
+            "recordings": str(recordings_path),
+            "warnings": ["所有录制均不可回放，未写入任何 Case"],
+        }
+
+    # 引用登记写盘后，若清单用的是 refs 数组，同步补进 data 供回放校验命中。
+    refs_val = data.get("refs")
+    if isinstance(refs_val, list):
+        for record_ref in ref_records:
+            if not any(r.get("path") == record_ref["path"] for r in refs_val):
+                refs_val.append(record_ref)
+
+    heal = _blackbox_heal(
+        workbench, harness, root, data, new_entries, None, 0, {}, warnings
+    )
+    kept = [entry for entry in new_entries if any(
+        item["name"] == entry["name"] and item["passed"] for item in heal["per_case"]
+    )]
+    dropped = [item for item in heal["per_case"] if not item["passed"]]
+
+    backup = None
+    if kept:
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = f"{manifest}.bak-record-{timestamp}"
+        shutil.copy2(manifest, backup)
+        data.setdefault("entries", []).extend(kept)
+        workbench.validate_manifest(data)
+        manifest.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+
+    consumed = False
+    if not skipped_records:
+        # 全部转换（含回放失败被放弃的）：录制文件已消费，直接删除。
+        recordings_path.unlink(missing_ok=True)
+        consumed = True
+    elif req.get("consume"):
+        recordings_path.unlink(missing_ok=True)
+        consumed = True
+    else:
+        # 保留未转换的记录（不可回放/源码缺失），已转换的不再重复转换。
+        recordings_path.write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in skipped_records),
+            encoding="utf-8",
+        )
+
+    return {
+        "manifest": str(manifest),
+        "added": [entry["name"] for entry in kept],
+        "entries": [entry["name"] for entry in kept],
+        "cases": kept,
+        "skipped": skipped,
+        "dropped": dropped,
+        "backup": backup,
+        "recordings": str(recordings_path),
+        "consumed": consumed,
+        "ref_registered": len(ref_records),
+        "warnings": warnings,
+    }
+
+
+_SAFE_ANNOTATION_TOKENS = {    "str", "int", "float", "bool", "list", "dict", "tuple", "set", "bytes",
     "frozenset", "object", "None", "Any", "Optional", "Union", "Sequence",
     "Mapping", "Iterable", "List", "Dict", "Tuple", "Set", "FrozenSet",
     "ByteString", "Text", "Callable", "Literal",

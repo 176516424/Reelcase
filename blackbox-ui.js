@@ -1033,6 +1033,43 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
     }),
 
+    vscode.commands.registerCommand('blackbox.recordFromRecordings', async () => {
+      if (!root) {
+        void vscode.window.showWarningMessage('No workspace folder found; cannot convert recordings.');
+        return;
+      }
+      output.show(true);
+      output.appendLine(`Converting recordings to cases (root: ${root}) ...`);
+      try {
+        const result = await bbCall('blackbox_record_case', { consume: false });
+        for (const name of result.added || []) output.appendLine(`  [PASS] ${name}`);
+        for (const item of result.dropped || []) {
+          output.appendLine(`  [DROP] ${item.name}`);
+          if (item.error) output.appendLine(`        原因: ${item.error}`);
+        }
+        for (const item of result.skipped || []) {
+          output.appendLine(`  [SKIP] ${item.symbol}: ${item.reason}`);
+        }
+        if (result.backup) output.appendLine(`原清单已备份：${result.backup}`);
+        for (const warning of result.warnings || []) output.appendLine(`[WARN] ${warning}`);
+        await refreshAll();
+        const added = (result.added || []).length;
+        const dropped = (result.dropped || []).length;
+        const skipped = (result.skipped || []).length;
+        if (added > 0 && dropped === 0 && skipped === 0) {
+          void vscode.window.showInformationMessage(`录制转换完成：新增 ${added} 个 Case，全部回放通过。`);
+        } else {
+          void vscode.window.showWarningMessage(
+            `录制转换完成：新增 ${added}，回放失败 ${dropped}，不可回放跳过 ${skipped}；详情见输出面板。`,
+          );
+        }
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        void vscode.window.showErrorMessage(`录制转换失败：${message}`);
+      }
+    }),
+
     vscode.commands.registerCommand('blackbox.refresh', async () => {
       await refreshAll();
     }),

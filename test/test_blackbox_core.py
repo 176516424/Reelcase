@@ -4,8 +4,10 @@
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -15,7 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from reelcase.blackbox import cli, deps, harness, paths, verify_compat, workbench  # noqa: E402,F401
+from reelcase.blackbox import assertions, cli, deps, harness, paths, recorder, scene_loader, verify_compat, workbench  # noqa: E402,F401
 
 
 class BlackboxCoreTest(unittest.TestCase):
@@ -259,3 +261,175 @@ class BlackboxCoreTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecorderTest(unittest.TestCase):
+    """v0.4.0：真实调用录制 + golden master 快照断言 + 噪声掩码。"""
+
+    def tearDown(self):
+        paths.set_root(ROOT)
+        from reelcase.blackbox import workbench as wb_mod
+        wb_mod.ROOT = ROOT
+        wb_mod.REFS_FILE = ROOT / "refs.json"
+        wb_mod.DEFAULT_MANIFEST = ROOT / "workbench.json"
+
+    def test_record_once_captures_inputs_and_return(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            module_path = Path(tmp) / "calc.py"
+            module_path.write_text(
+                "def scale(n, factor=2, *, label=None):\n    return {'n': n * factor, 'label': label}\n",
+                encoding="utf-8",
+            )
+            out = Path(tmp) / "recordings.jsonl"
+            record = recorder.record_once(str(module_path), "scale", args=(3,), kwargs={"label": "x"}, out=out)
+            self.assertTrue(record["replayable"], record["warnings"])
+            self.assertEqual(record["inputs"], {"n": 3, "factor": 2, "label": "x"})
+            self.assertEqual(record["input_order"], ["n", "factor"])
+            self.assertEqual(record["return_value"], {"n": 6, "label": "x"})
+            self.assertIsNone(record["exception"])
+            # out 文件有 1 行 JSONL
+            self.assertEqual(len(recorder.load_recordings(out)), 1)
+
+    def test_capture_marks_unserializable_args(self):
+        class Thing:
+            pass
+        record = recorder.capture_call(lambda obj: 1, args=(Thing(),))
+        self.assertFalse(record["replayable"])
+        self.assertTrue(any("$repr" in str(w) or "不可 JSON 序列化" in w for w in record["warnings"]))
+        self.assertEqual(record["inputs"]["obj"]["$repr"].startswith("<"), True)
+
+    def test_bytes_args_survive_roundtrip(self):
+        record = recorder.capture_call(lambda data: len(data), args=(b"\x89PNG",))
+        self.assertTrue(record["replayable"], record["warnings"])
+        self.assertEqual(record["inputs"]["data"], {"$bytes": base64.b64encode(b"\x89PNG").decode()})
+
+    def test_decorator_records_real_call_only_once(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "recordings.jsonl"
+            @recorder.record(out=out)
+            def handle(payload):
+                calls.append(payload)
+                return payload.upper()
+            self.assertEqual(handle("abc"), "ABC")
+            self.assertEqual(calls, ["abc"])  # 装饰器不二次调用
+            records = recorder.load_recordings(out)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["inputs"]["payload"], "abc")
+            self.assertEqual(records[0]["return_value"], "ABC")
+
+    def test_scrubbers_presets_and_custom(self):
+        resolved, skipped = assertions.resolve_scrubbers(["timestamps", "uuids", {"pattern": r"secret-\d+", "replacement": "[X]"}])
+        self.assertEqual(skipped, [])
+        value = {
+            "at": "2026-12-05T12:00:00Z",
+            "id": "123e4567-e89b-12d3-a456-426614174000",
+            "note": "secret-42",
+            "deep": ["2026-12-05", "keep"],
+        }
+        scrubbed = assertions.apply_scrubbers(value, resolved)
+        self.assertEqual(scrubbed["at"], "[TIMESTAMP]")
+        self.assertEqual(scrubbed["id"], "[UUID]")
+        self.assertEqual(scrubbed["note"], "[X]")
+        self.assertEqual(scrubbed["deep"], ["[DATE]", "keep"])
+        self.assertEqual(value["at"], "2026-12-05T12:00:00Z")  # 原值不变
+
+    def test_snapshot_assertion_baseline_then_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_dir = Path(tmp) / "snapshots"
+            context = {"return_value": {"a": 1, "ts": "2026-12-05T00:00:00Z"}, "exception": None,
+                       "snapshot": {"dir": snap_dir, "case": "demo_case", "scrubbers": assertions.resolve_scrubbers(["timestamps"])[0]}}
+            checks = assertions.evaluate({"snapshot": True}, context)
+            self.assertTrue(checks[0]["passed"], checks[0]["detail"])
+            self.assertIn("基线已创建", checks[0]["detail"])
+            baseline = snap_dir / "demo_case.snapshot.json"
+            self.assertTrue(baseline.is_file())
+            self.assertIn("[TIMESTAMP]", baseline.read_text(encoding="utf-8"))
+            # 相同值 → PASS
+            checks = assertions.evaluate({"snapshot": True}, context)
+            self.assertTrue(checks[0]["passed"], checks[0]["detail"])
+            # 值变化 → FAIL，diff 里含差异
+            context2 = dict(context)
+            context2["return_value"] = {"a": 2, "ts": "2026-12-05T00:00:00Z"}
+            checks = assertions.evaluate({"snapshot": True}, context2)
+            self.assertFalse(checks[0]["passed"])
+            self.assertIn("不一致", checks[0]["detail"])
+            # refresh=True → 重建基线并放行
+            context3 = dict(context)
+            context3["return_value"] = {"a": 2, "ts": "2026-12-05T00:00:00Z"}
+            context3["snapshot"] = dict(context["snapshot"], refresh=True)
+            checks = assertions.evaluate({"snapshot": True}, context3)
+            self.assertTrue(checks[0]["passed"])
+            self.assertIn("基线已重建", checks[0]["detail"])
+
+    def test_schema_accepts_snapshot_and_scrubbers(self):
+        scene = scene_loader.validate({
+            "schema_version": "v1", "name": "s", "target": {"path": "a.py", "kind": "ast_function", "symbol": "f"},
+            "inputs": {"x": 1}, "input_order": ["x"],
+            "expect": {"snapshot": {"refresh": False}, "logs_none": ["Traceback"]},
+            "scrubbers": ["timestamps", {"pattern": "foo", "replacement": "[F]"}],
+        })
+        self.assertEqual(len(scene["scrubbers"]), 2)
+        with self.assertRaises(scene_loader.SchemaError):
+            scene_loader.validate({
+                "schema_version": "v1", "name": "s", "target": {"path": "a.py", "kind": "ast_function", "symbol": "f"},
+                "expect": {"snapshot": 3},
+            })
+        with self.assertRaises(scene_loader.SchemaError):
+            scene_loader.validate({
+                "schema_version": "v1", "name": "s", "target": {"path": "a.py", "kind": "ast_function", "symbol": "f"},
+                "scrubbers": ["nope"],
+            })
+
+    def test_manifest_accepts_entry_and_options_scrubbers(self):
+        data = {
+            "schema_version": workbench.SCHEMA_VERSION, "name": "wb",
+            "refs": [], "options": {"scrubbers": ["uuids"]},
+            "entries": [{"name": "e", "path": "a.py", "kind": "ast_function", "symbol": "f",
+                          "inputs": {}, "expect": {"snapshot": True}, "scrubbers": ["timestamps"]}],
+        }
+        workbench.validate_manifest(data)
+        with self.assertRaises(workbench.ManifestError):
+            workbench.validate_manifest({**data, "entries": [{**data["entries"][0], "scrubbers": ["bogus"]}]})
+
+    def test_bridge_record_case_end_to_end(self):
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app_mod.py").write_text(
+                "def price(items):\n"
+                "    total = sum(items)\n"
+                "    return {'total': total, 'count': len(items)}\n",
+                encoding="utf-8",
+            )
+            manifest_path = root / "workbench.json"
+            manifest_path.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION, "name": "wb", "refs": [], "entries": [],
+                "options": {"timeout": 30},
+            }, ensure_ascii=False), encoding="utf-8")
+            (root / "framework_config.json").write_text(json.dumps({
+                "runs_dir": "runs", "redact_patterns": [], "redaction_placeholder": "<REDACTED>",
+                "default_timeout": 30, "factory_allowlist": [], "vcr": {"py_deps_dir": "", "default_mode": "replay", "cassettes_dir": "cassettes"},
+            }), encoding="utf-8")
+            recordings = root / "workbench.recordings.jsonl"
+            recorder.record_once(str(root / "app_mod.py"), "price", args=([10, 20, 30],), out=recordings)
+            result = bridge.cmd_blackbox_record_case({"root": str(root)})
+            self.assertEqual(result["added"], ["record_price"], json.dumps(result["dropped"]))
+            self.assertEqual(result["skipped"], [])
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["entries"][0]["name"], "record_price")
+            self.assertEqual(data["entries"][0]["inputs"], {"items": [10, 20, 30]})
+            # dict 返回值 → snapshot 断言（标量才会 equals）
+            self.assertEqual(data["entries"][0]["expect"]["snapshot"], True)
+            # 复杂返回值走 snapshot 断言
+            recorder.record_once(str(root / "app_mod.py"), "price", args=([1, 2],), out=recordings)
+            result2 = bridge.cmd_blackbox_record_case({"root": str(root)})
+            self.assertEqual(result2["added"], ["record_price_2"])
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["entries"][1]["expect"]["snapshot"], True)
+            # 不可回放的录制被跳过
+            recorder.capture_call(lambda: None)  # no-op，确保 capture_call 不写文件
+            recordings.open("a", encoding="utf-8").write(json.dumps({"symbol": "bad", "replayable": False, "warnings": ["x"]}) + "\n")
+            result3 = bridge.cmd_blackbox_record_case({"root": str(root)})
+            self.assertEqual(result3["added"], [])
+            self.assertEqual(len(result3["skipped"]), 1)

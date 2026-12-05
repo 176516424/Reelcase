@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Python unittest
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: ${{ github.workspace }}
+        run: python -m unittest discover -s test -p "test_*.py" -v
+
+      - name: Node tests
+        run: node --test test/blackbox-activation.test.js test/blackbox-ui.test.js
+
+      - name: Compatibility verification
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: ${{ github.workspace }}
+        run: python -m reelcase.blackbox.verify_compat
+
+      - name: Validate manifests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python -m reelcase.blackbox.workbench validate
+          python -m reelcase.blackbox.workbench validate workbench.glb-project.template.json
+
+      - name: Run default portable workbench
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: ${{ github.workspace }}
+        run: python -m reelcase.blackbox.workbench run
+
+      - name: Build VSIX
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python build_vsix.py

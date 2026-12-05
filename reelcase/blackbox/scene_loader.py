@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = paths.ROOT
 ALLOWED_TOP = {
     "schema_version", "name", "description", "target", "inputs", "input_order",
-    "env", "stdin", "deps", "expect", "network", "http",
+    "env", "stdin", "deps", "expect", "network", "http", "scrubbers",
 }
 ALLOWED_NETWORK = {"mode", "allow_hosts"}
 NETWORK_MODES = {"block", "allow"}
@@ -27,7 +27,10 @@ ALLOWED_TARGET = {"path", "kind", "symbol", "argv", "cwd", "include_refs", "time
 ALLOWED_DEP = {"kind", "value", "exc", "module", "factory", "args"}
 ALLOWED_EXPECT = {
     "return", "raises", "stdout_contains", "logs_any", "logs_none", "deps_called",
+    "snapshot",
 }
+ALLOWED_SNAPSHOT_SPEC = {"refresh"}
+ALLOWED_SCRUBBER = {"pattern", "replacement"}
 ALLOWED_RETURN_SPEC = {"equals", "contains", "type"}
 ALLOWED_DEPS_CALLED_SPEC = {"min", "max", "args_contain"}
 TARGET_KINDS = {"ast_function", "import_call", "subprocess"}
@@ -36,6 +39,18 @@ DEP_KINDS = {"return", "raise", "identity", "record", "factory"}
 
 class SchemaError(ValueError):
     """场景配置不合法。"""
+
+
+# 内置噪声掩码预设：快照 diff 前替换时间戳 / UUID，避免无关字段漂移导致误报。
+PRESET_SCRUBBERS = {
+    "timestamps": [
+        (r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?", "[TIMESTAMP]"),
+        (r"\d{4}-\d{2}-\d{2}", "[DATE]"),
+    ],
+    "uuids": [
+        (r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", "[UUID]"),
+    ],
+}
 
 
 def strip_comments(obj):
@@ -197,6 +212,13 @@ def validate(data):
         raises = expect.get("raises")
         if raises is not None and not isinstance(raises, str):
             errors.append("expect.raises(异常类名字符串或 null)")
+        snapshot = expect.get("snapshot")
+        if snapshot is not None and not isinstance(snapshot, (bool, dict)):
+            errors.append("expect.snapshot(布尔或 {refresh: 布尔})")
+        elif isinstance(snapshot, dict):
+            _check_keys(snapshot, ALLOWED_SNAPSHOT_SPEC, "expect.snapshot", errors)
+            if "refresh" in snapshot and not isinstance(snapshot["refresh"], bool):
+                errors.append("expect.snapshot.refresh(布尔)")
         for key in ("stdout_contains", "logs_any", "logs_none"):
             _require_str_list(expect.get(key, []), f"expect.{key}", errors)
         deps_called = expect.get("deps_called", {})
@@ -230,6 +252,24 @@ def validate(data):
         if mode not in NETWORK_MODES:
             errors.append("network.mode(必须是 block/allow)")
         _require_str_list(network.get("allow_hosts", []), "network.allow_hosts", errors)
+
+    scrubbers = data.get("scrubbers") or []
+    if not isinstance(scrubbers, list):
+        errors.append("scrubbers(数组)")
+        scrubbers = []
+    else:
+        for index, item in enumerate(scrubbers):
+            if isinstance(item, str):
+                if item not in PRESET_SCRUBBERS:
+                    errors.append(f"scrubbers[{index}](未知预设: {item}，可用: {', '.join(sorted(PRESET_SCRUBBERS))})")
+            elif isinstance(item, dict):
+                _check_keys(item, ALLOWED_SCRUBBER, f"scrubbers[{index}]", errors)
+                if not isinstance(item.get("pattern"), str) or not item["pattern"].strip():
+                    errors.append(f"scrubbers[{index}].pattern(必填正则字符串)")
+                if "replacement" in item and not isinstance(item["replacement"], str):
+                    errors.append(f"scrubbers[{index}].replacement(字符串)")
+            else:
+                errors.append(f"scrubbers[{index}](预设名字符串或 {{pattern, replacement}})")
 
     http = data.get("http")
     if http is not None:
@@ -272,6 +312,7 @@ def validate(data):
             "mode": mode,
             "allow_hosts": list(network.get("allow_hosts") or []),
         },
+        "scrubbers": list(scrubbers),
         "http": (
             {
                 "mode": http_mode,

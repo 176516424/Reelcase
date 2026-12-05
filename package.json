@@ -117,6 +117,12 @@
         "command": "blackbox.openSource",
         "title": "Open Source at Line",
         "category": "Blackbox"
+      },
+      {
+        "command": "blackbox.recordFromRecordings",
+        "title": "Convert Recordings to Cases (当前项目)",
+        "category": "Blackbox",
+        "icon": "$(record)"
       }
     ],
     "menus": {
@@ -194,6 +200,9 @@
         {
           "command": "blackbox.openSource",
           "when": "false"
+        },
+        {
+          "command": "blackbox.recordFromRecordings"
         }
     ],
     "editor/title": [

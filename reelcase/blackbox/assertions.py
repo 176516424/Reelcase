@@ -2,11 +2,58 @@
 from __future__ import annotations
 
 from . import paths
+from .scene_loader import PRESET_SCRUBBERS
 
 import builtins
 import difflib
 import json
 import re
+from pathlib import Path
+
+
+# ---------------------------------------------------------------- scrubbers
+def resolve_scrubbers(items):
+    """把 scrubber 配置解析成 [(compiled_regex, replacement)]；坏正则跳过并记录。
+
+    items 里的字符串按预设名展开（scene_loader.PRESET_SCRUBBERS），
+    dict 按 {"pattern", "replacement"} 处理，replacement 缺省 "[SCRUBBED]"。
+    """
+    resolved = []
+    skipped = []
+    for item in items or []:
+        if isinstance(item, str):
+            for pattern, replacement in PRESET_SCRUBBERS.get(item, []):
+                resolved.append(_compile_scrubber(pattern, replacement, skipped))
+        elif isinstance(item, dict):
+            pattern = item.get("pattern")
+            if isinstance(pattern, str):
+                resolved.append(
+                    _compile_scrubber(pattern, item.get("replacement", "[SCRUBBED]"), skipped)
+                )
+    return [pair for pair in resolved if pair], skipped
+
+
+def _compile_scrubber(pattern, replacement, skipped):
+    try:
+        return re.compile(pattern), str(replacement)
+    except re.error as exc:
+        skipped.append(f"scrubber 正则编译失败 {pattern!r}: {exc}")
+        return None
+
+
+def apply_scrubbers(value, scrubbers):
+    """递归清洗字符串叶子节点（不处理 dict 键名）；返回新对象，原值不变。"""
+    if not scrubbers:
+        return value
+    if isinstance(value, str):
+        for regex, replacement in scrubbers:
+            value = regex.sub(replacement, value)
+        return value
+    if isinstance(value, dict):
+        return {key: apply_scrubbers(item, scrubbers) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [apply_scrubbers(item, scrubbers) for item in value]
+    return value
 
 
 def _check(name, passed, detail):
@@ -103,6 +150,37 @@ def _exception_matches(exception, expected_name):
     return False
 
 
+def _evaluate_snapshot(spec, context, exception):
+    """golden master 快照断言：清洗后与基线文本对比。
+
+    基线缺失时创建并放行（detail 注明需人工核对）；refresh=true 时重建基线；
+    其余情况按 JSON 文本（sort_keys、default=repr）逐行 diff。
+    """
+    cfg = context.get("snapshot") or {}
+    directory = cfg.get("dir")
+    case = cfg.get("case") or "snapshot"
+    if exception is not None:
+        return _check("snapshot", False, f"未获得返回值（捕获异常 {exception.get('type')}）")
+    if not directory:
+        return _check("snapshot", False, "缺少快照目录配置（snapshot.dir）")
+    scrubbers = cfg.get("scrubbers") or []
+    refresh = bool(
+        (isinstance(spec, dict) and spec.get("refresh")) or cfg.get("refresh")
+    )
+    actual_text = _pretty_text(apply_scrubbers(context.get("return_value"), scrubbers))
+    baseline = Path(directory) / f"{case}.snapshot.json"
+    if refresh or not baseline.is_file():
+        baseline.parent.mkdir(parents=True, exist_ok=True)
+        baseline.write_text(actual_text + "\n", encoding="utf-8")
+        note = "基线已重建" if refresh else "基线已创建（请人工核对基线内容）"
+        return _check("snapshot", True, f"{note}: {baseline}")
+    expected_text = baseline.read_text(encoding="utf-8").rstrip("\n")
+    if expected_text == actual_text:
+        return _check("snapshot", True, f"与基线一致: {baseline}")
+    detail = f"快照与基线不一致: {baseline}\n{_diff_block(expected_text, actual_text)}"
+    return _check("snapshot", False, detail)
+
+
 def evaluate(expect, context):
     """返回检查列表；每项 {name, passed, detail}。"""
     checks = []
@@ -117,6 +195,9 @@ def evaluate(expect, context):
         else:
             passed, detail = _match_return(context.get("return_value"), expect["return"])
             checks.append(_check("return", passed, detail))
+
+    if "snapshot" in expect and expect["snapshot"]:
+        checks.append(_evaluate_snapshot(expect["snapshot"], context, exception))
 
     if "raises" in expect and expect["raises"] is not None:
         expected = expect["raises"]
