@@ -8,6 +8,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.17.1] - 2026-12-05
+
+### Fixed
+- [分诊可见性] AI 分诊结果不再只写输出面板 + 一句「详见输出面板」的 toast：执行后直接弹出专用结果面板，逐条展示根因分类、原因、可执行建议，并内置「按报错重新生成此 Case」入口；toast 改为直接给出摘要。报告顶部 AI 分析横幅新增「查看完整分析」链接，复用缓存结果、不重复消耗 token。 / AI triage results now open a dedicated panel with per-case cause, suggestion and one-click regeneration instead of being buried in the output channel.
+
 ## [0.17.0] - 2026-12-05
 
 ### Added

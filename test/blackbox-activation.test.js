@@ -624,9 +624,9 @@ test('快照 diff URI 编码 Case 名；relocate 清空旧状态并重建 watche
   }
 });
 
-test('package.json：版本 0.17.0、命令激活事件与 running 守卫声明齐全', () => {
+test('package.json：版本 0.17.1、命令激活事件与 running 守卫声明齐全', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.17.0');
+  assert.equal(pkg.version, '0.17.1');
   for (const cmd of [
     'blackbox.generateWorkbench', 'blackbox.resyncCases', 'blackbox.healStub',
     'blackbox.driftAnalyze', 'blackbox.triageFailures', 'blackbox.blessCase',
@@ -641,7 +641,7 @@ test('package.json：版本 0.17.0、命令激活事件与 running 守卫声明�
   for (const cmd of [
     'blackbox.runEntryByIndex', 'blackbox.openSource',
     'blackbox.recordFromRecordings', 'blackbox.generateCaseForSymbol',
-    'blackbox.clearAllCases', 'blackbox.regenerateCase',
+    'blackbox.clearAllCases', 'blackbox.regenerateCase', 'blackbox.showTriagePanel',
   ]) {
     assert(pkg.activationEvents.includes(`onCommand:${cmd}`), `缺少 onCommand:${cmd}`);
   }

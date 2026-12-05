@@ -410,11 +410,52 @@ function buildAiAnalysisBanner(result, runDir) {
       + regen
       + '</li>';
   }).join('');
+  const viewArgs = encodeURIComponent(JSON.stringify([runDir || '']));
+  const viewLink = runDir
+    ? `<a href="command:blackbox.showTriagePanel?${viewArgs}" `
+      + `style="margin-left:10px;white-space:nowrap;">查看完整分析</a>`
+    : '';
   return `<div style="padding:8px 14px;background:#f3f0ff;border-bottom:1px solid #ccc;`
     + `font-family:sans-serif;font-size:0.9rem;">`
-    + `<b>AI 分析</b> · ${summary}`
+    + `<b>AI 分析</b> · ${summary}${viewLink}`
     + (items ? `<ul style="margin:6px 0 2px;padding-left:20px;">${items}</ul>` : '')
     + '</div>';
+}
+
+/** v0.17.1：AI 分诊结果的专用面板 HTML——根因/建议直给，并带一键重生成入口。 */
+function buildTriagePanelHtml(result, runDir) {
+  const summary = escapeHtml((result && result.summary) || '');
+  const items = (((result && result.per_case) || []).map((c) => {
+    const name = escapeHtml(c.name || '');
+    const cat = escapeHtml(c.category || 'other');
+    const cause = escapeHtml(c.cause || '');
+    const action = escapeHtml(c.suggested_action || '');
+    const args = encodeURIComponent(JSON.stringify([{
+      name: c.name || '', runDir: runDir || '',
+    }]));
+    return '<div class="case">'
+      + '<div class="head"><b>' + name + '</b> <span class="cat">[' + cat + ']</span>'
+      + '<a class="regen" href="command:blackbox.regenerateCase?' + args + '">按报错重新生成此 Case</a>'
+      + '</div>'
+      + '<div class="row"><span class="k">根因</span><span>' + (cause || '—') + '</span></div>'
+      + '<div class="row"><span class="k">建议</span><span>' + (action || '—') + '</span></div>'
+      + '</div>';
+  })).join('') || '<p class="empty">没有失败项。</p>';
+  return '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+    + '<title>AI 分诊结果</title><style>'
+    + 'body{font-family:var(--vscode-font-family,sans-serif);font-size:var(--vscode-font-size,13px);'
+    + 'color:var(--vscode-foreground,#333);background:var(--vscode-editor-background,#fff);'
+    + 'padding:12px 18px;line-height:1.6}'
+    + 'h1{font-size:1.2rem;margin:0 0 10px}'
+    + '.summary{background:var(--vscode-textBlockQuote-background,#f3f0ff);'
+    + 'border-left:3px solid #8878d8;padding:8px 12px;margin-bottom:14px}'
+    + '.case{border:1px solid var(--vscode-panel-border,#ddd);border-radius:4px;padding:10px 12px;margin:8px 0}'
+    + '.head{margin-bottom:6px}.cat{color:#8878d8;font-size:0.85rem}'
+    + '.regen{float:right;text-decoration:none;color:var(--vscode-textLink-foreground,#0a5) }'
+    + '.row{display:flex;gap:8px;margin:2px 0}.k{flex:0 0 36px;color:#888}'
+    + '.empty{color:#888}'
+    + '</style></head><body><h1>AI 分诊结果</h1>'
+    + '<div class="summary">' + summary + '</div>' + items + '</body></html>';
 }
 
 // ------------------------------------------------------------------- activation
@@ -540,6 +581,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   let lastSummary;
   let currentReportPanel;            // S-UI-8：报告 Webview 单例，复用 + relocate 时 dispose
   const aiAnalysisCache = new Map(); // v0.16.0：runDir -> AI 分析结果（避免重复调用消耗 token）
+  let currentTriagePanel;            // v0.17.1：分诊结果面板单例
   const codeLensEmitter = new vscode.EventEmitter();
 
   /** entry -> 绝对路径 + symbol 行号；供跳转/CodeLens 共用。 */
@@ -595,6 +637,10 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     if (currentReportPanel) {
       currentReportPanel.dispose();
       currentReportPanel = undefined;
+    }
+    if (currentTriagePanel) {
+      currentTriagePanel.dispose();
+      currentTriagePanel = undefined;
     }
     aiAnalysisCache.clear(); // v0.16.0：AI 分析缓存按项目隔离
     rebuildWatchers();
@@ -1044,6 +1090,24 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       { label: 'Allow this run only', description: 'Add --allow-sha256-mismatch for this run only; nothing written to the manifest', value: true },
     ], { placeHolder: 'Reference SHA256 mismatch detected. Allow override for this run only?' });
     return picked ? picked.value === true : false;
+  };
+
+  // v0.17.1：分诊结果不再只塞输出面板——弹出专用面板，根因/建议/修复入口一屏可见。
+  const showTriagePanel = (result, runDir) => {
+    if (!result) return;
+    if (!currentTriagePanel) {
+      currentTriagePanel = vscode.window.createWebviewPanel(
+        'blackboxTriage', 'AI 分诊结果', vscode.ViewColumn.Two,
+        { enableScripts: false, enableCommandUris: true, localResourceRoots: [] },
+      );
+      context.subscriptions.push(currentTriagePanel);
+      if (typeof currentTriagePanel.onDidDispose === 'function') {
+        currentTriagePanel.onDidDispose(() => { currentTriagePanel = undefined; });
+      }
+    } else {
+      currentTriagePanel.reveal(vscode.ViewColumn.Two);
+    }
+    currentTriagePanel.webview.html = buildTriagePanelHtml(result, runDir || '');
   };
 
   const openReport = async (runDir) => {
@@ -1704,8 +1768,15 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
           output.appendLine(`  [${item.category || 'other'}] ${item.name}：${item.cause || ''}`);
           output.appendLine(`      建议：${item.suggested_action || ''}`);
         }
+        // v0.17.1：结果直接弹面板 + toast 给摘要，不再让用户去输出面板翻。
+        showTriagePanel(result, '');
+        const first = (result.per_case || [])[0];
+        const digest = (first && first.cause)
+          ? String(first.cause)
+          : String(result.summary || '');
         void vscode.window.showInformationMessage(
-          `AI 分诊完成（${(result.per_case || []).length} 条），详见输出面板。`,
+          digest ? `AI 分诊：${digest.slice(0, 120)}`
+                 : `AI 分诊完成（${(result.per_case || []).length} 条），详见结果面板。`,
         );
       } catch (error) {
         const message = errorText(error);
@@ -1903,6 +1974,17 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         output.show(true);
         void vscode.window.showErrorMessage(`AI 重新生成失败：${message}`);
       }
+    }),
+
+    // v0.17.1：报告横幅「查看完整分析」——复用已缓存的分诊结果，不重复调 AI。
+    vscode.commands.registerCommand('blackbox.showTriagePanel', async (runDirArg) => {
+      const runDir = typeof runDirArg === 'string' ? runDirArg : '';
+      const result = runDir ? aiAnalysisCache.get(runDir) : undefined;
+      if (!result) {
+        void vscode.window.showInformationMessage('请先打开该次运行的 Report 生成 AI 分析。');
+        return;
+      }
+      showTriagePanel(result, runDir);
     }),
 
     // v0.13.0：快照基线 vs 实际输出——原生 vscode.diff 左右分栏对比。
