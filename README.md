@@ -123,7 +123,7 @@ This one-command script runs Python unittest, Node tests, compatibility verifica
 
 ### Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for the release plan (v0.2.0: AI generation closed loop; v0.3.0: Webview report, CI, marketplace).
+See [ROADMAP.md](ROADMAP.md) for the release plan, [CHANGELOG.md](CHANGELOG.md) for per-version changes, and [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
 ---
 
@@ -181,4 +181,4 @@ bash scripts/test.sh
 
 ### 路线图
 
-发布计划见 [ROADMAP.md](ROADMAP.md)（v0.2.0：AI 生成闭环；v0.3.0：报告面板、CI、应用市场）。
+发布计划见 [ROADMAP.md](ROADMAP.md)，各版本变更见 [CHANGELOG.md](CHANGELOG.md)，提 PR 前请先读 [CONTRIBUTING.md](CONTRIBUTING.md)。

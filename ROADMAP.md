@@ -36,18 +36,43 @@ v0.1.0 的 AI 生成只产出"草稿"：需要人工补 `include_refs`、编造�
 
 ## v0.3.0 — Theme: experience & ecosystem / 主题：体验与生态
 
+| # | Item / 条目 | Detail / 说明 | Status |
+|---|---|---|---|
+| 1 | In-editor report / 报告面板 | Open the replay HTML report in a VS Code Webview panel; failed entries link back to source lines (`blackbox.openSource`). / 回放 HTML 报告在 VS Code Webview 内打开，失败条目跳回源码行。 | ✅ Shipped (banner + command links) |
+| 2 | CI / 持续集成 | GitHub Actions running Python + Node tests and manifest validation on ubuntu/windows; status badge in README. / GitHub Actions 跑 Python/Node 测试与清单校验（ubuntu/windows），README 加状态徽章。 | Planned |
+| 3 | Marketplace / 应用市场 | Publish to VS Code Marketplace and Open VSX (currently manual VSIX). / 发布到 VS Code Marketplace 与 Open VSX（目前手工 VSIX）。 | Planned |
+| 4 | Selection UX / 选中提示优化 | Skip hints for test files and `_*` helpers; show the proposed inputs in the prompt. / 测试文件与 `_*` 辅助函数不再弹提示；提示中直接展示拟生成的输入。 | Planned |
+| 5 | Editor-wide UX / 编辑器级体验 | Failed-test → source jump via `TestMessage.location`; per-function CodeLens (`▶ 回放` + last result); status bar item with one-click full replay. / 失败 Case 点击跳源码行；函数上方 CodeLens 一键单跑 + 上次结果标记；状态栏一键全量回放。 | ✅ Shipped |
+
+## v0.4.0 — Theme: record-first & golden master / 主题：真实录制与金母版断言
+
+Informed by a comparison with peer projects (VCR.py / pytest-recording, ApprovalTests,
+Optibus/playback, Keploy, pytest-replay): Reelcase's differentiator is AI generation +
+editor UX, but peers are record-first and offer richer assertions. v0.4.0 closes the two
+biggest gaps. 对比同类开源项目（VCR.py/pytest-recording、ApprovalTests、playback、Keploy、
+pytest-replay）后的结论：Reelcase 的差异化在 AI 生成与编辑器体验，但竞品普遍
+record-first 且断言更丰富。v0.4.0 补齐两个最大差距。
+
 | # | Item / 条目 | Detail / 说明 |
 |---|---|---|
-| 1 | In-editor report / 报告面板 | Open the replay HTML report in a VS Code Webview panel instead of an external browser; link failing entries back to source lines. / 回放 HTML 报告在 VS Code Webview 内打开，失败条目可跳回源码行。 |
-| 2 | CI / 持续集成 | GitHub Actions running Python + Node tests and manifest validation on ubuntu/windows; status badge in README. / GitHub Actions 跑 Python/Node 测试与清单校验（ubuntu/windows），README 加状态徽章。 |
-| 3 | Marketplace / 应用市场 | Publish to VS Code Marketplace and Open VSX (currently manual VSIX). / 发布到 VS Code Marketplace 与 Open VSX（目前手工 VSIX）。 |
-| 4 | Selection UX / 选中提示优化 | Skip hints for test files and `_*` helpers; show the proposed inputs in the prompt. / 测试文件与 `_*` 辅助函数不再弹提示；提示中直接展示拟生成的输入。 |
+| 1 | Real-call recording / 真实调用录制 | Capture a real function invocation (arguments, return value, logs) and turn it into a manifest case — lightweight decorator/manual-marker approach first, no eBPF-level machinery. Inputs stop being AI-guesses and become real data. / 捕获一次真实函数调用（参数/返回值/日志）一键转为 Case。先做装饰器/手动标记的轻量方案，不做 eBPF 级重方案；输入从"AI 猜"变成"真实数据"。 |
+| 2 | Golden master assertions / 金母版断言 | Snapshot the whole return value (complex objects, long strings) as a baseline file; later runs diff against it. / 返回值整体快照为基线文件，后续运行做差异对比，覆盖复杂对象与长字符串。 |
+| 3 | Noise masking / 噪声掩码 | Scrubbers for timestamps/UUIDs/random ids so replay diffs don't fail on irrelevant changes. / 时间戳/UUID/随机 id 的清洗器，回放 diff 不因无关字段漂移而失败。 |
+
+## v0.5.0 — Theme: ecosystem / 主题：生态集成（候选）
+
+| # | Item / 条目 | Detail / 说明 |
+|---|---|---|
+| 1 | pytest plugin / pytest 插件 | Expose manifest cases as pytest markers/fixtures so existing suites can mix them in. / 把清单 Case 以 pytest marker/fixture 形式暴露，现有测试套件可混用。 |
+| 2 | PyPI package / PyPI 发布 | `pip install reelcase` for CLI usage outside VS Code. / CLI 独立安装。 |
+| 3 | Old-vs-new diff replay / 新旧代码对比回放 | Run the same recording set against two code versions and report behavior changes (playback-style characterization). / 同一批录制分别跑新旧两版代码，报告行为差异（playback 式重构保护）。 |
 
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。
 - Case diffing: re-register refs after source edits and highlight which cases break. / 源码变更后重登记引用，并标出受影响的 Case。
 - Configurable isolation backends beyond subprocess/net-guard. / 除子进程与 net_guard 外的更多隔离后端。
+- Property-based boundary input generation (hypothesis-style) on top of AI inference. / 在 AI 推断之上叠加 hypothesis 式属性化边界输入生成。
 
 ## Known limitations / 已知限制
 
