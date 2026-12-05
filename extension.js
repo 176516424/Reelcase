@@ -97,7 +97,11 @@ function activePythonFile(uri) {
   return null;
 }
 
-/** 取当前选区/光标所在的 Python 方法定义（支持类方法）。 */
+/** 取当前选区/光标所在的 Python 方法定义（支持类方法）。
+ *
+ * v0.7.3：选区文本不含 def（典型如只选中了函数名文字）时，从选区起始行
+ * 向上回溯最多 50 行找最近的 def 行——右键函数名也能生成 Case。
+ */
 function pythonFunctionAtSelection(editor) {
   if (!editor || !editor.document || editor.document.languageId !== 'python') return null;
   const doc = editor.document;
@@ -106,8 +110,19 @@ function pythonFunctionAtSelection(editor) {
   const line = selection.isEmpty ? selection.active.line : selection.start.line;
   const text = selection.isEmpty ? doc.lineAt(line).text : doc.getText(selection);
   const match = /(?:^|\n)\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(([^)]*)/.exec(text);
-  if (!match) return null;
-  return { uri: doc.uri && doc.uri.fsPath, name: match[1], params: match[2].trim(), line };
+  if (match) return { uri: doc.uri && doc.uri.fsPath, name: match[1], params: match[2].trim(), line };
+  if (typeof doc.lineAt !== 'function') return null;
+  for (let i = line; i >= 0 && line - i <= 50; i -= 1) {
+    let lineText = '';
+    try {
+      lineText = doc.lineAt(i).text || '';
+    } catch (err) {
+      return null; // 行号越界（mock 或空文档）
+    }
+    const m = /^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_]\w*)[ \t]*\(([^)]*)/.exec(lineText);
+    if (m) return { uri: doc.uri && doc.uri.fsPath, name: m[1], params: m[2].trim(), line: i };
+  }
+  return null;
 }
 
 /**

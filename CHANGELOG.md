@@ -3,6 +3,11 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.7.3] - 2026-12-05
+
+### Fixed
+- "Generate Case for Selection" failed with "请先把光标或选区放到一个 Python 方法定义上" when the selection was just the function name (no `def` keyword in the selected text). The resolver now falls back to scanning upward (up to 50 lines) from the selection start for the nearest `def` line, so right-clicking a method name — or clicking anywhere inside a method body — resolves to the enclosing function.
+
 ## [0.7.2] - 2026-12-05
 
 ### Fixed

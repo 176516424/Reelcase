@@ -266,3 +266,30 @@ test('pythonFunctionAtSelection 返回参数预览字段', () => {
   });
   assert.equal(nonDef, null);
 });
+
+test('pythonFunctionAtSelection 选区只含函数名时向上回溯 def 行（v0.7.3）', () => {
+  // 模拟"右键函数名"：选区文本 = _run_smoke_check（不含 def），lineAt 返回 def 行
+  const editor = {
+    document: {
+      languageId: 'python',
+      uri: { fsPath: 'C:/p/src/upgrader.py' },
+      getText: () => '_run_smoke_check',
+      lineAt: () => ({ text: '    def _run_smoke_check(self, tag_uri: str) -> None:' }),
+    },
+    selection: { isEmpty: false, start: { line: 401 }, active: { line: 401, character: 25 } },
+  };
+  const found = extension.pythonFunctionAtSelection(editor);
+  assert.ok(found, '应回溯到 def 行');
+  assert.equal(found.name, '_run_smoke_check');
+  assert.equal(found.params, 'self, tag_uri: str');
+  // def 行本身含选区文本时仍走原路径
+  const direct = extension.pythonFunctionAtSelection({
+    document: {
+      languageId: 'python',
+      uri: { fsPath: 'C:/p/src/upgrader.py' },
+      getText: () => 'def run(self):',
+    },
+    selection: { isEmpty: false, start: { line: 1 }, active: { line: 1 } },
+  });
+  assert.equal(direct.name, 'run');
+});
