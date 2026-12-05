@@ -2561,6 +2561,8 @@ def cmd_blackbox_edit_case(req: dict) -> dict:
         + _wrap_untrusted(
             f"目标源码：\n{_wb_symbol_source(root, entry) or '(抽取失败)'}\n\n"
             f"当前 Case 定义：\n{json.dumps(current, ensure_ascii=False, indent=1)}\n"
+            + (f"\n本次回放的真实报错（必须据此修复，不可忽略）：\n"
+               f"{req.get('error_context')}\n" if req.get("error_context") else "")
         )
     )
 
@@ -2677,6 +2679,99 @@ def cmd_blackbox_edit_case(req: dict) -> dict:
     }
 
 
+def _regenerate_error_context(req: dict) -> str:
+    """v0.17.0：收集某 Case 的真实失败上下文。
+
+    优先级：显式 error_context > run_dir/report.json > failures[] 按 name 匹配。
+    报告是 0.16.0 起才带 traceback 字段，旧报告缺字段时静默降级。
+    """
+    explicit = str(req.get("error_context") or "").strip()
+    if explicit:
+        return explicit[:6000]
+
+    run_dir = str(req.get("run_dir") or "").strip()
+    if run_dir:
+        target = Path(run_dir)
+        if not target.is_absolute():
+            base = Path(str(blackbox_paths.ROOT)).resolve()
+            for candidate in (base / target, base / "reports" / target):
+                if candidate.is_dir():
+                    target = candidate
+                    break
+        report_path = target / "report.json"
+        if report_path.is_file():
+            try:
+                rep = json.loads(report_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"读取失败报告失败：{exc}") from exc
+            exc_info = rep.get("exception") or {}
+            failed_checks = [
+                str(c.get("detail")) for c in (rep.get("checks") or [])
+                if isinstance(c, dict) and not c.get("passed") and c.get("detail")
+            ]
+            tb_last = ((exc_info.get("traceback") or [])[-1:]
+                       or [{}])[0]
+            parts = [
+                f"异常：{exc_info.get('type') or '-'}: {exc_info.get('message') or ''}"
+                if exc_info else "",
+                ("报错位置：" + " · ".join(
+                    str(tb_last.get(k) or "") for k in ("file", "line", "function"))
+                 + " · 源码：" + str(tb_last.get("source") or "")) if tb_last else "",
+                ("失败断言：" + "；".join(failed_checks)) if failed_checks else "",
+                ("stderr：" + str(rep.get("stderr") or "")[:800])
+                if rep.get("stderr") else "",
+            ]
+            text = "\n".join(p for p in parts if p).strip()
+            if text:
+                return text[:6000]
+
+    name = str(req.get("name") or "")
+    failures = req.get("failures")
+    if isinstance(failures, list):
+        for failure in failures:
+            if isinstance(failure, dict) and failure.get("name") == name:
+                detail = str(failure.get("detail") or "").strip()
+                if detail:
+                    return detail[:6000]
+    return ""
+
+
+def cmd_blackbox_regenerate_case(req: dict) -> dict:
+    """v0.17.0：按真实报错让 AI 重新生成 Case（inputs/deps/expect 全层）。
+
+    复用 cmd_blackbox_edit_case 的「备份 → 候选清单 → 回放验证 → 失败回滚」
+    链路；区别只在指令与报错上下文由后端自动构造，用户不必手写。
+    """
+    name = str(req.get("name") or "").strip()
+    if not name:
+        raise ValueError("缺少 name（要重新生成的 Case 名）")
+    error_context = _regenerate_error_context(req)
+    if not error_context:
+        raise ValueError(
+            f"没有找到 Case「{name}」的失败记录：请先回放该 Case，"
+            "或显式传入 error_context。")
+
+    instruction = (
+        f"根据上面的真实报错重新生成 Case「{name}」的 inputs / input_order / "
+        "deps / expect，使目标函数能正常运行并通过断言。\n"
+        "严格规则：\n"
+        "1. 自定义类型参数必须引用 stub 里已有的 make_* factory"
+        "（inputs.<参数> = {\"$dep\":\"<参数>\"}，deps.<参数> = 对应 factory），"
+        "不要填 \"fixture-value\" 之类的字符串字面量。\n"
+        "2. 不得改 path / symbol / kind；不得把断言改成无条件通过。\n"
+        "3. 优先 mode=edit 原位修复；确需保留原 Case 时才用 mode=variant 新增变体。\n"
+        "4. 输出必须是能通过回放的完整定义。"
+    )
+    payload = dict(req)
+    payload["instruction"] = instruction
+    payload["error_context"] = error_context
+    payload.setdefault("rounds", 3)
+    result = cmd_blackbox_edit_case(payload)
+    result["regenerated"] = True
+    result["error_context"] = error_context[:1000]
+    return result
+
+
 def cmd_blackbox_snapshot_preview(req: dict) -> dict:
     """原生 diff 视图数据源（v0.13.0）：回放单条 Case，返回清洗后的实际输出
     文本与快照基线文本，供 UI 用 vscode.diff 左右分栏对比。不落盘、不改基线。
@@ -2752,6 +2847,7 @@ HANDLERS = {
     "blackbox_bless_case": cmd_blackbox_bless_case,
     "blackbox_clear_all_cases": cmd_blackbox_clear_all_cases,
     "blackbox_edit_case": cmd_blackbox_edit_case,
+    "blackbox_regenerate_case": cmd_blackbox_regenerate_case,
     "blackbox_snapshot_preview": cmd_blackbox_snapshot_preview,
     "blackbox_snapshot": cmd_blackbox_snapshot,
 }

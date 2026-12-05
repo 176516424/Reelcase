@@ -390,16 +390,24 @@ function injectReportBanner(html, banner) {
 }
 
 // v0.16.0：把 AI 分诊结果渲染成报告横幅（放在 Reelcase 运行横幅之后）。
-function buildAiAnalysisBanner(result) {
+function buildAiAnalysisBanner(result, runDir) {
   if (!result) return '';
   const summary = escapeHtml(result.summary || '');
   const items = (result.per_case || []).map((c) => {
     const cat = escapeHtml(c.category || 'other');
     const cause = escapeHtml(c.cause || '');
     const action = escapeHtml(c.suggested_action || '');
+    // v0.17.0：报告里的「重新生成」按钮，command URI 与现有 openSource 同一范式。
+    const args = encodeURIComponent(JSON.stringify([{
+      name: c.name || '', runDir: runDir || '',
+    }]));
+    const regen = `<a href="command:blackbox.regenerateCase?${args}" `
+      + `title="按本次报错让 AI 重新生成该 Case" `
+      + `style="margin-left:8px;white-space:nowrap;">重新生成此 Case</a>`;
     return `<li style="margin:4px 0;"><b>[${cat}]</b> ${escapeHtml(c.name || '')}`
       + (cause ? ` · ${cause}` : '')
       + (action ? `<div style="color:#555;">建议：${action}</div>` : '')
+      + regen
       + '</li>';
   }).join('');
   return `<div style="padding:8px 14px;background:#f3f0ff;border-bottom:1px solid #ccc;`
@@ -1083,7 +1091,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         output.appendLine(`AI 分析完成：${ai.summary || ''}`);
       }
       const cached = aiAnalysisCache.get(runDir);
-      if (cached) html = injectReportBanner(html, buildAiAnalysisBanner(cached));
+      if (cached) html = injectReportBanner(html, buildAiAnalysisBanner(cached, target));
     } catch (error) {
       // AI 分析是增强项：失败只在输出面板记一行，不影响报告本身。
       output.appendLine(`[WARN] Report AI 分析跳过：${errorText(error)}`);
@@ -1816,6 +1824,84 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         output.appendLine(`[ERROR] ${message}`);
         output.show(true);
         void vscode.window.showErrorMessage(`AI 编辑 Case 失败：${message}`);
+      }
+    }),
+
+    // v0.17.0：按真实报错让 AI 重新生成 Case（右键 / Report 横幅均可触发）。
+    // 复用 editCase 的备份→回放验证→回滚链路，报错上下文由后端自动构造。
+    vscode.commands.registerCommand('blackbox.regenerateCase', async (arg) => {
+      if (!guardNotRunning()) return;
+      const base = requireRoot();
+      if (!base) return;
+      // command: URI 传来的是 {name, runDir}；树右键传来的是 TreeItem。
+      const fromBanner = arg && typeof arg === 'object'
+        && !arg.entry && typeof arg.name === 'string';
+      let entry = fromBanner ? null : resolveEntryNode(arg);
+      const runDir = fromBanner ? (arg.runDir || '') : '';
+      if (!entry) {
+        const entries = (lastStatus && lastStatus.entries) || [];
+        if (!entries.length) {
+          void vscode.window.showWarningMessage('The manifest has no entries.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          entries.map((e) => ({
+            label: e.name || `entry_${e.index + 1}`,
+            description: [e.kind, e.path].filter(Boolean).join(' · '),
+            entry: e,
+          })),
+          { placeHolder: fromBanner
+              ? `Report 中找不到 Case「${arg.name}」，请选择对应 Case`
+              : '选择要按报错重新生成的 Case' },
+        );
+        if (!picked) return;
+        entry = picked.entry;
+      }
+      // 右键路径：从本会话最近一次失败明细中找；Report 路径：让后端读完整报告（含 traceback）。
+      let failure = (lastFailures || []).find((f) => f && f.name === entry.name);
+      if (!failure) {
+        for (const infos of runEntriesByDir.values()) {
+          const hit = (infos || []).find((i) => i && i.name === entry.name && i.status === 'fail');
+          if (hit) { failure = hit; break; }
+        }
+      }
+      const errorContext = failure ? String(failure.detail || '') : '';
+      if (!runDir && !errorContext) {
+        void vscode.window.showWarningMessage(
+          `没有找到 Case「${entry.name}」的失败记录，请先回放该 Case 再试。`);
+        return;
+      }
+      output.show(true);
+      output.appendLine(`AI 按报错重新生成 Case → ${entry.name}`
+        + (runDir ? `（来源：${path.basename(runDir)}）` : `（${errorContext.slice(0, 160)}）`));
+      try {
+        const request = { manifest: manifestPath, name: entry.name };
+        if (runDir) request.run_dir = runDir;
+        else request.error_context = errorContext;
+        const result = await bbCall('blackbox_regenerate_case', request);
+        for (const attempt of result.attempts || []) {
+          output.appendLine(`  [round ${attempt.round}]${attempt.mode ? ` (${attempt.mode})` : ''} ${String(attempt.error || 'ok').slice(0, 300)}`);
+        }
+        if (result.passed) {
+          if (result.backup) output.appendLine(`原清单已备份：${result.backup}`);
+          output.appendLine(`✅ 重新生成通过（${result.applied.mode}）：${result.applied.name}`);
+          if (currentReportPanel) currentReportPanel.dispose();
+          await refreshAll();
+          void vscode.window.showInformationMessage(
+            `Reelcase：Case「${result.applied.name}」已按报错重新生成并通过回放。`);
+        } else if (result.reverted) {
+          output.appendLine(`❌ 重新生成后回放仍不通过，已回滚：${result.final_error || ''}`);
+          void vscode.window.showWarningMessage(
+            `Reelcase：AI 重新生成 ${result.rounds_used} 轮后仍不通过，已回滚到修改前（清单未变），详见输出面板。`);
+        } else {
+          output.appendLine(`❌ 未应用：${result.final_error || ''}`);
+          void vscode.window.showWarningMessage(`Reelcase：未能重新生成——${result.final_error || '详见输出面板'}`);
+        }
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`AI 重新生成失败：${message}`);
       }
     }),
 

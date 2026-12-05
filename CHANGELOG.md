@@ -8,6 +8,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.17.0] - 2026-12-05
+
+### Added
+- [一键修复] 新增「按报错重新生成 Case」：右键 Case 或点击报告 AI 分析横幅里的「重新生成此 Case」，后端自动汇总该 Case 的真实异常、traceback 报错行与失败断言，让 AI 重写 `inputs / input_order / deps / expect`（全层），再复用 `editCase` 的备份 → 回放验证 → 失败回滚链路；清单与替身桩均受文件守卫保护。 / One-click AI regeneration of a failed case from its real traceback, with backup, replay verification and automatic rollback.
+
 ## [0.16.0] - 2026-12-05
 
 ### Fixed
