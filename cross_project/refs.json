@@ -1,0 +1,45 @@
+{
+  "schema_version": "refs-v1",
+  "refs": [
+    {
+      "id": "Agent-fa06b7c0",
+      "path": "G:\\code\\Zero Touch\\01_GCP\\ZeroTouch-CntralAgent\\Agent.py",
+      "sha256": "fa06b7c09a9d86cf6be935b21e9e13de2ca48fcab6e86572530c6bae1da58322"
+    },
+    {
+      "id": "lambda_function-de573d50",
+      "path": "G:\\code\\Zero Touch\\03_AWS\\ZeroTouch-AWS-Jenkins\\onboardingTerraform-v2\\lambda_code\\certAgent\\lambda_function.py",
+      "sha256": "de573d50b46a200436276397d468205ad5865fd3fde3aa9d5ce53ee457908269"
+    },
+    {
+      "id": "config-322dbe9e",
+      "path": "G:\\code\\Zero Touch\\04_GLB\\glb-agent-version-upgrader\\config.py",
+      "sha256": "322dbe9e483f8469d5eebeff3a035d9d1d60543cea8997b7661e7be2fe14f64e"
+    },
+    {
+      "id": "state-a6ee6460",
+      "path": "G:\\code\\Zero Touch\\04_GLB\\glb-certificate-renewal-master_new\\version-upgrader-service\\src\\state.py",
+      "sha256": "a6ee646007ff0a2bf83ffe9d631dc2ff2533a9b01f1eb996f5df95cf1f523a15"
+    },
+    {
+      "id": "dedup-a246a457",
+      "path": "G:\\code\\Zero Touch\\05_Tools\\zerotouch_issue_manager\\app\\dedup.py",
+      "sha256": "a246a4570d077f86f88f96c400382c92c0f7f0cfb5f3787b7a14d1e3a2a61dad"
+    },
+    {
+      "id": "certificate-1f016455",
+      "path": "G:\\code\\Zero Touch\\05_Tools\\zero-touch-prod-checker-v1.1.0\\src\\ztcheck\\certificate.py",
+      "sha256": "1f016455ebf49e0a1fb4ff7880a473138e95b15e188faa51a4359ec804b8e289"
+    },
+    {
+      "id": "assertions-c9c49bf0",
+      "path": "G:\\code\\Zero Touch\\09_通用黑盒回放框架\\assertions.py",
+      "sha256": "c9c49bf0d47b8be1cf73f99236b3d788d861efedef3a6ee715d79b37da15cf5a"
+    },
+    {
+      "id": "deps-e712ed24",
+      "path": "G:\\code\\Zero Touch\\09_通用黑盒回放框架\\deps.py",
+      "sha256": "e712ed2407251d9087e1db8da148e1144578d8c8dbd357efbf2773bce71095de"
+    }
+  ]
+}

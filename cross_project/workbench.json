@@ -1,0 +1,495 @@
+{
+  "schema_version": "workbench-v1",
+  "name": "reelcase-cross-project-matrix",
+  "_comment": "跨 5 个真实项目的代码块回放矩阵；由 cross_project/build_matrix.py 生成，请勿手工改指纹。",
+  "refs": "cross_project/refs.json",
+  "entries": [
+    {
+      "name": "gcp_joinurl_basic",
+      "path": "G:\\code\\Zero Touch\\01_GCP\\ZeroTouch-CntralAgent\\Agent.py",
+      "kind": "ast_function",
+      "symbol": "joinUrl",
+      "inputs": {
+        "pathList": [
+          "/api/",
+          "v1/",
+          "certs/"
+        ]
+      },
+      "expect": {
+        "return": {
+          "equals": "api/v1/certs"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "gcp_joinurl_empty",
+      "extends": "gcp_joinurl_basic",
+      "inputs": {
+        "pathList": []
+      },
+      "expect": {
+        "return": {
+          "equals": ""
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "gcp_joinurl_none_raises",
+      "path": "G:\\code\\Zero Touch\\01_GCP\\ZeroTouch-CntralAgent\\Agent.py",
+      "kind": "ast_function",
+      "symbol": "joinUrl",
+      "inputs": {
+        "pathList": null
+      },
+      "expect": {
+        "raises": "TypeError",
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "aws_parse_arn",
+      "path": "G:\\code\\Zero Touch\\03_AWS\\ZeroTouch-AWS-Jenkins\\onboardingTerraform-v2\\lambda_code\\certAgent\\lambda_function.py",
+      "kind": "ast_function",
+      "symbol": "parse_arn",
+      "inputs": {
+        "arn": "arn:aws:acm:ap-east-1:123456789012:certificate/abc"
+      },
+      "expect": {
+        "return": {
+          "contains": "123456789012"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "aws_parse_arn_snapshot",
+      "path": "G:\\code\\Zero Touch\\03_AWS\\ZeroTouch-AWS-Jenkins\\onboardingTerraform-v2\\lambda_code\\certAgent\\lambda_function.py",
+      "kind": "ast_function",
+      "symbol": "parse_arn",
+      "inputs": {
+        "arn": "arn:aws:acm:ap-east-1:123456789012:certificate/abc"
+      },
+      "expect": {
+        "snapshot": true,
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "aws_parse_arn_malformed",
+      "path": "G:\\code\\Zero Touch\\03_AWS\\ZeroTouch-AWS-Jenkins\\onboardingTerraform-v2\\lambda_code\\certAgent\\lambda_function.py",
+      "kind": "ast_function",
+      "symbol": "parse_arn",
+      "inputs": {
+        "arn": "not-an-arn"
+      },
+      "expect": {
+        "raises": "IndexError",
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "aws_extract_secret_name",
+      "path": "G:\\code\\Zero Touch\\03_AWS\\ZeroTouch-AWS-Jenkins\\onboardingTerraform-v2\\lambda_code\\certAgent\\lambda_function.py",
+      "kind": "ast_function",
+      "symbol": "extract_secret_name_from_arn",
+      "inputs": {
+        "arn": "arn:aws:secretsmanager:ap-east-1:123456789012:secret:zt-prod-cert-abc123"
+      },
+      "expect": {
+        "return": {
+          "equals": "zt-prod-cert"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "aws_base64_to_string",
+      "path": "G:\\code\\Zero Touch\\03_AWS\\ZeroTouch-AWS-Jenkins\\onboardingTerraform-v2\\lambda_code\\certAgent\\lambda_function.py",
+      "kind": "ast_function",
+      "symbol": "base64_to_string",
+      "inputs": {
+        "base64_string": "aGVsbG8="
+      },
+      "expect": {
+        "return": {
+          "equals": "hello"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "aws_get_nested_value",
+      "path": "G:\\code\\Zero Touch\\03_AWS\\ZeroTouch-AWS-Jenkins\\onboardingTerraform-v2\\lambda_code\\certAgent\\lambda_function.py",
+      "kind": "ast_function",
+      "symbol": "get_nested_value",
+      "inputs": {
+        "data": {
+          "a": {
+            "b": [
+              {
+                "target": "found"
+              }
+            ]
+          }
+        },
+        "key": "target"
+      },
+      "expect": {
+        "return": {
+          "equals": "found"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_version_tuple",
+      "path": "G:\\code\\Zero Touch\\04_GLB\\glb-agent-version-upgrader\\config.py",
+      "kind": "ast_function",
+      "symbol": "version_tuple",
+      "inputs": {
+        "version": "1.2.3"
+      },
+      "expect": {
+        "return": {
+          "type": "tuple"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_version_tuple_invalid",
+      "extends": "glb_version_tuple",
+      "inputs": {
+        "version": "v2-0-1"
+      },
+      "expect": {
+        "return": {
+          "type": "NoneType"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_short_digest16",
+      "path": "G:\\code\\Zero Touch\\04_GLB\\glb-certificate-renewal-master_new\\version-upgrader-service\\src\\state.py",
+      "kind": "ast_function",
+      "symbol": "short_digest16",
+      "inputs": {
+        "digest": "sha256:ABCDEF0123456789abcdef0123456789"
+      },
+      "expect": {
+        "return": {
+          "equals": "abcdef0123456789"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_merge_labels",
+      "path": "G:\\code\\Zero Touch\\04_GLB\\glb-certificate-renewal-master_new\\version-upgrader-service\\src\\state.py",
+      "kind": "ast_function",
+      "symbol": "merge_service_labels",
+      "include_refs": true,
+      "inputs": {
+        "service_obj": {
+          "labels": {
+            "team": "sre"
+          }
+        },
+        "highest_seq": 5,
+        "highest_digest": "sha256:AAAABBBBCCCCDDDD1111222233334444",
+        "phase": "idle"
+      },
+      "expect": {
+        "return": {
+          "equals": {
+            "team": "sre",
+            "zt-upgrader-highest-seq": "5",
+            "zt-upgrader-highest-dgst": "aaaabbbbccccdddd",
+            "zt-upgrader-phase": "idle"
+          }
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "glb_merge_labels_with_last",
+      "extends": "glb_merge_labels",
+      "inputs": {
+        "last_seq": 12,
+        "last_digest": "sha256:1111222233334444aaaabbbbccccdddd"
+      },
+      "expect": {
+        "return": {
+          "equals": {
+            "team": "sre",
+            "zt-upgrader-highest-seq": "5",
+            "zt-upgrader-highest-dgst": "aaaabbbbccccdddd",
+            "zt-upgrader-last-seq": "12",
+            "zt-upgrader-last-dgst": "1111222233334444",
+            "zt-upgrader-phase": "idle"
+          }
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "tools_normalize",
+      "path": "G:\\code\\Zero Touch\\05_Tools\\zerotouch_issue_manager\\app\\dedup.py",
+      "kind": "ast_function",
+      "symbol": "normalize",
+      "inputs": {
+        "value": "Renewal for 10.0.0.1 at 2026-12-05T10:00:00Z"
+      },
+      "deps": {
+        "VARIABLE_PATTERNS": {
+          "kind": "factory",
+          "module": "examples/cross_project_fakes.py",
+          "factory": "make_variable_patterns"
+        }
+      },
+      "expect": {
+        "return": {
+          "equals": "renewal for <ip> at <time>"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "tools_normalize_plain",
+      "extends": "tools_normalize",
+      "inputs": {
+        "value": "  Certificate_Renewal  "
+      },
+      "expect": {
+        "return": {
+          "equals": "certificate_renewal"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "tools_classification_exact",
+      "path": "G:\\code\\Zero Touch\\05_Tools\\zerotouch_issue_manager\\app\\dedup.py",
+      "kind": "ast_function",
+      "symbol": "classification",
+      "inputs": {
+        "score": 0.95,
+        "exact_threshold": 0.9,
+        "possible_threshold": 0.6
+      },
+      "expect": {
+        "return": {
+          "equals": "exact_duplicate"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "tools_classification_possible",
+      "extends": "tools_classification_exact",
+      "inputs": {
+        "score": 0.7
+      },
+      "expect": {
+        "return": {
+          "equals": "possible_duplicate"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "tools_classification_unique",
+      "extends": "tools_classification_exact",
+      "inputs": {
+        "score": 0.3
+      },
+      "expect": {
+        "return": {
+          "equals": "unique"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "tools_dns_match_wildcard",
+      "path": "G:\\code\\Zero Touch\\05_Tools\\zero-touch-prod-checker-v1.1.0\\src\\ztcheck\\certificate.py",
+      "kind": "ast_function",
+      "symbol": "_dns_match",
+      "inputs": {
+        "pattern": "*.example.com",
+        "hostname": "api.example.com"
+      },
+      "expect": {
+        "return": {
+          "equals": true
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "tools_dns_match_mismatch",
+      "extends": "tools_dns_match_wildcard",
+      "inputs": {
+        "hostname": "api.example.org"
+      },
+      "expect": {
+        "return": {
+          "equals": false
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "tools_payload_hash",
+      "path": "G:\\code\\Zero Touch\\05_Tools\\zerotouch_issue_manager\\app\\dedup.py",
+      "kind": "ast_function",
+      "symbol": "payload_hash",
+      "inputs": {
+        "payload": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "expect": {
+        "return": {
+          "equals": "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "fw_pretty_text",
+      "path": "G:\\code\\Zero Touch\\09_通用黑盒回放框架\\assertions.py",
+      "kind": "ast_function",
+      "symbol": "_pretty_text",
+      "inputs": {
+        "value": {
+          "b": 1,
+          "a": 2
+        }
+      },
+      "expect": {
+        "return": {
+          "equals": "{\n  \"a\": 2,\n  \"b\": 1\n}"
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "fw_match_pattern_regex",
+      "path": "G:\\code\\Zero Touch\\09_通用黑盒回放框架\\assertions.py",
+      "kind": "ast_function",
+      "symbol": "_match_pattern",
+      "inputs": {
+        "message": "renewal failed at step 3",
+        "pattern": "re:step \\d+"
+      },
+      "expect": {
+        "return": {
+          "equals": true
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "fw_exception_matches",
+      "path": "G:\\code\\Zero Touch\\09_通用黑盒回放框架\\assertions.py",
+      "kind": "ast_function",
+      "symbol": "_exception_matches",
+      "inputs": {
+        "exception": {
+          "type": "ValueError",
+          "framework_error": false
+        },
+        "expected_name": "Exception"
+      },
+      "expect": {
+        "return": {
+          "equals": true
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    },
+    {
+      "name": "fw_json_safe",
+      "path": "G:\\code\\Zero Touch\\09_通用黑盒回放框架\\deps.py",
+      "kind": "ast_function",
+      "symbol": "_json_safe",
+      "inputs": {
+        "value": [
+          1,
+          2
+        ]
+      },
+      "expect": {
+        "return": {
+          "equals": [
+            1,
+            2
+          ]
+        },
+        "logs_none": [
+          "Traceback"
+        ]
+      }
+    }
+  ],
+  "options": {
+    "timeout": 30,
+    "allow_sha256_mismatch": false
+  }
+}

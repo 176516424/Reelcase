@@ -1,0 +1,24 @@
+{
+  "total_cases": 26,
+  "checks": [
+    {
+      "scenario": "snapshot baseline",
+      "first_run_pass": true,
+      "second_run_pass": true,
+      "baseline_created": true,
+      "baseline": "G:\\code\\Zero Touch\\testforge-vscode\\snapshots\\aws_parse_arn_snapshot.snapshot.json"
+    },
+    {
+      "scenario": "negative control",
+      "exit_nonzero": true,
+      "case_marked_fail": true,
+      "summary": "汇总: 25/26 通过"
+    },
+    {
+      "scenario": "source drift",
+      "bridge_ok": true,
+      "status": "drifted",
+      "detected": true
+    }
+  ]
+}
