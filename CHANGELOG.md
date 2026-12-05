@@ -3,6 +3,11 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.7.1] - 2026-12-05
+
+### Fixed
+- Windows first-run breakage: the default interpreter `reelcase.pythonPath` was `python3`, which does not exist on Windows (`spawn python3 ENOENT`), so AI workbench generation / Run All / every bridge call failed immediately. Now an empty setting triggers a real probe (`python -c "print(1)"`) over a platform-aware candidate list (Windows: python → py → python3; others: python3 → python); an explicitly configured path still wins.
+
 ## [0.7.0] - 2026-12-05
 
 Theme: Python-only depth — coverage closed loop, Case diffing, tolerant recording.

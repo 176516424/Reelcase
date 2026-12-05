@@ -5,7 +5,7 @@
 const vscode = require('vscode');
 const path = require('path');
 const fs = require('fs');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const blackboxUI = require('./blackbox-ui');
 
 let outputChannel;
@@ -22,10 +22,24 @@ function log(line) {
   outputChannel.appendLine(`[${ts}] ${line}`);
 }
 
-/** 获取 python 解释器：配置值，回退到 python3.11 / python3 / python */
+/**
+ * 解析 Python 解释器：显式配置优先；未配置时按平台探测候选命令，
+ * 用 spawnSync 实际跑 `python -c "print(1)"` 验证可用（Windows 上
+ * `python3` 通常不存在——v0.7.0 默认 python3 导致开箱 ENOENT，0.7.1 修复）。
+ */
 function pythonPath() {
-  const configured = vscode.workspace.getConfiguration('reelcase').get('pythonPath', 'python3');
-  return configured || 'python3';
+  const configured = vscode.workspace.getConfiguration('reelcase').get('pythonPath', '');
+  if (configured) return configured;
+  const candidates = process.platform === 'win32' ? ['python', 'py', 'python3'] : ['python3', 'python'];
+  for (const candidate of candidates) {
+    try {
+      const probe = spawnSync(candidate, ['-c', 'print(1)'], { timeout: 5000, encoding: 'utf8' });
+      if (probe.status === 0) return candidate;
+    } catch (err) {
+      // 探测失败（ENOENT 等）继续试下一个候选
+    }
+  }
+  return candidates[0];
 }
 
 /** Blackbox 解释器统一由 blackbox-ui.js 基于 findRoot() 选中的同一份 .blackboxrc 解析。 */
