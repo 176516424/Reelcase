@@ -78,6 +78,27 @@ function aiSettings() {
 }
 
 /**
+ * 从可能被业务 print 污染的 stdout 中解析 bridge 响应。
+ * 从末尾向前找以 { 开头的可解析行，容忍 daemon 线程残留输出。
+ */
+function parseBridgeResponse(stdout) {
+  const lines = String(stdout || '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object' && Object.prototype.hasOwnProperty.call(parsed, 'ok')) {
+        return parsed;
+      }
+    } catch (_) {
+      // 业务 print 噪音或半截行，继续向前找。
+    }
+  }
+  return null;
+}
+
+/**
  * 调用 bridge.py。req 为命令对象；onProgress 接收 stderr 进度行。
  * 返回 Promise，resolve 为 data，reject 为 Error。
  */
@@ -117,13 +138,12 @@ function callBridge(req, onProgress, interpreter) {
       // 忽略：close 事件负责给出最终的成功/失败结果。
     });
     child.on('close', (code) => {
-      let resp;
-      try {
-        resp = JSON.parse(stdout.trim().split('\n').pop());
-      } catch (e) {
-        return reject(new Error(`bridge 返回非 JSON（exit ${code}）：${stderr || stdout}`));
+      const resp = parseBridgeResponse(stdout);
+      if (!resp) {
+        const detail = stdout.trim() ? stdout : (stderr || '(空输出)');
+        return reject(new Error(`bridge 未返回合法 JSON 响应（exit ${code}）：${detail}`));
       }
-      if (!resp.ok) return reject(new Error(resp.error || '未知错误'));
+      if (!resp.ok) return reject(new Error(resp.error || `bridge 返回失败（exit ${code}）`));
       resolve(resp.data);
     });
     child.stdin.write(JSON.stringify(req));
@@ -490,6 +510,7 @@ module.exports = {
   activate,
   deactivate,
   callBridge,
+  parseBridgeResponse,
   aiSettings,
   casePromptEligible,
   pythonFunctionAtSelection,

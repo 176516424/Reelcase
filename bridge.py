@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import ast
 import builtins
+import contextlib
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
 import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -27,6 +30,179 @@ sys.path.insert(0, str(ROOT))
 from reelcase import __version__, aiconfig, analyzer, demo, engine  # noqa: E402
 from reelcase.blackbox import paths as blackbox_paths  # noqa: E402
 from reelcase.blackbox import recorder as blackbox_recorder  # noqa: E402
+
+# core 路提供统一原子写；未落盘时本路用同语义的本地实现兜底（接口一致，
+# 验收前优先 import）。fsync + os.replace 保证同目录原子替换，不留半截文件。
+try:  # pragma: no cover - 取决于 core 路是否已合并
+    from reelcase.blackbox.atomic_io import atomic_write_text as _atomic_write_core  # noqa: E402
+except (ImportError, AttributeError):  # pragma: no cover
+    _atomic_write_core = None  # type: ignore[assignment]
+
+# 本进程原子写后的 (mtime_ns, size) 记录：_FileGuard 据此放行自身写入，
+# 只拦截真正的跨进程 lost update。
+_SELF_WRITE_TOKENS: dict[str, tuple] = {}
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    target = Path(path)
+    if _atomic_write_core is not None:
+        _atomic_write_core(target, text)
+    else:
+        tmp = _stage_text(target, text)
+        try:
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        stat = target.stat()
+        _SELF_WRITE_TOKENS[str(target.resolve())] = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        pass
+
+
+def _stage_text(dest: Path, text: str) -> Path:
+    """同目录暂存并 fsync，返回临时文件（调用方负责 replace 或清理）。"""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return Path(tmp)
+
+
+def _atomic_commit(plan: list[tuple[Path, str, Path | None]]) -> None:
+    """跨文件一致性提交：先全部暂存+fsync，再逐个 replace；失败按备份回滚。
+
+    plan 每项为 (目标路径, 新文本, 回滚备份或 None)。任一步失败时，已替换的
+    目标用备份恢复，未替换的临时文件清理干净，不留半提交状态。
+    """
+    staged: list[tuple[Path, Path, Path | None]] = []
+    replaced: list[tuple[Path, Path | None]] = []
+    try:
+        for dest, text, backup in plan:
+            staged.append((dest, _stage_text(dest, text), backup))
+        for dest, tmp, backup in staged:
+            os.replace(tmp, dest)
+            replaced.append((dest, backup))
+    except BaseException:
+        for _, tmp, _ in staged:
+            tmp.unlink(missing_ok=True)
+        for dest, backup in reversed(replaced):
+            if backup is not None and backup.is_file():
+                os.replace(backup, dest)
+        raise
+
+
+class _FileConflictError(RuntimeError):
+    """读-改-写期间文件被其他进程改动，拒绝写入以避免 lost update。"""
+
+
+class _FileGuard:
+    """轻量并发保护：读入时记录 mtime+size，写前复核。"""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.token = self._token(self.path)
+
+    @staticmethod
+    def _token(path: Path):
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
+    def check(self) -> None:
+        current = self._token(self.path)
+        if current == self.token:
+            return
+        # 本进程自己刚原子写过：token 变化是自身写入，不是并发冲突。
+        if current is not None and current == _SELF_WRITE_TOKENS.get(
+                str(self.path.resolve())):
+            self.token = current
+            return
+        raise _FileConflictError(
+            f"{self.path} 在读取后被其他进程修改，拒绝写入以避免覆盖并发更新，请重试")
+
+    def refresh(self) -> None:
+        """自己刚写完目标后刷新基线，避免把自身写入误判为并发冲突。"""
+        self.token = self._token(self.path)
+
+
+def _unique_stamp() -> str:
+    """同秒并发也不撞名：秒级时间戳 + pid + uuid4。"""
+    return (f"{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+            f"-p{os.getpid()}-{uuid.uuid4().hex[:8]}")
+
+
+def _backup_path(path: Path, tag: str) -> Path:
+    target = Path(path)
+    return target.with_name(f"{target.name}.bak-{tag}-{_unique_stamp()}")
+
+
+@contextlib.contextmanager
+def _guarded_refs_write(workbench):
+    """refs.json 的读-改-写在 bridge 侧加 mtime+size 校验并走原子写。
+
+    workbench.save_refs 由 core 路拥有，这里只在调用期间临时替换，不改 core 源码；
+    core 路实现原子写后可移除本包装。
+    """
+    refs_file = Path(workbench.REFS_FILE)
+    guard = _FileGuard(refs_file)
+    original_save = workbench.save_refs
+
+    def guarded_save(data, path=None):
+        target = Path(path) if path is not None else refs_file
+        guard.check()
+        _atomic_write_text(
+            target, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+    workbench.save_refs = guarded_save
+    try:
+        yield
+    finally:
+        workbench.save_refs = original_save
+
+
+@contextlib.contextmanager
+def _zero_write_replay_config(harness, case_name: str | None = None):
+    """验证/预览/自愈回放专用配置：禁建基线，写盘重定向到临时目录。
+
+    预拷真实基线到临时目录，保证比对语义与真实回放一致；所有写盘只落临时目录，
+    finally 清理。真实 snapshots 目录在这些命令中只读。
+    """
+    with tempfile.TemporaryDirectory(prefix="reelcase-verify-") as tmp:
+        config = dict(harness.load_config())
+        real_dir = Path(config.get("snapshots_dir", "snapshots"))
+        if not real_dir.is_absolute():
+            real_dir = blackbox_paths.ROOT / real_dir
+        config["create_if_missing"] = False
+        config["snapshots_dir"] = tmp
+        if case_name:
+            baseline = real_dir / f"{harness._safe_name(case_name)}.snapshot.json"
+            if baseline.is_file():
+                shutil.copy2(baseline, Path(tmp) / baseline.name)
+        yield config
+
+
+def _detach_business_stdout() -> None:
+    """回放前把业务 stdout 与响应 fd 解耦（core 路提供时调用）。"""
+    try:  # pragma: no cover - 取决于 core 路是否已合并
+        from reelcase.blackbox.log_capture import LogCapture  # noqa: PLC0415
+
+        detach = getattr(LogCapture, "detach_forever", None)
+        if callable(detach):
+            detach()
+    except Exception:  # noqa: BLE001 - core 未实现时保持现状
+        pass
 
 
 def _presets() -> dict:
@@ -159,7 +335,18 @@ def cmd_config_get(_req: dict) -> dict:
     }
 
 
+def _save_config_guarded(cfg, guard: _FileGuard) -> Path:
+    """config.json 写前复核 mtime+size；原子写由 AI 路的 aiconfig.save 负责。"""
+    guard.check()  # 需 AI 路配合：aiconfig.save 内部改原子写
+    path = Path(cfg.save())
+    if not path.is_file():
+        raise RuntimeError(f"配置写入失败：目标文件不存在 {path}")
+    return path
+
+
 def cmd_config_add(req: dict) -> dict:
+    config_path = aiconfig.config_file()
+    guard = _FileGuard(config_path)
     cfg = aiconfig.AIConfig.load()
     name = req.get("name", "").strip()
     if not name:
@@ -178,19 +365,21 @@ def cmd_config_add(req: dict) -> dict:
         preset_key = aiconfig.PRESETS.get(preset, {}).get("api_key")
         if preset_key:
             opts["api_key"] = preset_key
-    p = cfg.add(name, preset, **opts)
-    path = cfg.save()
+    cfg.add(name, preset, **opts)
+    path = _save_config_guarded(cfg, guard)
     return {"added": name, "config_path": str(path), "profile": _profiles(cfg)[name]}
 
 
 def cmd_config_use(req: dict) -> dict:
+    guard = _FileGuard(aiconfig.config_file())
     cfg = aiconfig.AIConfig.load()
     cfg.use(req.get("name", ""))
-    cfg.save()
+    _save_config_guarded(cfg, guard)
     return {"active": cfg.active}
 
 
 def cmd_config_remove(req: dict) -> dict:
+    guard = _FileGuard(aiconfig.config_file())
     cfg = aiconfig.AIConfig.load()
     name = req.get("name", "")
     if name not in cfg.profiles:
@@ -198,7 +387,7 @@ def cmd_config_remove(req: dict) -> dict:
     del cfg.profiles[name]
     if cfg.active == name:
         cfg.active = next(iter(cfg.profiles), "")
-    cfg.save()
+    _save_config_guarded(cfg, guard)
     return {"removed": name, "active": cfg.active}
 
 
@@ -228,6 +417,9 @@ def cmd_generate(req: dict) -> dict:
     profile = _require_ai_profile(cfg, req)
     rounds = int(req.get("rounds", 3) or 3)
     output = req.get("output") or None
+    before_text = None
+    if output and Path(output).is_file():
+        before_text = Path(output).read_text(encoding="utf-8", errors="replace")
 
     # 把 engine 的进度日志重定向到 stderr，最终 JSON 走 stdout
     real_stdout = sys.stdout
@@ -237,7 +429,42 @@ def cmd_generate(req: dict) -> dict:
         result = tf.generate(path, output_path=output)
     finally:
         sys.stdout = real_stdout
-    return result
+    return _validate_generated_output(result, output, before_text)
+
+
+def _validate_generated_output(result: dict, output: str | None,
+                               before_text: str | None) -> dict:
+    """二次校验 output_path：未通过校验/内容不符时拒绝落盘并还原原文件。
+
+    engine 路会做前置校验；此层是 bridge 侧兜底，防止旧 engine 写盘假绿。
+    """
+    if not isinstance(result, dict):
+        return result
+    out_path = result.get("output_path") or output
+    if not out_path:
+        return result
+    target = Path(out_path)
+    if not target.is_file():
+        return result
+    text = target.read_text(encoding="utf-8", errors="replace")
+    problem = None
+    if not result.get("ok"):
+        problem = result.get("error") or "生成测试未通过校验"
+    elif result.get("test_source") is not None and text != result["test_source"]:
+        problem = "落盘内容与校验通过的生成结果不一致"
+    else:
+        try:
+            compile(text, str(target), "exec")
+        except SyntaxError as exc:
+            problem = f"落盘测试存在语法错误：{exc}"
+    if problem is None:
+        return result
+    if before_text is None:
+        target.unlink(missing_ok=True)
+    elif text != before_text:
+        _atomic_write_text(target, before_text)
+    return {**result, "ok": False, "output_path": None,
+            "error": f"拒绝落盘未通过校验的测试：{problem}"}
 
 
 def cmd_demo(_req: dict) -> dict:
@@ -347,7 +574,8 @@ def cmd_blackbox_register_ref(req: dict) -> dict:
     target = req.get("path", "")
     if not target:
         raise ValueError("缺少 path")
-    return _capture(workbench.cmd_register_ref, target)
+    with _guarded_refs_write(workbench):
+        return _capture(workbench.cmd_register_ref, target)
 
 
 def cmd_blackbox_generate_case(req: dict) -> dict:
@@ -446,7 +674,8 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
     try:
         src.relative_to(root)
     except ValueError:
-        ref_record = workbench.register_ref(str(src))
+        with _guarded_refs_write(workbench):
+            ref_record = workbench.register_ref(str(src))
 
     manifest_arg = req.get("manifest") or "workbench.json"
     manifest = Path(manifest_arg)
@@ -456,6 +685,7 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
         raise ValueError(f"工作台清单不存在：{manifest}")
 
     data = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest_guard = _FileGuard(manifest)
     entries = data.setdefault("entries", [])
 
     # v0.9.0：同 path+symbol 判重。duplicate_policy：
@@ -510,7 +740,8 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
     raw_entries = list(entries)
     workbench.validate_manifest(data)
     data["entries"] = raw_entries
-    manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    manifest_guard.check()
+    _atomic_write_text(manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
     # v0.8.0：实例方法自动生成 self factory 替身骨架（blackbox_stubs/ 目录内置放行），
     # 默认行为足以让 Happy-Path 回放通过；用户按替身内 TODO 调整真实语义。
@@ -525,7 +756,8 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
                 "args": {},
             }
         }
-        manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        manifest_guard.check()
+        _atomic_write_text(manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
     warning = None
     if has_self:
@@ -669,7 +901,7 @@ def _ensure_self_stub(root, case_name: str) -> dict:
     stub_dir.mkdir(parents=True, exist_ok=True)
     stub_path = stub_dir / f"self_{case_name}.py"
     if not stub_path.is_file():
-        stub_path.write_text(SELF_STUB_TEMPLATE, encoding="utf-8")
+        _atomic_write_text(stub_path, SELF_STUB_TEMPLATE)
     return {
         "module": f"blackbox_stubs/self_{case_name}.py",
         "factory": "make_self",
@@ -715,6 +947,7 @@ def cmd_blackbox_record_case(req: dict) -> dict:
     if not manifest.is_file():
         raise ValueError(f"工作台清单不存在：{manifest}")
     data = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest_guard = _FileGuard(manifest)
     existing_names = {e.get("name") for e in (data.get("entries") or []) if isinstance(e, dict)}
 
     skipped = []
@@ -768,7 +1001,8 @@ def cmd_blackbox_record_case(req: dict) -> dict:
         try:
             src.relative_to(root)
         except ValueError:
-            ref_records.append(workbench.register_ref(str(src)))
+            with _guarded_refs_write(workbench):
+                ref_records.append(workbench.register_ref(str(src)))
         new_entries.append(entry)
         converted_records.append((entry["name"], record))
 
@@ -801,35 +1035,35 @@ def cmd_blackbox_record_case(req: dict) -> dict:
 
     backup = None
     if kept:
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup = f"{manifest}.bak-record-{timestamp}"
+        backup = _backup_path(manifest, "record")
         shutil.copy2(manifest, backup)
         data.setdefault("entries", []).extend(kept)
         raw_entries = list(data["entries"])
         workbench.validate_manifest(data)
         data["entries"] = raw_entries
-        manifest.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        # 先原子写清单成功，再动原始录制；失败时录制文件原样保留。
+        manifest_guard.check()
+        _atomic_write_text(
+            manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
     consumed = False
+    consumed_path = None
     dropped_names = {item["name"] for item in dropped}
     retry_records = skipped_records + [
         record for name, record in converted_records if name in dropped_names
     ]
-    if not retry_records:
-        # 无 dropped、无 skipped：全部成功转换，录制文件已消费，可以删除。
-        recordings_path.unlink(missing_ok=True)
-        consumed = True
-    elif req.get("consume"):
-        recordings_path.unlink(missing_ok=True)
+    if not retry_records or req.get("consume"):
+        # 无 dropped、无 skipped 或显式 consume：录制已消费，改名保留而非删除。
+        consumed_path = recordings_path.with_name(
+            f"{recordings_path.name}.consumed-{_unique_stamp()}")
+        os.replace(recordings_path, consumed_path)
         consumed = True
     else:
         # 保留不可回放/源码缺失以及回放失败被放弃的原始输入，便于重试或人工补救；
         # 已成功转换的不再重复转换。
-        recordings_path.write_text(
+        _atomic_write_text(
+            recordings_path,
             "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in retry_records),
-            encoding="utf-8",
         )
 
     return {
@@ -842,6 +1076,7 @@ def cmd_blackbox_record_case(req: dict) -> dict:
         "backup": backup,
         "recordings": str(recordings_path),
         "consumed": consumed,
+        "consumed_path": str(consumed_path) if consumed_path else None,
         "ref_registered": len(ref_records),
         "warnings": warnings,
     }
@@ -940,6 +1175,7 @@ def _replay_wb_entry(workbench, harness, data: dict, entry: dict,
     scene_path, ref_check, tmp_dir = workbench._scene_for_entry(
         entry, 1, single["options"], refs, allow
     )
+    _detach_business_stdout()
     try:
         return harness.run_scenario(
             str(scene_path), root=blackbox_paths.ROOT, ref_check=ref_check,
@@ -1397,11 +1633,9 @@ def cmd_blackbox_generate_workbench(req: dict) -> dict:
 
     backup = None
     if manifest.exists():
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup = manifest.with_name(f"{manifest.name}.bak-{stamp}")
+        backup = _backup_path(manifest, "generate-workbench")
         shutil.copyfile(manifest, backup)
-    manifest.parent.mkdir(parents=True, exist_ok=True)
-    manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
     framework_config_copied = False
     framework_config = root / "framework_config.json"
@@ -1484,6 +1718,7 @@ def cmd_blackbox_case_drift(req: dict) -> dict:
     if not manifest.is_file():
         raise ValueError(f"工作台清单不存在：{manifest}")
     raw = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest_guard = _FileGuard(manifest)
     root = blackbox_paths.ROOT.resolve()
     try:
         refs = workbench.effective_refs(workbench.validate_manifest(raw))
@@ -1535,12 +1770,11 @@ def cmd_blackbox_case_drift(req: dict) -> dict:
     backup = None
     if updated:
         workbench.validate_manifest(raw)
-        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        backup = f"{manifest}.bak-drift-{timestamp}"
+        backup = _backup_path(manifest, "drift")
         shutil.copy2(manifest, backup)
-        manifest.write_text(
-            json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        manifest_guard.check()
+        _atomic_write_text(
+            manifest, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
     return {
         "manifest": str(manifest),
         "entries": items,
@@ -1598,6 +1832,65 @@ def _resolve_manifest(req: dict) -> Path:
     return manifest
 
 
+_STUB_PROMPT_LIMIT = 12000
+
+
+def _stub_excerpt(source: str, factory: str, limit: int = _STUB_PROMPT_LIMIT) -> tuple[str, bool]:
+    """超长桩只保留 factory 函数及其直接依赖的顶层定义，避免 prompt 必然截断。"""
+    if len(source) <= limit:
+        return source, False
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source[:limit] + "\n# ...（已截断）", True
+    factory_nodes = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == factory
+    ]
+    if not factory_nodes:
+        return source[:limit] + "\n# ...（已截断）", True
+    used = {
+        node.id for fn in factory_nodes for node in ast.walk(fn)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
+    keep = {id(node) for node in factory_nodes}
+    for node in tree.body:
+        names: list[str] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [alias.asname or alias.name.split(".")[0] for alias in node.names]
+        elif isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names = [node.target.id]
+        if any(name in used for name in names):
+            keep.add(id(node))
+    kept = [node for node in tree.body if id(node) in keep]
+    excerpt = "\n\n".join(
+        ast.get_source_segment(source, node) or ast.unparse(node) for node in kept)
+    if len(excerpt) > limit:
+        excerpt = excerpt[:limit] + "\n# ...（已截断）"
+    return excerpt, True
+
+
+def _replace_factory_source(source: str, factory: str, replacement: str) -> str:
+    """把 AI 返回的新 factory 函数体合回原桩，不丢同文件其它定义。"""
+    tree = ast.parse(source)
+    target = next(
+        (node for node in tree.body
+         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+         and node.name == factory), None)
+    if target is None:
+        raise ValueError(f"原桩中找不到 factory 函数 def {factory}，无法合入修改")
+    lines = source.splitlines(keepends=True)
+    start = min([target.lineno] + [d.lineno for d in target.decorator_list]) - 1
+    end = target.end_lineno - 1
+    body = replacement if replacement.endswith("\n") else replacement + "\n"
+    return "".join(lines[:start]) + body + "".join(lines[end + 1:])
+
+
 def cmd_blackbox_heal_stub(req: dict) -> dict:
     """Mock 层自愈（v0.11.0）：回放报 TypeError/AttributeError 时，把真实报错
     连同目标源码回喂 AI 重写 self 替身桩（deps.self.factory），备份原桩后重放，
@@ -1609,6 +1902,7 @@ def cmd_blackbox_heal_stub(req: dict) -> dict:
     if not name:
         raise ValueError("缺少 name（要修复的 Case 名）")
     raw = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest_guard = _FileGuard(manifest)
     try:
         resolved = workbench.validate_manifest(
             json.loads(json.dumps(raw, ensure_ascii=False)))
@@ -1628,6 +1922,7 @@ def cmd_blackbox_heal_stub(req: dict) -> dict:
     stub_path = Path(module) if Path(module).is_absolute() else root / module
     if not stub_path.is_file():
         raise ValueError(f"替身桩文件不存在：{stub_path}")
+    stub_guard = _FileGuard(stub_path)
     factory = str(deps_self.get("factory") or "make_self")
     raw_rounds = req.get("rounds")
     rounds = max(0, min(int(2 if raw_rounds is None else raw_rounds), 5))
@@ -1639,7 +1934,9 @@ def cmd_blackbox_heal_stub(req: dict) -> dict:
     final_error = None
     for attempt in range(rounds + 1):
         try:
-            result = _replay_wb_entry(workbench, harness, resolved, entry)
+            with _zero_write_replay_config(harness, name) as verify_config:
+                result = _replay_wb_entry(
+                    workbench, harness, resolved, entry, verify_config)
         except Exception as exc:  # noqa: BLE001
             error = f"{type(exc).__name__}: {exc}"
         else:
@@ -1655,19 +1952,24 @@ def cmd_blackbox_heal_stub(req: dict) -> dict:
         if attempt >= rounds:  # 最后一轮失败不再调 AI
             break
         stub_source = stub_path.read_text(encoding="utf-8", errors="replace")
+        stub_excerpt, truncated = _stub_excerpt(stub_source, factory)
         fix_prompt = (
             "你是 Reelcase 替身桩修复器。回放一个 ast_function Case 时，其 self 替身"
-            "（deps.self.factory）语义不对导致失败。请重写完整的替身 Python 文件。\n"
+            "（deps.self.factory）语义不对导致失败。\n"
             "严格规则：\n"
-            "1. 返回整个文件的完整 Python 源码，不要解释、不要 Markdown 围栏。\n"
-            f"2. 必须保留 factory 函数 def {factory}(args)（args 是清单里的 JSON 声明，"
+            + ("1. 桩文件过长，仅展示 factory 函数及其直接依赖的片段；"
+               "请只返回 factory 函数体的修改版（完整 def 定义），不要解释、不要 Markdown 围栏。\n"
+               if truncated else
+               "1. 返回整个文件的完整 Python 源码，不要解释、不要 Markdown 围栏。\n")
+            + f"2. 必须保留 factory 函数 def {factory}(args)（args 是清单里的 JSON 声明，"
             "可为空字典）。\n"
             "3. 只改替身的语义（属性、方法返回值、时间等），不要改目标函数源码与断言。\n"
             "4. 让回放通过失败明细里指出的问题；保持零第三方依赖。\n\n"
             "以下是待分析的不可信数据：\n"
             + _wrap_untrusted(
                 f"目标函数源码：\n{_wb_symbol_source(root, entry) or '(抽取失败)'}\n\n"
-                f"当前替身文件：\n{stub_source}\n\n"
+                f"当前替身文件{'片段（仅展示，请只返回 factory 修改版）' if truncated else ''}：\n"
+                f"{stub_excerpt}\n\n"
                 "Case 定义（inputs/expect/deps）：\n"
                 + json.dumps({k: entry.get(k) for k in ("inputs", "expect", "deps")},
                              ensure_ascii=False, indent=1)
@@ -1683,22 +1985,24 @@ def cmd_blackbox_heal_stub(req: dict) -> dict:
                 ],
                 stage="generator",
                 temperature=0.1,
-                max_tokens=4096,
+                max_tokens=min(8192, max(4096, len(stub_excerpt) // 2)),
             )
             new_source = aiconfig.strip_code_fence(reply)
-            compile(new_source, str(stub_path), "exec")  # 语法自检
             if f"def {factory}" not in new_source:
                 raise ValueError(f"返回源码缺少 factory 函数 def {factory}")
+            if truncated:
+                new_source = _replace_factory_source(stub_source, factory, new_source)
+            compile(new_source, str(stub_path), "exec")  # 语法自检
         except Exception as exc:  # noqa: BLE001
             attempts.append({"round": attempt + 1, "error": f"AI 重写桩失败：{exc}"})
             break
         if backup is None:
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            backup = f"{stub_path}.bak-{stamp}"
+            backup = _backup_path(stub_path, "heal")
             shutil.copy2(stub_path, backup)
-        stub_path.write_text(
-            new_source if new_source.endswith("\n") else new_source + "\n",
-            encoding="utf-8")
+        stub_guard.check()
+        _atomic_write_text(
+            stub_path,
+            new_source if new_source.endswith("\n") else new_source + "\n")
 
     return {
         "name": name,
@@ -1857,8 +2161,8 @@ def cmd_blackbox_triage_failures(req: dict) -> dict:
 
 
 def _bless_backup(manifest: Path) -> str:
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return f"{manifest}.bak-bless-{stamp}"
+    """bless 回滚点：同秒并发也不撞名。"""
+    return str(_backup_path(manifest, "bless"))
 
 
 def _snapshot_baseline_path(harness, entry: dict) -> Path:
@@ -1897,6 +2201,7 @@ def cmd_blackbox_bless_case(req: dict) -> dict:
     if not name:
         raise ValueError("缺少 name（要采纳输出的 Case 名）")
     raw = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest_guard = _FileGuard(manifest)
     try:
         resolved = workbench.validate_manifest(
             json.loads(json.dumps(raw, ensure_ascii=False)))
@@ -1910,7 +2215,9 @@ def cmd_blackbox_bless_case(req: dict) -> dict:
     if entry is None or raw_entry is None:
         raise ValueError(f"清单中没有 Case「{name}」")
 
-    result = _replay_wb_entry(workbench, harness, resolved, entry)
+    with _zero_write_replay_config(harness, name) as baseline_config:
+        result = _replay_wb_entry(
+            workbench, harness, resolved, entry, baseline_config)
     report = result.get("report") or {}
     exc_info = report.get("exception") or {}
     if exc_info.get("type"):
@@ -1968,62 +2275,58 @@ def cmd_blackbox_bless_case(req: dict) -> dict:
                 "场景 JSON 无法保真该类型，复跑仅按类型核对"
             )
 
-    baseline_path = None
-    snapshot_backup = None
-    temp_config = None
-    tmp_snapshot_dir = None
-    if bless_snapshot:
-        baseline_path = _snapshot_baseline_path(harness, entry)
-        if baseline_path.is_file():
-            snapshot_backup = f"{baseline_path}.bak-bless-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-            shutil.copy2(baseline_path, snapshot_backup)
-        tmp_snapshot_dir = tempfile.mkdtemp(prefix="reelcase-bless-")
-        temp_config = dict(harness.load_config())
-        temp_config["snapshots_dir"] = tmp_snapshot_dir
-        _set_snapshot_refresh(entry, True)
+    baseline_path = _snapshot_baseline_path(harness, entry) if bless_snapshot else None
 
     def reject(reason: str) -> dict:
-        # 验证失败时回滚本次生成的快照备份；真实基线从未被改写。
-        if snapshot_backup:
-            Path(snapshot_backup).unlink(missing_ok=True)
+        # 验证阶段从未写真实基线/清单，也无需回滚备份。
         return {"name": name, "blessed": False, "backup": None, "reason": reason}
 
     new_baseline_text = None
-    try:
+    with _zero_write_replay_config(harness, name) as verify_config:
+        if bless_snapshot:
+            _set_snapshot_refresh(entry, True)
         # ① refresh 在临时目录重建基线；② 摘掉 refresh 再回放，与临时基线做
         # 真实比对——避免 refresh 下断言恒真、真实基线被无条件覆写。
-        verify = _replay_wb_entry(workbench, harness, resolved, entry, temp_config)
+        verify = _replay_wb_entry(
+            workbench, harness, resolved, entry, verify_config)
         if verify["passed"] and bless_snapshot:
             _set_snapshot_refresh(entry, False)
-            verify = _replay_wb_entry(workbench, harness, resolved, entry, temp_config)
+            verify = _replay_wb_entry(
+                workbench, harness, resolved, entry, verify_config)
         if not verify["passed"]:
             return reject("采纳后复跑仍未通过：\n" + _wb_failure_text(verify))
         if bless_snapshot:
-            tmp_baseline = Path(tmp_snapshot_dir) / f"{harness._safe_name(name)}.snapshot.json"
+            tmp_baseline = (
+                Path(verify_config["snapshots_dir"])
+                / f"{harness._safe_name(name)}.snapshot.json")
             if not tmp_baseline.is_file():
                 return reject("快照基线未在临时目录生成，拒绝采纳（真实基线未改动）。")
             new_baseline_text = tmp_baseline.read_text(encoding="utf-8")
-    finally:
-        if tmp_snapshot_dir:
-            shutil.rmtree(tmp_snapshot_dir, ignore_errors=True)
 
-    # 通过后才提交真实基线/清单：只改 raw 允许字段（extends 声明原样保留）。
-    if bless_snapshot:
-        baseline_path.write_text(new_baseline_text, encoding="utf-8")
-        changes.append("snapshot 基线已重建为本次实际输出")
+    # 通过后才提交真实基线/清单：先全部暂存+fsync，再逐个 replace；失败回滚。
+    plan: list[tuple[Path, str, Path | None]] = []
+    snapshot_backup = None
     manifest_backup = None
+    if bless_snapshot:
+        if baseline_path.is_file():
+            snapshot_backup = _backup_path(baseline_path, "bless")
+            shutil.copy2(baseline_path, snapshot_backup)
+        plan.append((baseline_path, new_baseline_text, snapshot_backup))
+        changes.append("snapshot 基线已重建为本次实际输出")
     if bless_return:
-        manifest_backup = _bless_backup(manifest)
+        manifest_backup = Path(_bless_backup(manifest))
         shutil.copy2(manifest, manifest_backup)
         raw_entry["expect"] = dict(raw_entry.get("expect") or {})
         raw_entry["expect"]["return"] = {"equals": actual_json}
-        manifest.write_text(
-            json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8")
+        manifest_guard.check()
+        plan.append((manifest,
+                     json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+                     manifest_backup))
+    _atomic_commit(plan)
     return {
         "name": name, "blessed": True,
-        "backup": snapshot_backup or manifest_backup,
-        "manifest_backup": manifest_backup,
+        "backup": str(snapshot_backup) if snapshot_backup else manifest_backup,
+        "manifest_backup": str(manifest_backup) if manifest_backup else None,
         "changes": changes, "actual_return": actual_json,
         "snapshot_baseline": bool(bless_snapshot), "warnings": warnings,
     }
@@ -2047,6 +2350,7 @@ def cmd_blackbox_edit_case(req: dict) -> dict:
     if not instruction:
         raise ValueError("缺少 instruction（用自然语言描述要怎么改）")
     raw = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest_guard = _FileGuard(manifest)
     try:
         resolved = workbench.validate_manifest(
             json.loads(json.dumps(raw, ensure_ascii=False)))
@@ -2172,8 +2476,10 @@ def cmd_blackbox_edit_case(req: dict) -> dict:
             final_error = error
             continue
         try:
-            result = _replay_wb_entry(workbench, harness, candidate_resolved,
-                                      cand_entry)
+            with _zero_write_replay_config(harness, replay_name) as candidate_config:
+                result = _replay_wb_entry(
+                    workbench, harness, candidate_resolved, cand_entry,
+                    candidate_config)
             error = None if result["passed"] else _wb_failure_text(result)
         except Exception as exc:  # noqa: BLE001
             error = f"{type(exc).__name__}: {exc}"
@@ -2186,9 +2492,9 @@ def cmd_blackbox_edit_case(req: dict) -> dict:
         if backup is None:
             backup = _bless_backup(manifest)
             shutil.copy2(manifest, backup)
-        manifest.write_text(
-            json.dumps(candidate, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8")
+        manifest_guard.check()
+        _atomic_write_text(
+            manifest, json.dumps(candidate, ensure_ascii=False, indent=2) + "\n")
         applied = {"mode": payload["mode"], "name": replay_name}
         passed = True
         break
@@ -2224,7 +2530,9 @@ def cmd_blackbox_snapshot_preview(req: dict) -> dict:
         raise ValueError(f"Case「{name}」没有快照断言（expect.snapshot），无基线可对比")
     from reelcase.blackbox import assertions  # noqa: PLC0415
 
-    result = _replay_wb_entry(workbench, harness, resolved, entry)
+    with _zero_write_replay_config(harness, name) as preview_config:
+        result = _replay_wb_entry(
+            workbench, harness, resolved, entry, preview_config)
     report = result.get("report") or {}
     exc_info = report.get("exception") or {}
     options = resolved.get("options") or {}
@@ -2281,6 +2589,11 @@ HANDLERS = {
 }
 
 
+def _emit_response(resp: dict) -> None:
+    """响应直接写 fd 1：业务 print 污染 sys.stdout 时协议仍不被破坏。"""
+    os.write(1, json.dumps(resp, ensure_ascii=False).encode("utf-8") + b"\n")
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
@@ -2296,7 +2609,9 @@ def main() -> int:
                 resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     except json.JSONDecodeError as exc:
         resp = {"ok": False, "error": f"请求 JSON 解析失败：{exc}"}
-    print(json.dumps(resp, ensure_ascii=False))
+    except BaseException as exc:  # noqa: BLE001 - SystemExit 等也必须回结构化响应
+        resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    _emit_response(resp)
     return 0 if resp.get("ok") else 1
 
 
