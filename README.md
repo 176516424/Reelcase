@@ -189,7 +189,11 @@ code --install-extension reelcase-0.1.0.vsix
    - `Blackbox: AI Analyze Drifted Cases (漂移智能分析)`：源码漂移后 AI 判定行为是否真变更（behavior-changed/same/uncertain）并建议 regenerate/resync/re-record。
    - `Blackbox: AI Triage Failed Cases (失败一键分诊)`：Run All 失败后一键把失败明细交 AI 归类根因（env/input/stub/assertion/code-bug/timeout）并给可执行建议。
 
-6. **真实调用录制**：不猜输入，直接录真实调用并转为已验证的 Case：
+6. **Case 维护闭环（v0.12.0）**：失败分诊之后，改 Case 本身不再手改 JSON——
+   - `Blackbox: Re-bless Current Output (采纳实际输出)`：断言过期（行为对、期望旧）时一键把本次实际返回值写为 `expect.return.equals`、重建 snapshot 基线；回放异常/超时或仅 logs 断言失败时拒绝采纳并说明。写盘前自动备份（`.bak-bless-<时间戳>`）且先复跑验证。
+   - `Blackbox: AI Edit Case in Natural Language (自然语言改 Case)`：对任意 Case 用中文下指令（"把 clock 返回改成 2026-01-01"、"加一个超时变体"、"给 inputs 加 None 边界"），AI 返回原地修改或 `extends` 变体；**回放验证通过才落盘**（先备份），AI 改坏时清单保持原样，多轮自动带失败原因重试（默认 2 轮上限 3）。
+
+7. **真实调用录制**：不猜输入，直接录真实调用并转为已验证的 Case：
 
 ```python
 from reelcase.blackbox.recorder import record_once
@@ -198,11 +202,11 @@ record_once("src/main.py", "_env_int", args=("TEST_PORT",), kwargs={"default": 8
 
 或在函数上临时加 `@record()` 装饰器跑一次真实流程。然后命令面板 → `Blackbox: Convert Recordings to Cases (当前项目)`：自动登记 SHA256 引用、静态补 `include_refs`、写盘前逐条回放验证——录制输入是真实数据，不做 AI 修复。断言按录制结果自动选择：异常 → `raises`；标量 → `return.equals`；复杂对象 → `snapshot` 金母版。
 
-7. **金母版快照与噪声掩码**：`expect.snapshot: true` 首跑在 `snapshots/<case>.snapshot.json` 建基线，后续运行整体 diff（不一致时输出 unified diff；`{"refresh": true}` 重建基线）。`scrubbers` 在比对前替换易变值：清单/条目级 `"scrubbers": ["timestamps", "uuids"]` 预设或自定义 `{"pattern": "...", "replacement": "[X]"}` 正则。
+8. **金母版快照与噪声掩码**：`expect.snapshot: true` 首跑在 `snapshots/<case>.snapshot.json` 建基线，后续运行整体 diff（不一致时输出 unified diff；`{"refresh": true}` 重建基线）。`scrubbers` 在比对前替换易变值：清单/条目级 `"scrubbers": ["timestamps", "uuids"]` 预设或自定义 `{"pattern": "...", "replacement": "[X]"}` 正则。
 
-8. **新旧代码对比回放**：同一份清单分别对两个代码版本回放，报告行为差异（playback 式重构保护）：CLI `python -m reelcase.blackbox.workbench diff <清单> <旧根> <新根>`，或 bridge 命令 `blackbox_replay_diff`。每条 Case 判定 CHANGED（清洗后的返回值或异常类型不同，附 unified diff）/ UNCHANGED / FAILED；有任何差异即非零退出。SHA256 漂移显式放行——这正是重构保护的使用方式。
+9. **新旧代码对比回放**：同一份清单分别对两个代码版本回放，报告行为差异（playback 式重构保护）：CLI `python -m reelcase.blackbox.workbench diff <清单> <旧根> <新根>`，或 bridge 命令 `blackbox_replay_diff`。每条 Case 判定 CHANGED（清洗后的返回值或异常类型不同，附 unified diff）/ UNCHANGED / FAILED；有任何差异即非零退出。SHA256 漂移显式放行——这正是重构保护的使用方式。
 
-9. **pytest 集成**：清单 Case 直接变成 pytest 测试项。在项目 `conftest.py` 写 `pytest_plugins = ["reelcase.pytest_plugin"]`，然后 `pytest --reelcase-manifest=workbench.json`。每条 Case 是 `reelcase::<name>`，失败输出逐条断言明细；条目无 expect 时仅做冒烟回放。
+10. **pytest 集成**：清单 Case 直接变成 pytest 测试项。在项目 `conftest.py` 写 `pytest_plugins = ["reelcase.pytest_plugin"]`，然后 `pytest --reelcase-manifest=workbench.json`。每条 Case 是 `reelcase::<name>`，失败输出逐条断言明细；条目无 expect 时仅做冒烟回放。
 
 9. **更聪明的选中提示**：只有真实源码文件里的公开函数才弹生成提示——测试文件（`test_*.py`、`*_test.py`、`conftest.py`、`tests/` 目录）与 `_*` 辅助函数不再打扰，提示里还会按函数签名展示拟生成的输入。
 

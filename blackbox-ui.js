@@ -1359,6 +1359,120 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
     }),
 
+    // v0.12.0：Re-bless——把本次回放的实际输出采纳为新期望（断言过期场景）。
+    vscode.commands.registerCommand('blackbox.blessCase', async (node) => {
+      const base = requireRoot();
+      if (!base) return;
+      let entry;
+      if (node && entryData.has(node)) {
+        entry = entryData.get(node);
+      } else {
+        const entries = (lastStatus && lastStatus.entries) || [];
+        if (!entries.length) {
+          void vscode.window.showWarningMessage('The manifest has no entries.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          entries.map((e) => ({
+            label: e.name || `entry_${e.index + 1}`,
+            description: [lastRunStatus.get(e.index), e.kind].filter(Boolean).join(' · '),
+            entry: e,
+          })),
+          { placeHolder: '选择要采纳实际输出的 Case（回放异常/超时时不可采纳）' },
+        );
+        if (!picked) return;
+        entry = picked.entry;
+      }
+      output.show(true);
+      output.appendLine(`Re-bless → ${entry.name}（把本次实际输出写为期望）`);
+      try {
+        const result = await bbCall('blackbox_bless_case', { manifest: manifestPath, name: entry.name });
+        for (const change of result.changes || []) output.appendLine(`  [BLESS] ${change}`);
+        if (result.snapshot_baseline) output.appendLine('  快照基线文件已重建（建议人工核对一眼）。');
+        if (result.blessed) {
+          if (result.backup) output.appendLine(`原清单已备份：${result.backup}`);
+          await refreshAll();
+          void vscode.window.showInformationMessage(
+            `Reelcase：Case「${result.name}」的实际输出已采纳为新期望并复跑通过。`);
+        } else {
+          output.appendLine(`未采纳：${result.reason || ''}`);
+          void vscode.window.showWarningMessage(`Reelcase：未采纳——${result.reason || '原因见输出面板'}`);
+        }
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`Re-bless 失败：${message}`);
+      }
+    }),
+
+    // v0.12.0：自然语言改 Case——中文指令 → AI 修改入口或生成 extends 变体，
+    // 写盘（自动备份）后回放验证，失败自动回滚。
+    vscode.commands.registerCommand('blackbox.editCase', async (node) => {
+      const base = requireRoot();
+      if (!base) return;
+      let entry;
+      if (node && entryData.has(node)) {
+        entry = entryData.get(node);
+      } else {
+        const entries = (lastStatus && lastStatus.entries) || [];
+        if (!entries.length) {
+          void vscode.window.showWarningMessage('The manifest has no entries.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          entries.map((e) => ({
+            label: e.name || `entry_${e.index + 1}`,
+            description: [e.kind, e.path].filter(Boolean).join(' · '),
+            entry: e,
+          })),
+          { placeHolder: '选择要用自然语言修改的 Case' },
+        );
+        if (!picked) return;
+        entry = picked.entry;
+      }
+      const instruction = await vscode.window.showInputBox({
+        prompt: `用自然语言描述怎么改 Case「${entry.name}」（如：把 clock 返回改成 2026-01-01；加一个超时变体；给 inputs 加 None 边界）`,
+        placeHolder: '例如：加一个 candidate_revision 为空字符串的变体',
+      });
+      if (!instruction) return;
+      output.show(true);
+      output.appendLine(`AI 编辑 Case → ${entry.name}：${instruction}`);
+      try {
+        const result = await bbCall('blackbox_edit_case', {
+          manifest: manifestPath, name: entry.name, instruction,
+        });
+        for (const attempt of result.attempts || []) {
+          output.appendLine(`  [round ${attempt.round}]${attempt.mode ? ` (${attempt.mode})` : ''} ${String(attempt.error || 'ok').slice(0, 300)}`);
+        }
+        if (result.passed) {
+          if (result.backup) output.appendLine(`原清单已备份：${result.backup}`);
+          output.appendLine(`✅ 已应用（${result.applied.mode}）：${result.applied.name}`);
+          await refreshAll();
+          const choice = await vscode.window.showInformationMessage(
+            `Reelcase：Case 已更新并通过回放（${result.applied.mode === 'variant' ? `新增变体 ${result.applied.name}` : '原地修改'}）。`,
+            '打开清单',
+          );
+          if (choice === '打开清单' && vscode.workspace.openTextDocument) {
+            const doc = await vscode.workspace.openTextDocument(manifestPath);
+            await vscode.window.showTextDocument(doc);
+          }
+        } else if (result.reverted) {
+          output.appendLine(`❌ 修改后回放不通过，已自动回滚：${result.final_error || ''}`);
+          void vscode.window.showWarningMessage(
+            `Reelcase：AI 修改 ${result.rounds_used} 轮后回放仍不通过，已回滚到修改前（清单未变），详见输出面板。`);
+        } else {
+          output.appendLine(`❌ 未应用：${result.final_error || ''}`);
+          void vscode.window.showWarningMessage(`Reelcase：未能应用修改——${result.final_error || '详见输出面板'}`);
+        }
+      } catch (error) {
+        const message = errorText(error);
+        output.appendLine(`[ERROR] ${message}`);
+        output.show(true);
+        void vscode.window.showErrorMessage(`AI 编辑 Case 失败：${message}`);
+      }
+    }),
+
     vscode.commands.registerCommand('blackbox.recordFromRecordings', async () => {
       if (!root) {
         void vscode.window.showWarningMessage('No workspace folder found; cannot convert recordings.');

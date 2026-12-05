@@ -124,6 +124,18 @@ remaining two require real time-arithmetic semantics in the stub (by design).
 真实 GLB 项目验证：12/14 通过（含五个类方法）；其余两条需在替身中补真实时间
 算术语义（设计如此）。
 
+## v0.12.0 — Shipped ✅ (2026-12-05)
+
+**Status: shipped (Re-bless, natural-language case editing).**
+**状态：已发布（Re-bless 采纳实际输出、自然语言改 Case）。**
+
+| # | Item / 条目 | Detail / 说明 |
+|---|---|---|
+| 1 | Re-bless / 采纳实际输出 ✅ | `blackbox_bless_case` adopts the current replay output as the new expectation (return equals rewritten to the actual value; snapshot baselines rebuilt via temporary refresh). Refuses on exception/timeout/logs-only failures; backup + verification replay before write. / 一键把实际输出写为新期望（return equals / 快照基线）；异常/超时/仅 logs 失败时拒绝；写盘前备份并复跑验证。 |
+| 2 | NL case editing / 自然语言改 Case ✅ | `blackbox_edit_case`: plain-language instruction → AI returns an edited entry (restricted key merge) or an `extends` variant; candidate manifest is validated and replayed **before** being written, so a broken AI edit never touches the disk; failed-round error text is fed back for up to 3 rounds. / 中文指令 → AI 原地修改（限 inputs/expect/deps 等键）或生成 extends 变体；回放通过才落盘，失败自动回喂重试。 |
+
+Together with v0.11.0 triage the maintenance path is now closed: failure → AI triage (why) → fix code (self-heal) or bless (stale assertion) or NL-edit (adjust inputs / add variants).
+
 ## v0.11.0 — Shipped ✅ (2026-12-05)
 
 **Status: shipped (mock-layer self-healing, AI drift analysis, AI failure triage).**
@@ -142,9 +154,6 @@ AI quick-start settings in the plugin configuration page: `reelcase.ai.baseUrl/m
 插件设置页 AI 快速通道：`reelcase.ai.*` 四项填好即用；配置面板配置档优先，设置仅兜底。
 
 ## Backlog (unscheduled) / 远期待定
-
-- Re-bless command (`Blackbox: Approve Current Output`): set the actual return value as the expectation (ApprovalTests style) for derived assertions. / re-bless 命令：把本次实际返回值设为期望（ApprovalTests 模式），派生断言不再手动同步。
-- Natural-language case editing: chat-driven `deps`/`extends` edits ("把 clock 返回改成 2026-01-01"、"加一个超时变体"). / 自然语言改 Case：聊天式编辑 deps/生成 extends 变体。
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。
 - Configurable isolation backends beyond subprocess/net-guard. / 除子进程与 net_guard 外的更多隔离后端。

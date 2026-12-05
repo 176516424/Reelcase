@@ -158,6 +158,7 @@ test('activate 注册全部命令并暴露 blackbox API', async () => {
     'blackbox.refresh', 'blackbox.generateWorkbench',
     'blackbox.runCoverage', 'blackbox.resyncCases',
     'blackbox.healStub', 'blackbox.driftAnalyze', 'blackbox.triageFailures',
+    'blackbox.blessCase', 'blackbox.editCase',
   ]) {
     assert(registered.has(id), `命令未注册：${id}`);
   }

@@ -476,6 +476,244 @@ class CaseDriftTest(unittest.TestCase):
                 })
             self.assertIn("没有 self 替身桩", str(ctx.exception))
 
+    # ---------- v0.12.0 Re-bless（采纳实际输出） ----------
+
+    def _bless_workspace(self, tmp: str, body: str) -> Path:
+        root = Path(tmp)
+        (root / "calc.py").write_text(body, encoding="utf-8")
+        manifest = root / "workbench.json"
+        manifest.write_text(json.dumps({
+            "schema_version": workbench.SCHEMA_VERSION,
+            "name": "bless-wb", "refs": [],
+            "entries": [{
+                "name": "t1", "path": "calc.py", "kind": "ast_function",
+                "symbol": "get_value", "inputs": {},
+                "expect": {"return": {"equals": None}},
+            }],
+        }, ensure_ascii=False), encoding="utf-8")
+        return manifest
+
+    def test_bless_adopts_actual_return(self):
+        """Re-bless：断言过期（equals=None 实际返回 42）→ 采纳实际值并写盘备份。"""
+        import bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = self._bless_workspace(tmp, "def get_value():\n    return 42\n")
+            result = bridge.cmd_blackbox_bless_case({
+                "root": tmp, "manifest": str(manifest), "name": "t1",
+            })
+            self.assertTrue(result["blessed"], result.get("reason"))
+            self.assertIn("expect.return.equals", " ".join(result["changes"]))
+            self.assertEqual(result["actual_return"], 42)
+            self.assertTrue(result["backup"] and Path(result["backup"]).is_file())
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(data["entries"][0]["expect"]["return"], {"equals": 42})
+            # 复跑应通过
+            _, harness, wb = bridge._bb_context({"root": tmp, "manifest": str(manifest)})
+            resolved = wb.validate_manifest(json.loads(manifest.read_text(encoding="utf-8")))
+            entry = resolved["entries"][0]
+            self.assertTrue(bridge._replay_wb_entry(wb, harness, resolved, entry)["passed"])
+
+    def test_bless_is_noop_when_already_passing(self):
+        """Re-bless：回放已通过时拒绝采纳并说明，清单不动。"""
+        import bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = self._bless_workspace(tmp, "def get_value():\n    return None\n")
+            before = manifest.read_text(encoding="utf-8")
+            result = bridge.cmd_blackbox_bless_case({
+                "root": tmp, "manifest": str(manifest), "name": "t1",
+            })
+            self.assertFalse(result["blessed"])
+            self.assertIn("已通过", result["reason"])
+            self.assertIsNone(result["backup"])
+            self.assertEqual(manifest.read_text(encoding="utf-8"), before)
+
+    def test_bless_rejects_exception_case(self):
+        """Re-bless：回放异常时无输出可采纳。"""
+        import bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = self._bless_workspace(
+                tmp, "def get_value():\n    raise ValueError('boom')\n")
+            result = bridge.cmd_blackbox_bless_case({
+                "root": tmp, "manifest": str(manifest), "name": "t1",
+            })
+            self.assertFalse(result["blessed"])
+            self.assertIn("异常", result["reason"])
+            self.assertIsNone(result["backup"])
+
+    def test_bless_rebuilds_snapshot_baseline(self):
+        """Re-bless：快照与基线不一致 → 重建基线文件并通过（清单无需变更）。"""
+        import bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text(
+                "def get_value():\n    return {'v': 2}\n", encoding="utf-8")
+            snapshots = root / "snapshots"
+            snapshots.mkdir()
+            (snapshots / "t1.snapshot.json").write_text(
+                "{'v': 1}\n", encoding="utf-8")  # 过期基线
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "bless-wb", "refs": [],
+                "entries": [{
+                    "name": "t1", "path": "calc.py", "kind": "ast_function",
+                    "symbol": "get_value", "inputs": {},
+                    "expect": {"return": {"equals": {"v": 2}},
+                               "snapshot": True},
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            result = bridge.cmd_blackbox_bless_case({
+                "root": tmp, "manifest": str(manifest), "name": "t1",
+            })
+            self.assertTrue(result["blessed"], result.get("reason"))
+            self.assertTrue(result["snapshot_baseline"])
+            baseline_text = (snapshots / "t1.snapshot.json").read_text(encoding="utf-8")
+            self.assertIn('"v": 2', baseline_text)
+            self.assertNotIn("'v': 1", baseline_text)  # 过期基线已被重建
+            # expect.snapshot 不应残留 refresh 标志
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(data["entries"][0]["expect"]["snapshot"], True)
+
+    # ---------- v0.12.0 自然语言改 Case ----------
+
+    def test_edit_case_updates_inputs_with_ai(self):
+        """自然语言编辑：AI 返回修改后的入口 → 写盘备份 → 回放通过。"""
+        import bridge
+        from reelcase import aiconfig
+
+        ai_entry = {
+            "name": "t1", "inputs": {"name": "bob"},
+            "expect": {"return": {"equals": "hi bob"}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text(
+                "def greet(name):\n    return f'hi {name}'\n", encoding="utf-8")
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "edit-wb", "refs": [],
+                "entries": [{
+                    "name": "t1", "path": "calc.py", "kind": "ast_function",
+                    "symbol": "greet", "inputs": {"name": "alice"},
+                    "expect": {"return": {"equals": "hi alice"}},
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            profile = aiconfig.AIProfile(
+                name="test", base_url="http://stub.invalid", model="stub-model")
+            cfg = mock.Mock()
+            cfg.active_profile.return_value = profile
+            with mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg), \
+                    mock.patch.object(aiconfig, "chat", return_value=json.dumps({
+                        "mode": "edit", "entry": ai_entry})):
+                result = bridge.cmd_blackbox_edit_case({
+                    "root": tmp, "manifest": str(manifest), "name": "t1",
+                    "instruction": "把 name 改成 bob",
+                })
+            self.assertTrue(result["passed"], result["final_error"])
+            self.assertEqual(result["applied"]["mode"], "edit")
+            self.assertTrue(result["backup"] and Path(result["backup"]).is_file())
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(data["entries"][0]["inputs"], {"name": "bob"})
+            self.assertEqual(data["entries"][0]["expect"]["return"], {"equals": "hi bob"})
+
+    def test_edit_case_variant_appends_extends_entry(self):
+        """自然语言编辑：AI 返回 variant → 追加 extends 变体并回放通过。"""
+        import bridge
+        from reelcase import aiconfig
+
+        variant = {
+            "name": "t1_none", "extends": "t1",
+            "inputs": {"name": None},
+            "expect": {"return": {"equals": "hi None"}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text(
+                "def greet(name):\n    return f'hi {name}'\n", encoding="utf-8")
+            manifest = root / "workbench.json"
+            manifest.write_text(json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "edit-wb", "refs": [],
+                "entries": [{
+                    "name": "t1", "path": "calc.py", "kind": "ast_function",
+                    "symbol": "greet", "inputs": {"name": "alice"},
+                    "expect": {"return": {"equals": "hi alice"}},
+                }],
+            }, ensure_ascii=False), encoding="utf-8")
+            profile = aiconfig.AIProfile(
+                name="test", base_url="http://stub.invalid", model="stub-model")
+            cfg = mock.Mock()
+            cfg.active_profile.return_value = profile
+            with mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg), \
+                    mock.patch.object(aiconfig, "chat", return_value=json.dumps({
+                        "mode": "variant", "entry": variant})):
+                result = bridge.cmd_blackbox_edit_case({
+                    "root": tmp, "manifest": str(manifest), "name": "t1",
+                    "instruction": "加一个 name 为 None 的变体",
+                })
+            self.assertTrue(result["passed"], result["final_error"])
+            self.assertEqual(result["applied"]["mode"], "variant")
+            self.assertEqual(result["applied"]["name"], "t1_none")
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["entries"]), 2)
+            self.assertEqual(data["entries"][1]["extends"], "t1")
+            self.assertEqual(data["entries"][1]["name"], "t1_none")
+
+    def test_edit_case_reverts_when_replay_fails(self):
+        """自然语言编辑：AI 改坏导致回放失败 → 清单保持原样（回放先于写盘，
+        失败的修改永远不会落盘）。"""
+        import bridge
+        from reelcase import aiconfig
+
+        bad_entry = {
+            "name": "t1", "inputs": {"name": "bob"},
+            "expect": {"return": {"equals": "完全不对的期望"}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "workbench.json"
+            original = json.dumps({
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "edit-wb", "refs": [],
+                "entries": [{
+                    "name": "t1", "path": "calc.py", "kind": "ast_function",
+                    "symbol": "greet", "inputs": {"name": "alice"},
+                    "expect": {"return": {"equals": "hi alice"}},
+                }],
+            }, ensure_ascii=False)
+            (Path(tmp) / "calc.py").write_text(
+                "def greet(name):\n    return f'hi {name}'\n", encoding="utf-8")
+            manifest.write_text(original, encoding="utf-8")
+            profile = aiconfig.AIProfile(
+                name="test", base_url="http://stub.invalid", model="stub-model")
+            cfg = mock.Mock()
+            cfg.active_profile.return_value = profile
+            with mock.patch.object(aiconfig.AIConfig, "load", return_value=cfg), \
+                    mock.patch.object(aiconfig, "chat", return_value=json.dumps({
+                        "mode": "edit", "entry": bad_entry})):
+                result = bridge.cmd_blackbox_edit_case({
+                    "root": tmp, "manifest": str(manifest), "name": "t1",
+                    "instruction": "改成错误的期望",
+                    "rounds": 1,
+                })
+            self.assertFalse(result["passed"])
+            self.assertFalse(result["reverted"])  # 从未落盘，无需回滚
+            self.assertIsNone(result["backup"])
+            self.assertEqual(
+                json.loads(manifest.read_text(encoding="utf-8")),
+                json.loads(original))
+            self.assertEqual(result["attempts"][0]["error"], result["final_error"])
+
+    def test_bless_and_edit_registered_in_handlers(self):
+        """回归：v0.12.0 两个新命令必须注册进 HANDLERS。"""
+        import bridge  # noqa: PLC0415
+        self.assertIn("blackbox_bless_case", bridge.HANDLERS)
+        self.assertIn("blackbox_edit_case", bridge.HANDLERS)
+
     def test_drift_analyze_returns_ai_verdicts(self):
         """v0.11.0 漂移智能分析：drifted 条目交 AI 判行为是否变更并给建议动作。"""
         import json

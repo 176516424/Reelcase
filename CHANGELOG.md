@@ -3,6 +3,18 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.12.0] - 2026-12-05
+
+Theme: case-maintenance closed loop — after AI triage tells you *why* a case failed, the AI can now also fix the case itself.
+
+### Added
+- Re-bless (`blackbox_bless_case` / `Blackbox: Re-bless Current Output (采纳实际输出)`): adopts the current replay output as the new expectation (ApprovalTests style). Stale `expect.return.equals` is rewritten to the actual return value; mismatched snapshot baselines are rebuilt via a temporary refresh flag that is removed after verification. Refuses to bless when the replay raised an exception, timed out, or only log assertions failed (with the reason). The manifest is backed up (`.bak-bless-<stamp>`) and a verification replay runs before anything is written. Tree inline icon on runnable entries, or palette with a case picker. / 一键采纳实际输出：断言过期场景把实际返回值写为新期望、重建快照基线；异常/超时/仅 logs 失败时拒绝并说明；写盘前备份并复跑验证。
+- Natural-language case editing (`blackbox_edit_case` / `Blackbox: AI Edit Case in Natural Language`): describe the change in plain language ("把 clock 返回改成 2026-01-01", "加一个超时变体", "给 inputs 加 None 边界"); the AI returns either a full edited entry (`mode: edit`, merged back restricted to inputs/expect/deps/include_refs/stub_imports/scrubbers/timeout) or an `extends` variant (`mode: variant`, appended). The candidate manifest is validated and **replayed before it is written** — a broken AI edit never touches the disk; failure text from a failed round is fed back to the AI for up to 3 rounds (default 2). / 自然语言改 Case：中文指令 → AI 原地修改或生成 extends 变体；回放验证通过才落盘，失败原因自动回喂重试。
+- Both commands consume the v0.10.0 AI settings fallback (config-panel profile wins).
+
+### Tests
+- Python 57/57 (8 new: bless adopt/no-op/exception/snapshot-baseline, edit edit-mode/variant/no-write-on-failure, HANDLERS regression), Node 26/26 (command registration), compat 11/11, portable workbench 2/2.
+
 ## [0.11.0] - 2026-12-05
 
 Theme: deep AI integration — the AI now closes the loop on mocks, source drift, and failed replays, not just generation.

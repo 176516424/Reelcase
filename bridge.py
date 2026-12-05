@@ -1767,6 +1767,266 @@ def cmd_blackbox_triage_failures(req: dict) -> dict:
     }
 
 
+def _bless_backup(manifest: Path) -> str:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return f"{manifest}.bak-bless-{stamp}"
+
+
+def cmd_blackbox_bless_case(req: dict) -> dict:
+    """Re-bless（v0.12.0）：把某条 Case 本次回放的实际输出采纳为新期望。
+
+    只适用于断言过期（return equals / snapshot 基线）而行为本身正确的场景：
+    回放异常、超时或仅 logs 类断言失败时拒绝采纳并说明原因。改盘前自动备份清单。
+    """
+    _, harness, workbench = _bb_context(req)
+    manifest = _resolve_manifest(req)
+    name = str(req.get("name") or "")
+    if not name:
+        raise ValueError("缺少 name（要采纳输出的 Case 名）")
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    try:
+        resolved = workbench.validate_manifest(
+            json.loads(json.dumps(raw, ensure_ascii=False)))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"清单校验失败：{exc}") from exc
+    entry = next(
+        (e for e in resolved.get("entries") or [] if e.get("name") == name), None)
+    raw_entry = next(
+        (e for e in raw.get("entries") or []
+         if isinstance(e, dict) and e.get("name") == name), None)
+    if entry is None or raw_entry is None:
+        raise ValueError(f"清单中没有 Case「{name}」")
+
+    result = _replay_wb_entry(workbench, harness, resolved, entry)
+    report = result.get("report") or {}
+    exc_info = report.get("exception") or {}
+    if exc_info.get("type"):
+        return {"name": name, "blessed": False, "backup": None,
+                "reason": f"回放抛异常（{exc_info.get('type')}），无输出可采纳；"
+                          "请先修代码或用桩自愈。"}
+    if result.get("timed_out"):
+        return {"name": name, "blessed": False, "backup": None,
+                "reason": "回放超时，无输出可采纳。"}
+    if result["passed"]:
+        return {"name": name, "blessed": False, "backup": None,
+                "reason": "回放已通过，期望无需更新。"}
+
+    failed_checks = {c.get("name") for c in result.get("checks") or []
+                     if not c.get("passed")}
+    actual = report.get("return_value")
+    expect = entry.get("expect") or {}
+    bless_return = ("return" in failed_checks and "return" in expect
+                    and actual is not None)
+    bless_snapshot = ("snapshot" in failed_checks and expect.get("snapshot"))
+    if not bless_return and not bless_snapshot:
+        return {
+            "name": name, "blessed": False, "backup": None,
+            "reason": "失败项不在可采纳范围（" + ", ".join(sorted(failed_checks))
+                      + "）；只有 return / snapshot 断言可一键采纳，"
+                        "logs 类失败请人工判断。",
+        }
+
+    # 就地改 resolved 入口后重放验证：return 直接写实际值；snapshot 先挂
+    # refresh 标志让回放重建基线，验证通过后再摘掉（后续运行走正常 diff）。
+    changes = []
+    if bless_return:
+        entry["expect"]["return"] = {"equals": actual}
+        changes.append("expect.return.equals ← 本次实际返回值")
+    if bless_snapshot:
+        spec = expect["snapshot"]
+        if isinstance(spec, dict):
+            spec["refresh"] = True
+        else:
+            expect["snapshot"] = {"refresh": True}
+    verify = _replay_wb_entry(workbench, harness, resolved, entry)
+    if not verify["passed"]:
+        return {"name": name, "blessed": False, "backup": None,
+                "reason": "采纳后复跑仍未通过：\n" + _wb_failure_text(verify)}
+    if bless_snapshot:
+        spec = entry["expect"]["snapshot"]
+        if isinstance(spec, dict):
+            spec.pop("refresh", None)
+            if not spec:
+                entry["expect"]["snapshot"] = True
+        changes.append("snapshot 基线已重建为本次实际输出")
+
+    # 通过后写盘：只把允许变更的字段写回 raw 入口（extends 声明原样保留），
+    # 变体条目会内联出 expect 覆盖，不影响基条目。
+    backup = None
+    if bless_return:
+        backup = _bless_backup(manifest)
+        shutil.copy2(manifest, backup)
+        raw_entry["expect"] = dict(raw_entry.get("expect") or {})
+        raw_entry["expect"]["return"] = {"equals": actual}
+        manifest.write_text(
+            json.dumps(raw, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+    return {
+        "name": name, "blessed": True, "backup": backup,
+        "changes": changes, "actual_return": actual,
+        "snapshot_baseline": bool(bless_snapshot),
+    }
+
+
+_ALLOWED_EDIT_KEYS = ("inputs", "input_order", "expect", "deps",
+                      "include_refs", "stub_imports", "scrubbers", "timeout")
+
+
+def cmd_blackbox_edit_case(req: dict) -> dict:
+    """自然语言改 Case（v0.12.0）：把用户的中文指令连同目标源码与当前 Case
+    定义交给 AI，AI 返回修改后的入口或 extends 变体；写盘（自动备份）后回放
+    验证，失败自动回滚备份。AI 返回不合法或改后回放不通过时清单保持原样。
+    """
+    _, harness, workbench = _bb_context(req)
+    manifest = _resolve_manifest(req)
+    name = str(req.get("name") or "")
+    instruction = str(req.get("instruction") or "").strip()
+    if not name:
+        raise ValueError("缺少 name（要修改的 Case 名）")
+    if not instruction:
+        raise ValueError("缺少 instruction（用自然语言描述要怎么改）")
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    try:
+        resolved = workbench.validate_manifest(
+            json.loads(json.dumps(raw, ensure_ascii=False)))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"清单校验失败：{exc}") from exc
+    entry = next(
+        (e for e in resolved.get("entries") or [] if e.get("name") == name), None)
+    raw_index = next(
+        (i for i, e in enumerate(raw.get("entries") or [])
+         if isinstance(e, dict) and e.get("name") == name), None)
+    if entry is None or raw_index is None:
+        raise ValueError(f"清单中没有 Case「{name}」")
+    root = Path(blackbox_paths.ROOT).resolve()
+    profile = _require_ai_profile(aiconfig.AIConfig.load(), req)
+    rounds = max(1, min(int(req.get("rounds", 2) or 2), 3))
+
+    current = {k: entry.get(k) for k in
+               ("path", "symbol", "kind", "inputs", "input_order", "expect",
+                "deps", "include_refs", "stub_imports", "scrubbers", "timeout",
+                "extends") if entry.get(k) is not None}
+    base_prompt = (
+        "你是 Reelcase Case 编辑器。用户会用自然语言描述要怎么改一条黑盒回放 Case，"
+        "请输出修改后的 JSON。\n"
+        "只允许两种输出（不要解释、不要 Markdown 围栏）：\n"
+        '1. 修改现有 Case：{"mode":"edit","entry":{...}} —— entry 是修改后的'
+        "完整定义（含全部要保留的字段）。\n"
+        '2. 新增变体：{"mode":"variant","entry":{"name":"新名字","extends":"'
+        + name + '",...只写要覆盖的字段}} —— 基于 extends 继承现有 Case，只写差异。\n'
+        "严格规则：\n"
+        "1. 只允许改 inputs / input_order / expect / deps / include_refs / "
+        "stub_imports / scrubbers / timeout；不得改 path / symbol / kind。\n"
+        "2. deps.self 的替身语义用声明式 args 表达：attrs（点分路径设字面量，"
+        "threading.Lock/RLock 有特殊值）、returns（方法名→返回值）、raise（异常类型+消息），"
+        "不要发明别的字段。\n"
+        "3. expect.return 只支持 equals/type 等既有格式；logs_any 用子串或 re: 前缀正则。\n"
+        "4. mode=variant 时 name 必须是新名字（不得与现有重名），extends 固定为「"
+        + name + "」。\n"
+        "只输出上述 JSON。\n\n"
+        f"目标源码：\n{_wb_symbol_source(root, entry) or '(抽取失败)'}\n\n"
+        f"当前 Case 定义：\n{json.dumps(current, ensure_ascii=False, indent=1)}\n"
+    )
+
+    attempts = []
+    backup = None
+    passed = False
+    applied = None
+    final_error = None
+    for attempt in range(rounds):
+        user_prompt = base_prompt
+        if final_error:
+            user_prompt += (f"\n上一轮修改回放失败，请修正后重新输出：\n{final_error}")
+        try:
+            reply = aiconfig.chat(
+                profile,
+                [{"role": "system", "content": "你是 Reelcase Case 编辑器，只输出 JSON。"},
+                 {"role": "user", "content": user_prompt}],
+                stage="generator", temperature=0.1, max_tokens=4096,
+                response_format={"type": "json_object"},
+            )
+            payload = aiconfig.extract_json(reply)
+            if not isinstance(payload, dict) or payload.get("mode") not in ("edit", "variant"):
+                raise ValueError("输出缺少 mode 或 mode 不合法")
+            new_entry = payload.get("entry")
+            if not isinstance(new_entry, dict) or not new_entry.get("name"):
+                raise ValueError("输出缺少 entry.name")
+        except Exception as exc:  # noqa: BLE001
+            attempts.append({"round": attempt + 1, "error": f"AI 输出不合法：{exc}"})
+            final_error = f"AI 输出不合法：{exc}"
+            continue
+
+        # 组装候选 raw 清单（先不动盘）：edit 只合并允许字段，variant 追加新条目。
+        candidate = json.loads(json.dumps(raw, ensure_ascii=False))
+        if payload["mode"] == "edit":
+            if new_entry.get("name") != name:
+                attempts.append({"round": attempt + 1,
+                                 "error": "edit 模式不得改 name"})
+                final_error = "edit 模式不得改 name"
+                continue
+            target = candidate["entries"][raw_index]
+            for key in _ALLOWED_EDIT_KEYS:
+                if key in new_entry:
+                    target[key] = new_entry[key]
+            replay_name = name
+        else:
+            if any(isinstance(e, dict) and e.get("name") == new_entry.get("name")
+                   for e in candidate["entries"]):
+                attempts.append({"round": attempt + 1,
+                                 "error": f"变体名「{new_entry.get('name')}」与现有 Case 重名"})
+                final_error = "变体重名"
+                continue
+            candidate["entries"].append(new_entry)
+            replay_name = new_entry["name"]
+        try:
+            candidate_resolved = workbench.validate_manifest(
+                json.loads(json.dumps(candidate, ensure_ascii=False)))
+        except Exception as exc:  # noqa: BLE001
+            error = f"修改后的清单校验失败：{exc}"
+            attempts.append({"round": attempt + 1, "error": error})
+            final_error = error
+            continue
+        cand_entry = next(
+            (e for e in candidate_resolved.get("entries") or []
+             if e.get("name") == replay_name), None)
+        if cand_entry is None:
+            error = "修改后的清单里找不到目标入口"
+            attempts.append({"round": attempt + 1, "error": error})
+            final_error = error
+            continue
+        try:
+            result = _replay_wb_entry(workbench, harness, candidate_resolved,
+                                      cand_entry)
+            error = None if result["passed"] else _wb_failure_text(result)
+        except Exception as exc:  # noqa: BLE001
+            error = f"{type(exc).__name__}: {exc}"
+        attempts.append({"round": attempt + 1, "error": error, "mode": payload["mode"]})
+        final_error = error
+        if error:
+            continue
+
+        # 回放通过：备份一次，落盘，记录最终入口。
+        if backup is None:
+            backup = _bless_backup(manifest)
+            shutil.copy2(manifest, backup)
+        manifest.write_text(
+            json.dumps(candidate, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        applied = {"mode": payload["mode"], "name": replay_name}
+        passed = True
+        break
+
+    reverted = False
+    if not passed and backup is not None:
+        shutil.copy2(backup, manifest)
+        reverted = True
+    return {
+        "name": name, "instruction": instruction, "passed": passed,
+        "applied": applied, "rounds_used": len(attempts), "attempts": attempts,
+        "backup": backup, "reverted": reverted, "final_error": final_error,
+    }
+
+
 HANDLERS = {
     "ping": cmd_ping,
     "config_get": cmd_config_get,
@@ -1792,6 +2052,8 @@ HANDLERS = {
     "blackbox_heal_stub": cmd_blackbox_heal_stub,
     "blackbox_drift_analyze": cmd_blackbox_drift_analyze,
     "blackbox_triage_failures": cmd_blackbox_triage_failures,
+    "blackbox_bless_case": cmd_blackbox_bless_case,
+    "blackbox_edit_case": cmd_blackbox_edit_case,
     "blackbox_snapshot": cmd_blackbox_snapshot,
 }
 
