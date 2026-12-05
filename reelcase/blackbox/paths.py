@@ -35,3 +35,14 @@ def data_path(name: str) -> Path:
 def config_path() -> Path:
     """framework_config.json 的实际路径（可由工作区根覆盖）。"""
     return data_path("framework_config.json")
+
+
+def config_path_for(root: str | Path | None = None) -> Path:
+    """按给定根构造配置路径，缺失时回退到当前根的 config_path()。
+
+    `run_scenario(root=...)` 等显式指定根的入口用本函数，避免配置仍从
+    `paths.ROOT` 读取而与本次运行根不一致（跨根切换的历史缺陷）。
+    """
+    base = Path(root).resolve() if root else ROOT
+    candidate = base / "framework_config.json"
+    return candidate if candidate.is_file() else config_path()

@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 from pathlib import Path
@@ -37,16 +38,16 @@ def pytest_addoption(parser):
 
 
 def _bind_root(manifest_path):
-    """把框架根绑定到清单所在目录，返回 (workbench 模块, 清单数据)。"""
-    from .blackbox import paths, workbench
+    """加载清单并返回 (workbench 模块, 清单数据, 根快照)。
+
+    收集期不再修改 paths / workbench 的全局根：同一 pytest 会话收集多个清单时，
+    每个 Item 必须各自持有不可变快照，否则全部 Case 会用到最后绑定的根/refs。
+    """
+    from .blackbox import workbench
 
     root = manifest_path.parent.resolve()
-    paths.set_root(str(root))
-    workbench.ROOT = paths.ROOT
-    workbench.REFS_FILE = paths.ROOT / "refs.json"
-    workbench.DEFAULT_MANIFEST = paths.ROOT / "workbench.json"
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-    return workbench, workbench.validate_manifest(raw)
+    return workbench, workbench.validate_manifest(raw), root
 
 
 class WorkbenchFile(pytest.File):
@@ -55,39 +56,44 @@ class WorkbenchFile(pytest.File):
     def collect(self):
         manifest_path = Path(self.path)
         try:
-            workbench, manifest = _bind_root(manifest_path)
+            workbench, manifest, root = _bind_root(manifest_path)
         except Exception as exc:  # noqa: BLE001 - 收集期错误直接报给 pytest
             raise pytest.Collector.CollectError(
                 f"Reelcase 清单加载失败 {manifest_path}: {exc}"
             ) from exc
         refs = manifest.get("refs") or []
         if isinstance(refs, str):
-            refs_target = manifest_path.parent / refs
+            refs_target = root / refs
             refs = json.loads(refs_target.read_text(encoding="utf-8")).get("refs") or []
-        options = manifest.get("options") or {}
+        options = copy.deepcopy(manifest.get("options") or {})
+        refs_snapshot = tuple(copy.deepcopy(refs))
         for index, entry in enumerate(manifest["entries"], start=1):
             name = entry.get("name") or entry.get("scenario") or f"entry_{index}"
             yield WorkbenchItem.from_parent(
                 self,
                 name=f"reelcase::{name}",
                 workbench=workbench,
-                entry=entry,
+                entry=copy.deepcopy(entry),
                 index=index,
                 options=options,
-                refs=refs,
+                refs=refs_snapshot,
+                root=root,
             )
 
 
 class WorkbenchItem(pytest.Item):
     """单条清单 Case 的 pytest 测试项。"""
 
-    def __init__(self, *, workbench, entry, index, options, refs, **kwargs):
+    def __init__(self, *, workbench, entry, index, options, refs, root, **kwargs):
         super().__init__(**kwargs)
         self._workbench = workbench
         self._entry = entry
         self._index = index
         self._options = options
         self._refs = refs
+        # 收集期快照：root/refs 不再从全局 workbench.ROOT 读取，
+        # 多清单同会话时每个 Item 固化自己清单的根。
+        self._root = root
 
     def runtest(self):
         from .blackbox import harness
@@ -95,9 +101,12 @@ class WorkbenchItem(pytest.Item):
         tmp_dir = None
         try:
             scene_path, ref_check, tmp_dir = self._workbench._scene_for_entry(
-                self._entry, self._index, self._options, self._refs, True
+                self._entry, self._index, self._options, self._refs, True,
+                root=self._root,
             )
-            result = harness.run_scenario(str(scene_path), root=self._workbench.ROOT, ref_check=ref_check)
+            result = harness.run_scenario(
+                str(scene_path), root=self._root, ref_check=ref_check
+            )
             if not result["passed"]:
                 lines = []
                 for check in result["checks"]:

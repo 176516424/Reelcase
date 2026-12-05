@@ -64,7 +64,11 @@ def _gen(args: list[str]) -> int:
             output = args[i + 1]
             i += 2
         elif args[i] == "--rounds" and i + 1 < len(args):
-            rounds = int(args[i + 1])
+            try:
+                rounds = int(args[i + 1])
+            except ValueError:
+                print(f"错误：--rounds 需要整数，收到 {args[i + 1]!r}", file=sys.stderr)
+                return 2
             i += 2
         elif args[i] == "--quiet":
             quiet = True

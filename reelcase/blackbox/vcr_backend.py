@@ -16,6 +16,8 @@ from . import paths
 import json
 import os
 import sys
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = paths.ROOT
@@ -93,25 +95,51 @@ def http_post_json(url, payload, cassette, mode="replay", timeout=5, root=None):
     return status, payload_out, played
 
 
+@contextmanager
+def _record_context(vcr_module, final_path, tmp_path):
+    """重录到临时文件，成功且非空才原子替换；失败保留原 cassette。
+
+    原实现在录制前 `unlink()` 旧文件，若 use_cassette / 请求失败会永久丢失
+    golden master。这里改为 vcrpy 只写 `*.tmp`，退出上下文无异常时校验非空，
+    再 `os.replace()` 原子覆盖；任何异常路径都只清理 tmp，不碰原文件。
+    """
+    try:
+        with vcr_module.use_cassette(str(tmp_path), record_mode="once") as tape:
+            yield tape
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            raise RuntimeError(f"VCR 录制未产生有效 cassette: {tmp_path}")
+        os.replace(tmp_path, final_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def cassette_context(cassette, mode="replay", root=None):
     """一等 http 字段的后端：返回 use_cassette 上下文管理器（不写请求逻辑）。
 
     mode=replay -> record_mode="none"（离线回放，cassette 必须已存在）；
-    mode=record -> record_mode="once"，且进入前删除已有 cassette（强制重录，
-    否则 vcrpy 的 once 语义是"文件存在就只回放"，端口/参数一变就报
-    CannotOverwriteExistingCassetteException，违背"改 JSON 即重录"的直觉）。
+    mode=record -> record_mode="once"，强制重录旧 cassette：先写到同目录的
+    临时文件，录制成功且非空后原子 os.replace 覆盖，失败保留原文件。
     fakes 里的代码只管用 urllib 发真实请求，是否回放由本上下文决定。
     """
     if mode not in ("replay", "record"):
         raise ValueError(f"未知的 http.mode: {mode}")
     cassette_path = resolve_cassette(cassette, root=root)
-    if mode == "replay" and not cassette_path.is_file():
-        raise FileNotFoundError(f"VCR cassette 不存在: {cassette_path}")
-    if mode == "record" and cassette_path.is_file():
-        cassette_path.unlink()
     vcr_module = _load_vcr()
-    record_mode = "none" if mode == "replay" else "once"
-    return vcr_module.use_cassette(str(cassette_path), record_mode=record_mode)
+    if mode == "replay":
+        if not cassette_path.is_file():
+            raise FileNotFoundError(f"VCR cassette 不存在: {cassette_path}")
+        return vcr_module.use_cassette(str(cassette_path), record_mode="none")
+
+    cassette_path.parent.mkdir(parents=True, exist_ok=True)
+    # 保留原后缀供 vcrpy 选序列化器，随机名避免并发重录互相覆盖。
+    tmp_path = cassette_path.with_name(
+        f".{cassette_path.stem}.{uuid.uuid4().hex}{cassette_path.suffix}"
+    )
+    return _record_context(vcr_module, cassette_path, tmp_path)
 
 
 def redact_cassette(cassette, redactor, root=None):

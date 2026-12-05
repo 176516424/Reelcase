@@ -16,7 +16,6 @@ from datetime import datetime
 from pathlib import Path
 
 from . import scene_loader
-ROOT = paths.ROOT
 _FACTORY_MODULE_SEQ = 0
 
 
@@ -54,9 +53,10 @@ class DepCall:
 class DepRegistry:
     def __init__(self, specs=None, root=None, config=None):
         self.specs = dict(specs or {})
-        self.root = Path(root).resolve() if root else ROOT
+        self.root = Path(root).resolve() if root else paths.ROOT.resolve()
         if config is None:
-            with paths.config_path().open("r", encoding="utf-8") as handle:
+            # 实时按本次运行根取配置（原 ROOT 快照在 set_root 后不跟随）。
+            with paths.config_path_for(self.root).open("r", encoding="utf-8") as handle:
                 config = json.load(handle)
         self.config = config
         self._calls = []

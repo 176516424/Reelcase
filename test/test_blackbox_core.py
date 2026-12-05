@@ -4,14 +4,22 @@
 """
 from __future__ import annotations
 
+import ast
 import base64
+import builtins
 import contextlib
 import io
 import json
+import os
+import shutil
+import stat
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1674,3 +1682,429 @@ class PytestPluginTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0, proc.stdout)
             self.assertIn("reelcase::scale", proc.stdout)
             self.assertIn("回放未通过", proc.stdout + proc.stderr)
+
+
+class ReviewFixTest(unittest.TestCase):
+    """FIX-core：P0/P1 修复的针对性回归（每个修复至少一条非 happy-only 验证）。"""
+
+    def tearDown(self):
+        paths.set_root(ROOT)
+        workbench.ROOT = ROOT
+        workbench.REFS_FILE = ROOT / "refs.json"
+        workbench.DEFAULT_MANIFEST = ROOT / "workbench.json"
+
+    # ---------- P0：VCR 重录不再先删旧 cassette ----------
+
+    def test_version_matches_product(self):
+        from reelcase import __version__
+        self.assertEqual(__version__, "0.13.1")
+
+    @staticmethod
+    def _fake_vcr(fail=False, payload=None):
+        class FakeTape:
+            play_count = 0
+            play_counts = []
+
+        class FakeVcr:
+            def __init__(self):
+                self.paths = []
+
+            def use_cassette(self, path, record_mode=None):
+                self.paths.append(Path(path))
+
+                @contextlib.contextmanager
+                def cm():
+                    if fail:
+                        raise RuntimeError("模拟录制失败")
+                    yield FakeTape()
+                    if payload is not None:
+                        Path(path).write_text(payload, encoding="utf-8")
+
+                return cm()
+
+        return FakeVcr()
+
+    def test_vcr_record_failure_preserves_old_cassette(self):
+        from reelcase.blackbox import vcr_backend
+        with tempfile.TemporaryDirectory() as tmp:
+            cassette = Path(tmp) / "cassettes" / "smoke.yaml"
+            cassette.parent.mkdir()
+            cassette.write_text("OLD CASSETTE\n", encoding="utf-8")
+            fake = self._fake_vcr(fail=True)
+            with mock.patch.object(vcr_backend, "_load_vcr", return_value=fake):
+                ctx = vcr_backend.cassette_context("smoke", mode="record", root=tmp)
+                with self.assertRaises(RuntimeError):
+                    with ctx:
+                        pass
+            self.assertEqual(cassette.read_text(encoding="utf-8"), "OLD CASSETTE\n")
+            # 录制目标必须是同目录临时文件，而不是原 cassette 本身。
+            self.assertNotEqual(fake.paths[0], cassette)
+            self.assertEqual(fake.paths[0].parent, cassette.parent)
+            self.assertEqual(fake.paths[0].suffix, cassette.suffix)
+            self.assertEqual(list(cassette.parent.glob("*.yaml")), [cassette])
+
+    def test_vcr_record_success_replaces_atomically(self):
+        from reelcase.blackbox import vcr_backend
+        with tempfile.TemporaryDirectory() as tmp:
+            cassette = Path(tmp) / "cassettes" / "smoke.yaml"
+            cassette.parent.mkdir()
+            cassette.write_text("OLD CASSETTE\n", encoding="utf-8")
+            fake = self._fake_vcr(payload="NEW CASSETTE\n")
+            with mock.patch.object(vcr_backend, "_load_vcr", return_value=fake):
+                with vcr_backend.cassette_context("smoke", mode="record", root=tmp):
+                    pass
+            self.assertEqual(cassette.read_text(encoding="utf-8"), "NEW CASSETTE\n")
+            self.assertEqual(list(cassette.parent.iterdir()), [cassette])
+
+    # ---------- P1：覆盖率 ----------
+
+    def test_trace_run_restores_existing_sys_trace(self):
+        from reelcase.blackbox import coverage_run
+
+        def tracer(frame, event, arg):
+            return tracer
+
+        original = sys.gettrace()
+        sys.settrace(tracer)
+        try:
+            coverage_run._trace_run(lambda: None, __file__, {})
+            self.assertIs(sys.gettrace(), tracer)
+            self.assertIs(threading.gettrace(), None)
+        finally:
+            sys.settrace(original)
+            threading.settrace(None)
+
+    def test_symbol_coverage_finds_class_method(self):
+        from reelcase.blackbox import coverage_run
+        source = (
+            "class Service:\n"
+            "    def check(self, n):\n"
+            "        if n > 0:\n"
+            "            return n\n"
+            "        return 0\n"
+        )
+        cov = coverage_run._symbol_coverage(source, "check", {2: 1, 3: 1, 4: 1})
+        self.assertEqual(cov["total"], 4)
+        self.assertEqual(cov["covered"], 3)
+        self.assertEqual(cov["percent"], 75)
+        self.assertEqual(cov["missing_lines"], [5])
+
+    # ---------- P1：workbench 路径 / extends / scenario ----------
+
+    def test_check_target_ref_rejects_escaping_relative_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            root.mkdir()
+            outside = Path(tmp) / "outside.py"
+            outside.write_text("x = 1\n", encoding="utf-8")
+            workbench.ROOT = root
+            with self.assertRaises(workbench.ManifestError) as ctx:
+                workbench._check_target_ref("../outside.py", [], False)
+            self.assertIn("未登记", str(ctx.exception))
+            refs = [{"id": "out", "path": str(outside),
+                     "sha256": workbench._sha256(outside)}]
+            record = workbench._check_target_ref("../outside.py", refs, False)
+            self.assertFalse(record["mismatch"])
+            (root / "inside.py").write_text("x = 2\n", encoding="utf-8")
+            self.assertIsNone(workbench._check_target_ref("inside.py", [], False))
+
+    def test_extends_empty_dict_clears_inherited_fields(self):
+        base = {
+            "name": "base", "path": "lib.py", "kind": "ast_function", "symbol": "f",
+            "inputs": {"a": 1, "b": 2},
+            "expect": {"logs_none": ["Traceback"], "return": {"equals": 1}},
+            "deps": {"fake": {"kind": "return", "value": 1}},
+        }
+        variant = {
+            "name": "variant", "extends": "base",
+            "inputs": {}, "expect": {}, "deps": {},
+        }
+        resolved = workbench.resolve_extends([base, variant])
+        self.assertEqual(resolved[1]["inputs"], {})
+        self.assertEqual(resolved[1]["expect"], {})
+        self.assertEqual(resolved[1]["deps"], {})
+        self.assertEqual(resolved[1]["path"], "lib.py")
+        self.assertEqual(resolved[0]["inputs"], {"a": 1, "b": 2})
+
+    def test_scenario_entry_scrubbers_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lib.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+            scene = {
+                "schema_version": "v1", "name": "s",
+                "target": {"path": "lib.py", "kind": "ast_function", "symbol": "f"},
+            }
+            (root / "scene.json").write_text(json.dumps(scene), encoding="utf-8")
+            scene_path, _, tmp_dir = workbench._scene_for_entry(
+                {"name": "sc", "scenario": "scene.json", "scrubbers": ["timestamps"]},
+                1, {}, [], False, root=root,
+            )
+            try:
+                data = json.loads(scene_path.read_text(encoding="utf-8"))
+                self.assertEqual(data["scrubbers"], ["timestamps"])
+                self.assertEqual(data["name"], "sc")
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            (root / "dirty.json").write_text(
+                json.dumps({**scene, "bogus_field": 1}), encoding="utf-8"
+            )
+            with self.assertRaises(workbench.ManifestError) as ctx:
+                workbench._scene_for_entry(
+                    {"name": "d", "scenario": "dirty.json"}, 2, {}, [], False, root=root
+                )
+            self.assertIn("生成的场景校验失败", str(ctx.exception))
+
+    # ---------- P1：executors 白名单 / 超时 ----------
+
+    def test_inject_top_level_whitelists_only_known_calls(self):
+        from reelcase.blackbox import executors
+        calls = []
+
+        def make_app(value):
+            calls.append(("make_app", value))
+            return ("app", value)
+
+        def fake_import(name):
+            calls.append(("__import__", name))
+            return SimpleNamespace(system=lambda cmd: calls.append(("system", cmd)))
+
+        source = (
+            "SAFE = make_app(1)\n"
+            "EVIL = __import__('os').system('echo pwned')\n"
+            "PLAIN = 1 + 2\n"
+            "MOD = mod.build(3)\n"
+        )
+        namespace = {
+            "__builtins__": dict(builtins.__dict__, __import__=fake_import),
+            "make_app": make_app,
+            "mod": SimpleNamespace(build=lambda value: ("m", value)),
+        }
+        result = {"warnings": []}
+        executors._inject_top_level(
+            ast.parse(source), namespace, Path("t.py"), result,
+            allowed_names={"make_app", "mod"},
+        )
+        self.assertEqual(namespace["SAFE"], ("app", 1))
+        self.assertEqual(namespace["MOD"], ("m", 3))
+        self.assertNotIn("EVIL", namespace)
+        self.assertNotIn("PLAIN", namespace)
+        self.assertEqual(calls, [("make_app", 1)])
+        self.assertTrue(any("未放行" in warning for warning in result["warnings"]))
+
+    def test_timeout_does_not_read_background_result(self):
+        from reelcase.blackbox import executors
+        finished = threading.Event()
+
+        def slow():
+            time.sleep(0.15)
+            finished.set()
+            return "late"
+
+        result = executors.base_result()
+        executors._invoke_with_timeout(slow, {}, result, None, 0.01)
+        self.assertTrue(result["timed_out"])
+        self.assertIsNone(result["return_value"])
+        self.assertTrue(finished.wait(2))
+        self.assertIsNone(result["return_value"])
+        self.assertTrue(any("不再读取" in warning for warning in result["warnings"]))
+
+    # ---------- P1：diff 不写盘 / 跨根快照 ----------
+
+    def test_diff_replay_does_not_create_runs_dirs(self):
+        from reelcase.blackbox import diff_replay
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            old_dir, new_dir = base / "old", base / "new"
+            DiffReplayTest._make_project(old_dir, 2)
+            DiffReplayTest._make_project(new_dir, 3)
+            summary = diff_replay.replay_diff(
+                str(old_dir / "workbench.json"), str(old_dir), str(new_dir)
+            )
+            self.assertEqual(summary["counts"]["changed"], 1)
+            self.assertFalse((old_dir / "runs").exists())
+            self.assertFalse((new_dir / "runs").exists())
+
+    def test_scene_loader_factory_allowlist_follows_live_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "a", Path(tmp) / "b"
+            for folder, allow in ((first, []), (second, ["examples/*"])):
+                (folder / "examples").mkdir(parents=True)
+                (folder / "examples" / "fakes.py").write_text("x = 1\n", encoding="utf-8")
+                (folder / "framework_config.json").write_text(
+                    json.dumps({"factory_allowlist": allow}), encoding="utf-8"
+                )
+            paths.set_root(first)
+            self.assertFalse(scene_loader.factory_allowed("examples/fakes.py"))
+            paths.set_root(second)
+            self.assertTrue(scene_loader.factory_allowed("examples/fakes.py"))
+
+    def test_run_scenario_uses_explicit_root_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "a", Path(tmp) / "b"
+            for folder, runs_dir in ((first, "runs_A"), (second, "runs_B")):
+                folder.mkdir()
+                (folder / "framework_config.json").write_text(json.dumps({
+                    "runs_dir": runs_dir, "redact_patterns": [], "redaction_placeholder": "<R>",
+                    "default_timeout": 5, "factory_allowlist": [],
+                }), encoding="utf-8")
+                (folder / "lib.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+            (second / "scene.json").write_text(json.dumps({
+                "schema_version": "v1", "name": "cross-root",
+                "target": {"path": "lib.py", "kind": "ast_function", "symbol": "f"},
+                "expect": {"return": {"equals": 1}},
+            }), encoding="utf-8")
+            paths.set_root(first)
+            result = harness.run_scenario(str(second / "scene.json"), root=second)
+            self.assertTrue(result["passed"], result["checks"])
+            self.assertTrue(str(result["run_dir"]).startswith(str(second / "runs_B")))
+            self.assertFalse((first / "runs_A").exists())
+
+    def test_dep_registry_uses_explicit_root_config(self):
+        from reelcase.blackbox import deps as dep_module
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "a", Path(tmp) / "b"
+            for folder, tag in ((first, "A"), (second, "B")):
+                folder.mkdir()
+                (folder / "framework_config.json").write_text(
+                    json.dumps({"tag": tag, "factory_allowlist": []}), encoding="utf-8"
+                )
+            paths.set_root(first)
+            registry = dep_module.DepRegistry({}, root=second)
+            self.assertEqual(registry.config.get("tag"), "B")
+
+    def test_maintain_clean_uses_live_root_and_dry_run(self):
+        from reelcase.blackbox import maintain
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "a", Path(tmp) / "b"
+            for folder in (first, second):
+                child = folder / "runs" / "child"
+                child.mkdir(parents=True)
+                (child / "report.json").write_text("x", encoding="utf-8")
+            paths.set_root(second)
+            with contextlib.redirect_stdout(io.StringIO()):
+                maintain.clean(dry_run=True)
+            self.assertTrue((second / "runs" / "child").is_dir())
+            with contextlib.redirect_stdout(io.StringIO()):
+                maintain.clean()
+            self.assertFalse((second / "runs" / "child").exists())
+            self.assertTrue((first / "runs" / "child").is_dir())
+
+    def test_pytest_item_holds_root_snapshot(self):
+        from reelcase import pytest_plugin
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "a", Path(tmp) / "b"
+            for folder, factor in ((first, 2), (second, 3)):
+                folder.mkdir()
+                (folder / "lib.py").write_text(
+                    f"def f():\n    return {factor}\n", encoding="utf-8"
+                )
+                (folder / "workbench.json").write_text(json.dumps({
+                    "schema_version": workbench.SCHEMA_VERSION,
+                    "name": "snap-wb", "refs": [],
+                    "entries": [{"name": "f", "path": "lib.py", "kind": "ast_function",
+                                 "symbol": "f", "inputs": {}}],
+                    "options": {},
+                }), encoding="utf-8")
+            _, _, root_a = pytest_plugin._bind_root(first / "workbench.json")
+            _, manifest_b, root_b = pytest_plugin._bind_root(second / "workbench.json")
+            self.assertEqual(root_a, first.resolve())
+            self.assertEqual(root_b, second.resolve())
+            self.assertEqual(paths.ROOT, ROOT)  # 收集期不得改全局根
+            self.assertEqual(workbench.ROOT, ROOT)
+
+            item = object.__new__(pytest_plugin.WorkbenchItem)
+            item._workbench = workbench
+            item._entry = manifest_b["entries"][0]
+            item._index = 1
+            item._options = manifest_b["options"]
+            item._refs = ()
+            item._root = root_b
+            with mock.patch.object(
+                    harness, "run_scenario",
+                    return_value={"passed": True, "checks": []}) as run:
+                item.runtest()
+            self.assertEqual(run.call_args.kwargs["root"], root_b)
+
+    # ---------- P1：aiconfig / engine / cli / validator ----------
+
+    def test_aiconfig_preset_key_is_preserved(self):
+        from reelcase import aiconfig
+        cfg = aiconfig.AIConfig()
+        self.assertEqual(cfg.add("local", preset="strata").api_key, "strata")
+        self.assertEqual(cfg.add("oll", preset="ollama").api_key, "ollama")
+        self.assertEqual(
+            cfg.add("custom", preset="strata", api_key="my-key").api_key, "my-key"
+        )
+
+    def test_aiconfig_load_bad_profiles_falls_back(self):
+        from reelcase import aiconfig
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.json"
+            target.write_text(json.dumps({"profiles": []}), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                loaded = aiconfig.AIConfig.load(target)
+            self.assertEqual(loaded.profiles, {})
+            target.write_text(json.dumps({
+                "active": "good",
+                "profiles": {
+                    "good": {"name": "good", "base_url": "http://x/v1", "model": "m"},
+                    "bad": [1, 2],
+                },
+            }), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                loaded = aiconfig.AIConfig.load(target)
+            self.assertEqual(list(loaded.profiles), ["good"])
+            self.assertEqual(loaded.active, "good")
+
+    def test_aiconfig_save_creates_with_owner_permissions(self):
+        from reelcase import aiconfig
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.json"
+            cfg = aiconfig.AIConfig(profiles={
+                "x": aiconfig.AIProfile(name="x", base_url="http://x/v1",
+                                        model="m", api_key="secret")
+            })
+            cfg.save(target)
+            self.assertEqual(
+                json.loads(target.read_text(encoding="utf-8"))["profiles"]["x"]["api_key"],
+                "secret",
+            )
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+
+    def test_engine_reports_actual_rounds_on_success(self):
+        from reelcase import aiconfig, engine, validator
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "mod.py"
+            source.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            profile = aiconfig.AIProfile(name="t", base_url="http://x/v1", model="m")
+            with mock.patch.object(
+                    aiconfig, "chat", return_value="def test_add():\n    assert 2 == 2\n"
+            ), mock.patch.object(validator, "validate", return_value=[]), mock.patch.object(
+                    engine.Reelcase, "_run_pytest",
+                    return_value=engine.RunResult(passed=1, returncode=0),
+            ):
+                result = engine.Reelcase(profile, rounds=3, verbose=False).generate(source)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["rounds"], 1)
+
+    def test_cli_gen_rejects_non_integer_rounds(self):
+        from reelcase import cli as reelcase_cli
+        with contextlib.redirect_stderr(io.StringIO()) as err, \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = reelcase_cli.main(["gen", "x.py", "--rounds", "abc"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--rounds", err.getvalue())
+
+    def test_validator_detects_constant_asserts_via_ast(self):
+        from reelcase import validator
+        for expression in ("True", "(True)", "1==1", "1 == 1", "bool(1)"):
+            with self.subTest(expression=expression):
+                issues = validator.validate(f"def test_x():\n    assert {expression}\n")
+                self.assertTrue(
+                    any(i.category == "assertion" and i.severity == "error"
+                        and "恒真" in i.message for i in issues),
+                    issues,
+                )
+        issues = validator.validate("def test_x():\n    assert value == 1\n")
+        self.assertFalse(any(i.category == "assertion" for i in issues))

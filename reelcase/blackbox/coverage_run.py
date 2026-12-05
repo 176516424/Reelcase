@@ -33,12 +33,15 @@ def _trace_run(fn, target_file, counts: dict) -> None:
         return tracer
 
     previous_thread_trace = threading.gettrace()
+    previous_sys_trace = sys.gettrace()
     sys.settrace(tracer)
     threading.settrace(tracer)
     try:
         fn()
     finally:
-        sys.settrace(None)
+        # 必须恢复调用方已有的 tracer（pytest-cov / coverage.py / 调试器）；
+        # 直接置 None 会永久移除它们的 hook，属于跨功能状态泄漏。
+        sys.settrace(previous_sys_trace)
         threading.settrace(previous_thread_trace)
 
 
@@ -56,6 +59,20 @@ def _executable_lines(node) -> set:
     return lines
 
 
+def _find_symbol(tree: ast.Module, symbol: str):
+    """顶层函数优先，找不到时递归类体查找 v0.8.0 的类方法。"""
+    for statement in tree.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and statement.name == symbol:
+            return statement
+    for statement in tree.body:
+        if isinstance(statement, ast.ClassDef):
+            found = _find_symbol(statement, symbol)
+            if found is not None:
+                return found
+    return None
+
+
 def _symbol_coverage(source_text: str, symbol: str, counts: dict) -> dict:
     empty = {"covered": 0, "total": 0, "percent": None, "missing_lines": []}
     if not symbol or not source_text:
@@ -64,11 +81,7 @@ def _symbol_coverage(source_text: str, symbol: str, counts: dict) -> dict:
         tree = ast.parse(source_text)
     except (SyntaxError, ValueError):
         return empty
-    node = next(
-        (s for s in tree.body
-         if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == symbol),
-        None,
-    )
+    node = _find_symbol(tree, symbol)
     if node is None:
         return empty
     lines = _executable_lines(node)
@@ -135,7 +148,7 @@ def run_manifest_coverage(manifest_path: str, root: str) -> dict:
             if cov["percent"] is None:
                 results.append({
                     **base, "status": "skipped",
-                    "reason": f"目标文件中未找到顶层函数 {entry.get('symbol')}",
+                    "reason": f"目标文件中未找到目标函数 {entry.get('symbol')}",
                 })
             else:
                 results.append({**base, "status": "measured", **cov})

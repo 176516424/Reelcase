@@ -18,7 +18,7 @@ from . import log_capture
 from . import net_guard
 from . import report_builder
 from . import scene_loader
-ROOT = paths.ROOT
+
 def load_config(path=None):
     config_path = Path(path) if path else paths.config_path()
     with config_path.open("r", encoding="utf-8") as handle:
@@ -51,14 +51,19 @@ def _declared_network_block(scenario_path):
     return isinstance(network, dict) and network.get("mode") == "block"
 
 
-def run_scenario(scenario_path, config=None, root=None, ref_check=None):
+def run_scenario(scenario_path, config=None, root=None, ref_check=None,
+                 write_report=True):
     """执行单个场景，返回含 passed / run_dir / checks / report 的结果字典。
 
     ref_check 可选：工作台引用指纹校对结果，原样写入 report.ref_check 供报告追溯。
+    write_report=False 为内存模式：不建 runs 目录、不落任何产物（diff 对比回放用，
+    以免污染 old/new 两个代码版本根目录）。
     """
-    root = Path(root) if root else ROOT
-    config = config or load_config()
-    scenario = scene_loader.load_scenario(scenario_path)
+    root = Path(root) if root else paths.ROOT
+    # 配置必须按本次运行根解析，再透传给 load_scenario 做 factory allowlist 校验，
+    # 否则工作区自定义 framework_config.json 永远被扩展根的快照覆盖。
+    config = config or load_config(paths.config_path_for(root))
+    scenario = scene_loader.load_scenario(scenario_path, config=config, root=root)
 
     redactor = log_capture.Redactor(
         config.get("redact_patterns", []),
@@ -224,11 +229,14 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None):
     )
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    run_dir = (
-        root / config.get("runs_dir", "runs")
-        / f"{timestamp}_{_safe_name(scenario['name'])}"
-    )
-    run_dir.mkdir(parents=True, exist_ok=False)
+    if write_report:
+        run_dir = (
+            root / config.get("runs_dir", "runs")
+            / f"{timestamp}_{_safe_name(scenario['name'])}"
+        )
+        run_dir.mkdir(parents=True, exist_ok=False)
+    else:
+        run_dir = None
 
     report = {
         "schema_version": "v1",
@@ -262,14 +270,19 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None):
         "checks": checks,
         "passed": passed,
         "warnings": warnings,
-        "run_dir": str(run_dir),
+        "run_dir": str(run_dir) if run_dir is not None else None,
     }
     if ref_check is not None:
         report["ref_check"] = ref_check
-    artifacts = report_builder.write_artifacts(run_dir, report, redactor)
+    if write_report:
+        artifacts = report_builder.write_artifacts(run_dir, report, redactor)
+    else:
+        # 内存模式仍保留注入清单供消费方读取，只是不建目录、不写盘。
+        report["injection_manifest"] = executors.get_last_injection()
+        artifacts = []
     return {
         "passed": passed,
-        "run_dir": str(run_dir),
+        "run_dir": str(run_dir) if run_dir is not None else None,
         "checks": checks,
         "artifacts": artifacts,
         "report": report,

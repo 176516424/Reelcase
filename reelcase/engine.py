@@ -161,11 +161,13 @@ class Reelcase:
         last_issues: list[Issue] = []
         last_failures: list[dict] = []
         run: RunResult | None = None
+        used_round = 0
         workdir = Path(test_root) if test_root else source_path.parent
         test_name = f"test_{source_path.stem}.py"
         out = Path(output_path) if output_path else workdir / test_name
 
         for rnd in range(1, self.rounds + 1):
+            used_round = rnd
             self.log(f"③ 生成测试（第 {rnd}/{self.rounds} 轮）…")
             prompt = build_generate_prompt(analysis, plan, source,
                                            issues=last_issues or None,
@@ -212,7 +214,7 @@ class Reelcase:
             last_failures = run.failures
 
         if run is None:
-            return {"ok": False, "error": "未产生可执行的测试", "rounds": self.rounds,
+            return {"ok": False, "error": "未产生可执行的测试", "rounds": used_round,
                     "test_source": test_source}
 
         # 写文件
@@ -225,7 +227,7 @@ class Reelcase:
             "ok": run.ok,
             "test_source": test_source,
             "output_path": str(out) if (output_path or self.keep_on_disk) else None,
-            "rounds": self.rounds,
+            "rounds": used_round,
             "passed": run.passed,
             "failed": run.failed,
             "errors": run.errors,

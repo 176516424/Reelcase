@@ -76,10 +76,14 @@ class Validator:
 
     # ---- 3. 断言 ----
     def _assertion(self, tree: ast.AST, src: str):
-        if "assert True" in src or "assert 1 ==" in src:
-            for i, line in enumerate(src.splitlines(), 1):
-                if "assert True" in line or "assert 1 ==" in line:
-                    self.add("error", "assertion", "恒真断言（assert True / assert 1 == 1）无意义。", i)
+        # AST 判定恒真断言：覆盖 assert (True) / assert 1==1 / assert bool(1)
+        # 等子串匹配漏掉的写法；只折叠常量，不执行任何求值。
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                value = _constant_value(node.test)
+                if value is not _UNKNOWN and value:
+                    self.add("error", "assertion",
+                             "恒真断言（常量表达式恒为真）无意义。", node.lineno)
         # pytest.raises 未用 match 时提示（仅 warning）
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and _call_name(node.func) == "pytest.raises":
@@ -152,6 +156,64 @@ class Validator:
             # 只提示，因为合理 mock 也会用 setattr
             self.add("warning", "anti_cheat",
                      "检查 monkeypatch.setattr 是否改变了被测函数的真实行为（允许 mock 依赖，不改被测逻辑）。")
+
+
+_UNKNOWN = object()
+
+
+def _constant_value(node: ast.AST):
+    """在 AST 层折叠纯常量表达式；不可折叠返回 _UNKNOWN（绝不执行代码）。"""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Not, ast.USub, ast.UAdd)):
+        value = _constant_value(node.operand)
+        if value is _UNKNOWN:
+            return _UNKNOWN
+        try:
+            if isinstance(node.op, ast.Not):
+                return not value
+            return -value if isinstance(node.op, ast.USub) else +value
+        except TypeError:
+            return _UNKNOWN
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, (ast.And, ast.Or)):
+        values = [_constant_value(v) for v in node.values]
+        if any(v is _UNKNOWN for v in values):
+            return _UNKNOWN
+        try:
+            return (all(values) if isinstance(node.op, ast.And) else any(values))
+        except TypeError:
+            return _UNKNOWN
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        left = _constant_value(node.left)
+        right = _constant_value(node.comparators[0])
+        if left is _UNKNOWN or right is _UNKNOWN:
+            return _UNKNOWN
+        op = node.ops[0]
+        try:
+            if isinstance(op, ast.Eq):
+                return left == right
+            if isinstance(op, ast.NotEq):
+                return left != right
+            if isinstance(op, ast.Lt):
+                return left < right
+            if isinstance(op, ast.LtE):
+                return left <= right
+            if isinstance(op, ast.Gt):
+                return left > right
+            if isinstance(op, ast.GtE):
+                return left >= right
+        except TypeError:
+            return _UNKNOWN
+        return _UNKNOWN
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "bool" and len(node.args) == 1 and not node.keywords):
+        value = _constant_value(node.args[0])
+        if value is not _UNKNOWN:
+            try:
+                return bool(value)
+            except TypeError:
+                return _UNKNOWN
+    return _UNKNOWN
 
 
 def _is_fixture(d: ast.expr) -> bool:

@@ -102,16 +102,32 @@ def _literal_value(node):
     return _INJECTION_NOT_LITERAL
 
 
-def _inject_top_level(tree, namespace, path, result):
+def _allowed_dynamic_call(node, allowed_names):
+    """动态赋值白名单：Name(...) / Module.Call(...)，且根名字在允许集合内。
+
+    ``__import__`` 等形式明确拒绝——不能借顶层赋值执行任意副作用代码。
+    """
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id != "__import__" and func.id in allowed_names
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return func.value.id != "__import__" and func.value.id in allowed_names
+    return False
+
+
+def _inject_top_level(tree, namespace, path, result, allowed_names=None):
     """从目标文件顶层 AST 注入依赖，分三类（v0.8.0）：
 
     * 字面量常量：纯数据直接求值进 namespace，绝不执行任意代码；
     * import 语句：按源码顺序 exec（stub_imports 预装后缺失依赖命中桩模块）；
-    * 简单动态赋值（v0.8.0 新增）：单 Name 目标的 Assign/AnnAssign，如
-      ``app = Flask(__name__)``——按源码顺序在 imports 之后逐条 exec，依赖
-      前两类注入的名字；失败逐条记 warning 不中断（隔离命名空间里缺失该
-      全局名时目标函数体大概率 NameError，提前在这里暴露真实原因）。
+    * 简单动态赋值（v0.8.0 新增）：单 Name 目标、且值是白名单调用形式，如
+      ``app = Flask(__name__)``（Flask 在 stub_imports/deps 允许集合内）。
+      其它形式（如 ``x = __import__('os').system(...)``）记录 warning 后跳过，
+      避免把“只读纯函数”的边界扩大成任意代码执行面。
     """
+    allowed_names = set(allowed_names or ())
     constants = []
     imports = []
     assignments = []
@@ -147,6 +163,12 @@ def _inject_top_level(tree, namespace, path, result):
                 imports.append({"statement": label, "status": "ok", "warning": ""})
     for statement in dynamic:
         label = ast.unparse(statement)
+        value = statement.value
+        if not _allowed_dynamic_call(value, allowed_names):
+            warning = f"顶层赋值未放行（非白名单调用形式）: {label} -> 已跳过"
+            result["warnings"].append(warning)
+            assignments.append({"statement": label, "status": "skipped", "warning": warning})
+            continue
         snippet = ast.Module(body=[statement], type_ignores=[])
         ast.fix_missing_locations(snippet)
         try:
@@ -213,18 +235,23 @@ def _target_timeout(scenario, config):
 def _invoke_with_timeout(fn, scenario, result, dep_objects, timeout):
     """只给目标函数调用套守护线程超时，不包 AST 解析/模块 exec/deps 工厂。
 
-    诚实边界：守护线程无法强杀；超时后后台调用可能仍在运行，CLI 拿到报告后
-    可正常退出（守护线程不阻塞进程退出）。
+    诚实边界：守护线程无法强杀；超时后后台调用可能仍在运行。隔离上下文
+    （net_guard / env / stub）由调用方的 with 块管理，会随本函数返回而退出，
+    因此后台线程可能在无隔离状态下继续运行——框架无法在进程内强制延长这些
+    上下文的生命周期而不阻塞报告。这里至少保证主线程不再读取后台线程可能
+    并发写入的 result：工作线程只写自己的私有字典，未超时才拷回报告；超时
+    则直接标记，避免竞态读到半成品数据。
     """
+    thread_result = {}
     thread = threading.Thread(
-        target=_invoke, args=(fn, scenario, result, dep_objects), daemon=True
+        target=_invoke, args=(fn, scenario, thread_result, dep_objects), daemon=True
     )
     thread.start()
     thread.join(timeout)
     if thread.is_alive():
         detail = (
             f"目标函数调用超过 {timeout} 秒，已返回超时报告；"
-            "守护线程无法强杀，后台调用可能仍在运行"
+            "守护线程无法强杀，后台调用可能仍在运行（且隔离上下文已退出）"
         )
         result["exception"] = {
             "type": "TimeoutExpired",
@@ -233,6 +260,13 @@ def _invoke_with_timeout(fn, scenario, result, dep_objects, timeout):
             "framework_error": False,
         }
         result["timed_out"] = True
+        result["warnings"].append(
+            "超时后不再读取守护线程的 result；net_guard/env/stub 上下文可能已退出，"
+            "后台调用的真实外连或写盘不受框架隔离承诺保护。"
+        )
+    else:
+        # 线程已结束，私有字典不再被写入，可以安全并入报告。
+        result.update(thread_result)
     return result
 
 
@@ -391,7 +425,12 @@ def _run_ast_function(scenario, deps, config, root):
             sys.modules[module_key] = temp_module
             try:
                 # 函数默认参数等在 exec 函数定义时求值，必须先注入顶层依赖。
-                _LAST_INJECTION = _inject_top_level(tree, namespace, path, result)
+                # 动态赋值只放行白名单名字（stub_imports + 显式替身），避免
+                # 顶层任意代码借赋值表达式执行。
+                allowed = set(stub_names) | set(deps.substitutes())
+                _LAST_INJECTION = _inject_top_level(
+                    tree, namespace, path, result, allowed_names=allowed
+                )
                 # include_refs：把同文件被引用的函数/类闭包一并进行 namespace（deps 之后、
                 # 目标函数之前注入，因此显式声明的替身优先级更高，可覆盖同名闭包）。
                 if target.get("include_refs"):

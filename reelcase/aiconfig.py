@@ -129,11 +129,17 @@ class AIConfig:
             "active": self.active,
             "profiles": {k: asdict(v) for k, v in self.profiles.items()},
         }
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        try:
-            os.chmod(path, 0o600)  # 含 key，收紧权限
-        except OSError:
-            pass
+        # 用 0600 创建，避免 write_text 再 chmod 之间的权限窗口。
+        # Windows 上 os.open 的 mode 只影响 CRT 标志，ACL 由 icacls 管理，
+        # 标准库无法可靠收紧；这里不额外调用外部命令，记录限制即可。
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, ensure_ascii=False, indent=2))
+        if os.name != "nt":
+            try:
+                os.chmod(path, 0o600)  # 含 key，收紧权限（POSIX）
+            except OSError:
+                pass
         return path
 
     @classmethod
@@ -145,10 +151,26 @@ class AIConfig:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             return cls()
+        if not isinstance(data, dict):
+            print("警告：AI 配置文件根节点不是 object，已忽略。", file=sys.stderr)
+            return cls()
+        raw_profiles = data.get("profiles", {})
+        if not isinstance(raw_profiles, dict):
+            print("警告：AI 配置文件 profiles 不是 object，已忽略全部配置档。", file=sys.stderr)
+            return cls()
         profiles = {}
-        for k, v in data.get("profiles", {}).items():
-            profiles[k] = AIProfile(**{f: v[f] for f in AIProfile.__dataclass_fields__ if f in v})
-        return cls(active=data.get("active", ""), profiles=profiles)
+        for k, v in raw_profiles.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                print(f"警告：配置档 {k!r} 格式非法，已跳过。", file=sys.stderr)
+                continue
+            try:
+                profiles[k] = AIProfile(**{
+                    f: v[f] for f in AIProfile.__dataclass_fields__ if f in v
+                })
+            except TypeError as exc:
+                print(f"警告：配置档 {k!r} 字段非法（{exc}），已跳过。", file=sys.stderr)
+        active = data.get("active", "")
+        return cls(active=active if isinstance(active, str) else "", profiles=profiles)
 
     # ---------- 管理 ----------
     def add(self, name: str, preset: str = "custom", **overrides) -> AIProfile:
@@ -157,7 +179,8 @@ class AIConfig:
         base = dict(PRESETS[preset])
         base.pop("note", None)
         base.update({k: v for k, v in overrides.items() if v not in (None, "")})
-        base.pop("api_key", None) if "api_key" not in overrides else None
+        # 预设自带的 api_key（strata / ollama 的本地占位 key）必须保留；
+        # 只有显式传入非空 --key 才会被上面的 update 覆盖。
         p = AIProfile(name=name, **{f: base[f] for f in AIProfile.__dataclass_fields__
                                     if f != "name" and f in base})
         self.profiles[name] = p

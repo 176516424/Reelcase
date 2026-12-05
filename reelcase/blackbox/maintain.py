@@ -18,7 +18,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = paths.ROOT
 # The 17 core modules are intentionally kept at the repo root (see README).
 # maintain.py itself is a helper, so it is excluded from this count.
 CORE_PY = tuple(
@@ -40,45 +39,56 @@ def _subdirs(path: Path) -> list[Path]:
     return [p for p in path.iterdir() if p.is_dir() and not p.is_symlink()]
 
 
-def clean() -> int:
-    runs = ROOT / "runs"
+def _root() -> Path:
+    """实时读取当前根；paths.set_root() 后必须清理新根而非 import 时快照。"""
+    return paths.ROOT.resolve()
+
+
+def clean(dry_run: bool = False) -> int:
+    root = _root()
+    runs = root / "runs"
     n_runs = 0
     for child in _subdirs(runs):
-        shutil.rmtree(child)
+        if not dry_run:
+            shutil.rmtree(child)
         n_runs += 1
 
     n_pytest = 0
-    pytest_cache = ROOT / ".pytest_cache"
+    pytest_cache = root / ".pytest_cache"
     if pytest_cache.is_dir() and not pytest_cache.is_symlink():
-        shutil.rmtree(pytest_cache)
+        if not dry_run:
+            shutil.rmtree(pytest_cache)
         n_pytest = 1
 
     n_pycache = 0
-    for cache in list(ROOT.rglob("__pycache__")):
+    for cache in list(root.rglob("__pycache__")):
         if cache.is_dir() and not cache.is_symlink():
-            shutil.rmtree(cache)
+            if not dry_run:
+                shutil.rmtree(cache)
             n_pycache += 1
 
+    verb = "would remove" if dry_run else "removed"
     print(
-        "clean: removed %d runs/ subdir(s), %d .pytest_cache, "
-        "%d __pycache__ dir(s)" % (n_runs, n_pytest, n_pycache)
+        "clean: %s %d runs/ subdir(s), %d .pytest_cache, "
+        "%d __pycache__ dir(s) under %s" % (verb, n_runs, n_pytest, n_pycache, root)
     )
     return 0
 
 
 def status() -> int:
-    core = sum(1 for name in CORE_PY if (ROOT / name).is_file())
+    root = _root()
+    core = sum(1 for name in CORE_PY if (root / name).is_file())
     scenes = sum(
         1
         for folder in ("examples", "examples_external")
-        for _ in (ROOT / folder).rglob("*.json")
+        for _ in (root / folder).rglob("*.json")
     )
     cassettes = sum(
-        1 for path in (ROOT / "cassettes").rglob("*") if path.is_file()
+        1 for path in (root / "cassettes").rglob("*") if path.is_file()
     )
-    runs = len(_subdirs(ROOT / "runs"))
+    runs = len(_subdirs(root / "runs"))
     docs = " ".join(
-        "%s=%s" % (name, "OK" if (ROOT / name).is_file() else "MISSING")
+        "%s=%s" % (name, "OK" if (root / name).is_file() else "MISSING")
         for name in ("README.md", "BLACKBOX_MIGRATION.md", "workbench.json", "framework_config.json")
     )
 
@@ -104,7 +114,7 @@ def check() -> int:
         )
     for cmd in commands:
         print("+ %s" % " ".join(cmd))
-        rc = subprocess.call(cmd, cwd=str(ROOT), env=env)
+        rc = subprocess.call(cmd, cwd=str(_root()), env=env)
         if rc != 0:
             print("check FAILED at %s (exit %d)" % (" ".join(cmd[1:]), rc))
             return rc
@@ -115,8 +125,12 @@ def check() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=("clean", "status", "check"))
+    parser.add_argument("--dry-run", action="store_true",
+                        help="clean: 只列出将要删除的目录，不实际删除")
     args = parser.parse_args()
-    return {"clean": clean, "status": status, "check": check}[args.command]()
+    if args.command == "clean":
+        return clean(dry_run=args.dry_run)
+    return {"status": status, "check": check}[args.command]()
 
 
 if __name__ == "__main__":

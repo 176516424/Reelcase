@@ -14,7 +14,6 @@ import json
 import sys
 from pathlib import Path
 
-ROOT = paths.ROOT
 ALLOWED_TOP = {
     "schema_version", "name", "description", "target", "inputs", "input_order",
     "env", "stdin", "deps", "expect", "network", "http", "scrubbers",
@@ -81,8 +80,12 @@ def _require_str_list(value, label, errors):
         errors.append(f"{label}(字符串数组)")
 
 
-def validate(data):
-    """校验已去除注释的场景对象，返回归一化后的新对象。"""
+def validate(data, config=None, root=None):
+    """校验已去除注释的场景对象，返回归一化后的新对象。
+
+    config/root 可选：给定时 factory allowlist 按本次运行根与配置判定，
+    不依赖任何 import 时快照，保证跨根切换一致。
+    """
     if not isinstance(data, dict):
         raise SchemaError("场景根节点必须是 JSON object")
 
@@ -292,6 +295,7 @@ def validate(data):
 
     if errors:
         raise SchemaError("场景 schema 校验失败，未知字段或非法字段: " + "; ".join(errors))
+    check_factory_access(deps, root=root, config=config)
 
     return {
         "schema_version": schema_version,
@@ -339,10 +343,10 @@ def factory_allowed(module_path, root=None, config=None):
     内置放行，无需用户修改 framework_config.json。
     """
     if config is None:
-        config_path = ROOT / "framework_config.json"
-        with config_path.open("r", encoding="utf-8") as handle:
+        # 实时读 paths.ROOT（原模块级 ROOT 是 import 时快照，set_root 后不跟随）。
+        with paths.config_path().open("r", encoding="utf-8") as handle:
             config = json.load(handle)
-    root_path = Path(root).resolve() if root else ROOT.resolve()
+    root_path = Path(root).resolve() if root else paths.ROOT.resolve()
     path = Path(module_path)
     if not path.is_absolute():
         path = root_path / path
@@ -386,6 +390,4 @@ def load_scenario(path, config=None, root=None):
             raw = json.load(handle)
     except json.JSONDecodeError as exc:
         raise SchemaError(f"场景 JSON 解析失败 {p.name}: {exc}") from exc
-    scenario = validate(strip_comments(raw))
-    check_factory_access(scenario["deps"], root=root, config=config)
-    return scenario
+    return validate(strip_comments(raw), config=config, root=root)

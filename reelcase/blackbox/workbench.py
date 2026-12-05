@@ -63,8 +63,14 @@ def _validate_scrubbers(value, label, errors):
 
 
 def _deep_merge(base, override):
-    """递归深合并：dict 逐键合并（override 胜），其余类型整体替换。"""
+    """递归深合并：dict 逐键合并（override 胜），其余类型整体替换。
+
+    v0.9 extends 变体语义：显式写空对象 `{}` 表示清空该字段（inputs/expect/
+    deps 等），不再继承基条目的同名字典。
+    """
     if isinstance(base, dict) and isinstance(override, dict):
+        if not override:
+            return {}
         merged = dict(base)
         for key, value in override.items():
             merged[key] = _deep_merge(base[key], value) if key in base else value
@@ -161,10 +167,10 @@ def _validate_entry(entry, where, errors):
         errors.append(f"{where}.timeout(正数)")
 
 
-def _resolve(path):
-    """清单/模板路径相对框架根目录解析（命令约定在框架根执行）。"""
+def _resolve(path, base=None):
+    """清单/模板路径相对框架根目录解析（可显式指定本次运行根）。"""
     candidate = Path(path)
-    return candidate if candidate.is_absolute() else ROOT / candidate
+    return candidate if candidate.is_absolute() else (base or ROOT) / candidate
 
 
 def _sha256(path):
@@ -236,25 +242,27 @@ def register_ref(path, refs_path=None):
     return record
 
 
-def _check_target_ref(raw_path, refs, allow_override):
+def _check_target_ref(raw_path, refs, allow_override, root=None):
     """校对目标源码引用，返回 ref_check 字典（无需登记时返回 None）。
 
-    未登记的框架外绝对路径直接拒绝；指纹失配默认拒绝，显式允许覆盖才继续。
+    绝对路径与 `../../` 逃出根的相对路径统一按框架外引用处理：必须已登记
+    （refs.json）且指纹一致，否则拒绝；显式允许覆盖才放行指纹失配。
+    根内相对路径不需要登记。
     """
+    base_root = (root or ROOT).resolve()
     candidate = Path(raw_path)
-    if not candidate.is_absolute():
-        return None
-    absolute = candidate.resolve()
+    absolute = candidate.resolve() if candidate.is_absolute() else (base_root / candidate).resolve()
     try:
-        absolute.relative_to(ROOT)
-        return None  # 框架内绝对路径与相对路径同等对待
+        absolute.relative_to(base_root)
+        return None  # 框架内路径（含相对路径）与绝对路径同等对待
     except ValueError:
         pass
 
     ref = find_ref(raw_path, refs)
     if ref is None:
         raise ManifestError(
-            f"未登记的绝对路径: {raw_path}；请先执行 python workbench.py register-ref <path>"
+            f"未登记的框架外路径: {raw_path} -> {absolute}；"
+            "请先执行 python workbench.py register-ref <绝对路径>"
         )
     registered = ref.get("sha256")
     current = _sha256(absolute) if absolute.is_file() else None
@@ -418,11 +426,22 @@ def cmd_register_ref(path):
     return 0
 
 
-def _scene_for_entry(entry, index, options, refs, allow_override):
-    """把清单入口变成临时场景文件；返回 (路径, ref_check, 临时目录)。"""
+def _config_for_root(root):
+    """读取给定根的 framework_config.json（缺失时走 paths 回退）。"""
+    with paths.config_path_for(root).open("r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _scene_for_entry(entry, index, options, refs, allow_override, root=None):
+    """把清单入口变成临时场景文件；返回 (路径, ref_check, 临时目录)。
+
+    root 显式指定时用于场景路径解析、引用越界判定与场景校验，避免依赖
+    workbench 模块级 ROOT（pytest 插件多清单收集时需要每个 Case 自带快照）。
+    """
+    base_root = (root or ROOT).resolve()
     ref_check = None
     if "scenario" in entry:
-        scenario_path = _resolve(entry["scenario"])
+        scenario_path = _resolve(entry["scenario"], base_root)
         if not scenario_path.is_file():
             raise ManifestError(f"场景文件不存在: {scenario_path}")
         try:
@@ -431,9 +450,13 @@ def _scene_for_entry(entry, index, options, refs, allow_override):
             raise ManifestError(f"场景 JSON 解析失败 {scenario_path}: {exc}") from exc
         if not isinstance(scene, dict):
             raise ManifestError(f"场景根节点必须是 object: {scenario_path}")
+        # 入口/options 级 scrubbers 对 scenario 入口同样生效（v0.13 契约）。
+        scrubbers = entry.get("scrubbers") or options.get("scrubbers")
+        if scrubbers:
+            scene["scrubbers"] = list(scrubbers)
         target_path = (scene.get("target") or {}).get("path")
         if isinstance(target_path, str):
-            ref_check = _check_target_ref(target_path, refs, allow_override)
+            ref_check = _check_target_ref(target_path, refs, allow_override, root=base_root)
     else:
         target = {
             "path": entry["path"],
@@ -463,7 +486,7 @@ def _scene_for_entry(entry, index, options, refs, allow_override):
         scrubbers = entry.get("scrubbers") or options.get("scrubbers")
         if scrubbers:
             scene["scrubbers"] = list(scrubbers)
-        ref_check = _check_target_ref(entry["path"], refs, allow_override)
+        ref_check = _check_target_ref(entry["path"], refs, allow_override, root=base_root)
 
     # options.timeout 作为缺省超时，入口可覆盖；只在场景未自带 timeout 时写入。
     timeout = options.get("timeout")
@@ -471,6 +494,15 @@ def _scene_for_entry(entry, index, options, refs, allow_override):
         scene.setdefault("target", {})["timeout"] = timeout
     if entry.get("name"):
         scene["name"] = entry["name"]
+
+    # 生成的临时场景必须先过 schema 校验，脏字段不能绕过清单层在 harness 才报错。
+    try:
+        scene = scene_loader.validate(
+            scene_loader.strip_comments(scene),
+            config=_config_for_root(base_root), root=base_root,
+        )
+    except scene_loader.SchemaError as exc:
+        raise ManifestError(f"生成的场景校验失败: {exc}") from exc
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="blackbox_wb_"))
     scene_path = tmp_dir / "scene.json"

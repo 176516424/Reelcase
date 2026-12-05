@@ -60,7 +60,10 @@ def _run_side(root, manifest, side_label):
                 scene_path, ref_check, tmp_dir = wb._scene_for_entry(
                     entry, index, options, manifest.get("refs") or [], True
                 )
-                result = harness.run_scenario(str(scene_path), root=wb.ROOT, ref_check=ref_check)
+                # 内存模式：对比回放承诺不写盘，不能让 old/new 根生成 runs/ 产物。
+                result = harness.run_scenario(
+                    str(scene_path), root=wb.ROOT, ref_check=ref_check, write_report=False
+                )
                 report = result["report"]
                 scrubbers = assertions.resolve_scrubbers(
                     entry.get("scrubbers") or options.get("scrubbers") or []
