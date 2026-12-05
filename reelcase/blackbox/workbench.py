@@ -33,7 +33,7 @@ ALLOWED_TOP = {"schema_version", "name", "refs", "entries", "options"}
 ALLOWED_ENTRY = {
     "name", "scenario", "path", "kind", "symbol", "argv", "cwd", "inputs",
     "input_order", "env", "deps", "expect", "network", "include_refs", "timeout",
-    "scrubbers", "source_sha256", "stub_imports",
+    "scrubbers", "source_sha256", "stub_imports", "extends",
 }
 ALLOWED_OPTIONS = {"timeout", "allow_sha256_mismatch", "scrubbers"}
 TARGET_KINDS = {"ast_function", "import_call", "subprocess"}
@@ -60,6 +60,105 @@ def _validate_scrubbers(value, label, errors):
                 errors.append(f"{label}[{index}].replacement(字符串)")
         else:
             errors.append(f"{label}[{index}](预设名或 {{pattern, replacement}})")
+
+
+def _deep_merge(base, override):
+    """递归深合并：dict 逐键合并（override 胜），其余类型整体替换。"""
+    if isinstance(base, dict) and isinstance(override, dict):
+        merged = dict(base)
+        for key, value in override.items():
+            merged[key] = _deep_merge(base[key], value) if key in base else value
+        return merged
+    return override
+
+
+def resolve_extends(entries):
+    """解析 extends 继承链（v0.9.0 场景继承）。
+
+    变体条目只写差异（inputs/expect/deps.*.args 等），其余字段从基条目继承：
+    dict 递归深合并（变体键胜出），其余类型整体替换；name 不被继承。
+    继承链允许变体的变体；缺失基条目或循环引用抛 ManifestError。
+    返回与输入等长的有效条目列表。
+    """
+    by_name = {}
+    for item in entries:
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and item.get("name"):
+            by_name[item["name"]] = item
+
+    resolved = []
+    for item in entries:
+        if not isinstance(item, dict) or not isinstance(item.get("extends"), str) or not item.get("extends"):
+            resolved.append(item)
+            continue
+        chain = []
+        current = item
+        seen = set()
+        while isinstance(current, dict) and isinstance(current.get("extends"), str) and current.get("extends"):
+            target = current["extends"]
+            if target in seen or target == item.get("name"):
+                raise ManifestError(f"extends 循环引用: {item.get('name')} -> {target}")
+            base = by_name.get(target)
+            if base is None:
+                raise ManifestError(f"extends 目标不存在: {item.get('name')} -> {target}")
+            seen.add(target)
+            chain.append(base)
+            current = base
+        effective = {}
+        for base in reversed(chain):
+            effective = _deep_merge(effective, {k: v for k, v in base.items() if k not in ("name", "extends")})
+        effective = _deep_merge(effective, {k: v for k, v in item.items() if k != "extends"})
+        # 保留继承标记（幂等：重复解析结果一致），供状态树标注变体身份。
+        effective["extends"] = item.get("extends")
+        resolved.append(effective)
+    return resolved
+
+
+def _validate_entry(entry, where, errors):
+    """单条有效条目的完整校验（变体在 extends 解析后同样走这里）。"""
+    extra = sorted(set(entry) - ALLOWED_ENTRY)
+    if extra:
+        errors.append(f"{where} 未知字段: " + ", ".join(extra))
+    has_scenario = "scenario" in entry
+    has_path = "path" in entry
+    if has_scenario == has_path:
+        errors.append(f"{where}(必须二选一: scenario 或 path)")
+    if has_scenario and (not isinstance(entry["scenario"], str) or not entry["scenario"].strip()):
+        errors.append(f"{where}.scenario(非空字符串)")
+    if has_path:
+        if not isinstance(entry["path"], str) or not entry["path"].strip():
+            errors.append(f"{where}.path(非空字符串)")
+        kind = entry.get("kind")
+        if kind not in TARGET_KINDS:
+            errors.append(f"{where}.kind(必须是 ast_function/import_call/subprocess)")
+        if kind in ("ast_function", "import_call"):
+            symbol = entry.get("symbol")
+            if not isinstance(symbol, str) or not symbol.strip():
+                errors.append(f"{where}.symbol(进程内后端必填)")
+    for key in ("name", "symbol", "cwd"):
+        if key in entry and entry[key] is not None and not isinstance(entry[key], str):
+            errors.append(f"{where}.{key}(字符串)")
+    for key in ("inputs", "env", "deps", "expect"):
+        if key in entry and entry[key] is not None and not isinstance(entry[key], dict):
+            errors.append(f"{where}.{key}(object)")
+    if "include_refs" in entry and not isinstance(entry["include_refs"], bool):
+        errors.append(f"{where}.include_refs(布尔)")
+    if "source_sha256" in entry and entry["source_sha256"] is not None and (
+        not isinstance(entry["source_sha256"], str) or not entry["source_sha256"].strip()
+    ):
+        errors.append(f"{where}.source_sha256(字符串，Case 创建时的源码 SHA256 基线)")
+    if "stub_imports" in entry and entry["stub_imports"] is not None and (
+        not isinstance(entry["stub_imports"], list)
+        or any(not isinstance(x, str) for x in entry["stub_imports"])
+    ):
+        errors.append(f"{where}.stub_imports(字符串数组，录制时预装的桩模块名单)")
+    if "scrubbers" in entry:
+        _validate_scrubbers(entry["scrubbers"], f"{where}.scrubbers", errors)
+    if "timeout" in entry and (
+        isinstance(entry["timeout"], bool)
+        or not isinstance(entry["timeout"], (int, float))
+        or entry["timeout"] <= 0
+    ):
+        errors.append(f"{where}.timeout(正数)")
 
 
 def _resolve(path):
@@ -210,55 +309,32 @@ def validate_manifest(data):
     if not isinstance(entries, list) or not entries:
         errors.append("entries(必填非空数组)")
     else:
+        variant_indices = []
         for index, entry in enumerate(entries):
             where = f"entries[{index}]"
             if not isinstance(entry, dict):
                 errors.append(f"{where}(object)")
                 continue
-            extra = sorted(set(entry) - ALLOWED_ENTRY)
-            if extra:
-                errors.append(f"{where} 未知字段: " + ", ".join(extra))
-            has_scenario = "scenario" in entry
-            has_path = "path" in entry
-            if has_scenario == has_path:
-                errors.append(f"{where}(必须二选一: scenario 或 path)")
-            if has_scenario and (not isinstance(entry["scenario"], str) or not entry["scenario"].strip()):
-                errors.append(f"{where}.scenario(非空字符串)")
-            if has_path:
-                if not isinstance(entry["path"], str) or not entry["path"].strip():
-                    errors.append(f"{where}.path(非空字符串)")
-                kind = entry.get("kind")
-                if kind not in TARGET_KINDS:
-                    errors.append(f"{where}.kind(必须是 ast_function/import_call/subprocess)")
-                if kind in ("ast_function", "import_call"):
-                    symbol = entry.get("symbol")
-                    if not isinstance(symbol, str) or not symbol.strip():
-                        errors.append(f"{where}.symbol(进程内后端必填)")
-            for key in ("name", "symbol", "cwd"):
-                if key in entry and entry[key] is not None and not isinstance(entry[key], str):
-                    errors.append(f"{where}.{key}(字符串)")
-            for key in ("inputs", "env", "deps", "expect"):
-                if key in entry and entry[key] is not None and not isinstance(entry[key], dict):
-                    errors.append(f"{where}.{key}(object)")
-            if "include_refs" in entry and not isinstance(entry["include_refs"], bool):
-                errors.append(f"{where}.include_refs(布尔)")
-            if "source_sha256" in entry and entry["source_sha256"] is not None and (
-                not isinstance(entry["source_sha256"], str) or not entry["source_sha256"].strip()
-            ):
-                errors.append(f"{where}.source_sha256(字符串，Case 创建时的源码 SHA256 基线)")
-            if "stub_imports" in entry and entry["stub_imports"] is not None and (
-                not isinstance(entry["stub_imports"], list)
-                or any(not isinstance(x, str) for x in entry["stub_imports"])
-            ):
-                errors.append(f"{where}.stub_imports(字符串数组，录制时预装的桩模块名单)")
-            if "scrubbers" in entry:
-                _validate_scrubbers(entry["scrubbers"], f"{where}.scrubbers", errors)
-            if "timeout" in entry and (
-                isinstance(entry["timeout"], bool)
-                or not isinstance(entry["timeout"], (int, float))
-                or entry["timeout"] <= 0
-            ):
-                errors.append(f"{where}.timeout(正数)")
+            # v0.9.0：extends 变体——只写差异，target 字段继承自基条目，
+            # 全量校验在解析合并后的有效条目上执行。
+            if "extends" in entry:
+                if not isinstance(entry["extends"], str) or not entry["extends"].strip():
+                    errors.append(f"{where}.extends(非空字符串，指向基条目 name)")
+                if not isinstance(entry.get("name"), str) or not entry.get("name", "").strip():
+                    errors.append(f"{where}.name(extends 变体必须提供 name)")
+                extra = sorted(set(entry) - ALLOWED_ENTRY)
+                if extra:
+                    errors.append(f"{where} 未知字段: " + ", ".join(extra))
+                variant_indices.append(index)
+                continue
+            _validate_entry(entry, where, errors)
+        if variant_indices:
+            try:
+                entries = resolve_extends(entries)
+                for index in variant_indices:
+                    _validate_entry(entries[index], f"entries[{index}]", errors)
+            except ManifestError as exc:
+                errors.append(str(exc))
     options = data.get("options", {})
     if not isinstance(options, dict):
         errors.append("options(object)")
@@ -600,6 +676,7 @@ def cmd_refs_status(path=None):
                 "symbol": entry.get("symbol"),
                 "path": entry.get("path"),
                 "scenario": entry.get("scenario"),
+                "extends": entry.get("extends"),
                 "path_type": path_type,
                 "runnable": runnable,
                 "reason": reason,

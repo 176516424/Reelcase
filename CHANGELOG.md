@@ -3,6 +3,18 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.9.0] - 2026-12-05
+
+Theme: data-driven mocking — edit mock data as JSON, stop duplicate cases from piling up, and express scenario matrices as tiny extends variants.
+
+### Added
+- Generate upsert (duplicate policy): generating a case for a target that already has an entry no longer silently appends `_2/_3/...` names. The bridge classifies by `(path, symbol)` and the editor asks: overwrite the existing draft (name kept, stable CodeLens identity), create a variant (auto `_N` name), or cancel. Default policy is `error` (report without writing); `variant` and `overwrite` are explicit.
+- Declarative self stubs (`deps.self.args` as pure JSON): generated stub skeletons now understand three optional channels — `attrs` (dotted paths → literals, with `threading.Lock`/`threading.RLock` special values), `returns` (method name → JSON value, deep-copied per call), and `raise` (method name → builtin exception type/message). Undeclared access falls back to the nested happy-path stub. Editing mock data usually no longer requires touching Python.
+- Entry inheritance (`extends`, v0.9.0): a variant entry declares only differences (`{"name": "reconciling_case", "extends": "base_case", "deps": {"self": {"args": {"reconciling": true}}}}`). Dict fields deep-merge on top of the base (variant keys win); other fields are inherited as-is; `name` is never inherited. Chained inheritance (variant of variant) is supported; missing base or cycles fail validation with clear errors. `run`, the pytest plugin and diff replay all consume resolved entries; the Testing tree annotates variants with `↳ <base>`. Validation keeps the raw `extends` declarations intact when callers rewrite the manifest.
+
+### Changed
+- Warning text for instance methods no longer suggests the `import_call` backend (it cannot reach class bodies).
+
 ## [0.8.0] - 2026-12-05
 
 Theme: class-method support — the ast_function backend now covers methods, not just module-level functions.

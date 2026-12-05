@@ -622,6 +622,202 @@ class ClassMethodTest(unittest.TestCase):
             self.assertFalse(scene_loader.factory_allowed("secrets/self_x.py", root=root))
 
 
+class Version090Test(unittest.TestCase):
+    """v0.9.0：生成 upsert 判重、DeclarativeSelf 声明式替身、extends 场景继承。"""
+
+    def tearDown(self):
+        paths.set_root(ROOT)
+        from reelcase.blackbox import workbench as wb_mod
+        wb_mod.ROOT = ROOT
+        wb_mod.REFS_FILE = ROOT / "refs.json"
+        wb_mod.DEFAULT_MANIFEST = ROOT / "workbench.json"
+
+    @staticmethod
+    def _make_project(root: Path) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "service.py").write_text(
+            "class Service:\n"
+            "    def check(self, code):\n"
+            "        if not self.enabled:\n"
+            "            raise RuntimeError('disabled')\n"
+            "        return code * 2\n"
+            "\n"
+            "\n"
+            "def plain(n):\n"
+            "    return n + 1\n",
+            encoding="utf-8",
+        )
+        manifest = root / "workbench.json"
+        manifest.write_text(json.dumps({
+            "schema_version": workbench.SCHEMA_VERSION,
+            "name": "v090-wb", "refs": [], "entries": [],
+            "options": {"timeout": 30},
+        }, ensure_ascii=False), encoding="utf-8")
+        return manifest
+
+    def test_duplicate_policy_error_reports_without_writing(self):
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._make_project(root)
+            first = bridge.cmd_blackbox_generate_case({
+                "root": str(root), "manifest": str(manifest),
+                "path": str(root / "service.py"), "symbol": "check",
+            })
+            self.assertFalse(first["duplicate"])
+            second = bridge.cmd_blackbox_generate_case({
+                "root": str(root), "manifest": str(manifest),
+                "path": str(root / "service.py"), "symbol": "check",
+            })
+            self.assertTrue(second["duplicate"])
+            self.assertEqual(second["existing"]["name"], first["name"])
+            self.assertTrue(second["suggested_variant"].startswith("auto_check"))
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["entries"]), 1)
+
+    def test_duplicate_policy_variant_and_overwrite(self):
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._make_project(root)
+            first = bridge.cmd_blackbox_generate_case({
+                "root": str(root), "manifest": str(manifest),
+                "path": str(root / "service.py"), "symbol": "check",
+            })
+            variant = bridge.cmd_blackbox_generate_case({
+                "root": str(root), "manifest": str(manifest),
+                "path": str(root / "service.py"), "symbol": "check",
+                "duplicate_policy": "variant",
+            })
+            self.assertFalse(variant["duplicate"])
+            self.assertNotEqual(variant["name"], first["name"])
+            self.assertEqual(variant["name"], first["name"] + "_2")
+            overwrite = bridge.cmd_blackbox_generate_case({
+                "root": str(root), "manifest": str(manifest),
+                "path": str(root / "service.py"), "symbol": "check",
+                "duplicate_policy": "overwrite",
+            })
+            self.assertTrue(overwrite["replaced"])
+            self.assertEqual(overwrite["name"], first["name"])
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["entries"]), 2)
+
+    def test_declarative_self_stub_channels(self):
+        import importlib.util  # noqa: PLC0415
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_project(root)
+            result = bridge.cmd_blackbox_generate_case({
+                "root": str(root), "manifest": str(root / "workbench.json"),
+                "path": str(root / "service.py"), "symbol": "check",
+            })
+            stub_path = Path(result["self_stub"]["path"])
+            spec = importlib.util.spec_from_file_location("_v090_stub", stub_path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+
+            # attrs：点分路径设字面量 + threading.Lock 特殊值
+            stub = module.make_self({"attrs": {"enabled": True, "config.deadline": 5, "lock": "threading.Lock"}})
+            self.assertTrue(stub.enabled)
+            self.assertEqual(stub.config.deadline, 5)
+            self.assertTrue(stub.lock.acquire(blocking=False))
+            stub.lock.release()
+
+            # returns：JSON 返回值，深拷贝防共享可变状态
+            stub2 = module.make_self({"returns": {"_get_service": {"a": [1]}}})
+            got = stub2._get_service()
+            self.assertEqual(got, {"a": [1]})
+            got["a"].append(2)
+            self.assertEqual(stub2._get_service(), {"a": [1]})
+
+            # raise：内置异常类型 + 校验
+            stub3 = module.make_self({"raise": {"_smoke": {"type": "ValueError", "message": "boom"}}})
+            with self.assertRaises(ValueError):
+                stub3._smoke()
+            with self.assertRaises(ValueError):
+                module.make_self({"raise": {"x": {"type": "NotAnError"}}})
+
+            # 未声明访问回退嵌套替身（调用返回 status=200 响应对象）
+            fallback = module.make_self({})
+            self.assertEqual(fallback.anything().status, 200)
+
+    def test_extends_resolution_and_replay(self):
+        import bridge  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._make_project(root)
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["entries"] = [
+                {
+                    "name": "base_plain", "path": "service.py", "kind": "ast_function",
+                    "symbol": "plain", "inputs": {"n": 1},
+                    "expect": {"return": {"equals": 2}, "logs_none": ["Traceback"]},
+                },
+                {
+                    "name": "variant_plain", "extends": "base_plain",
+                    "inputs": {"n": 41},
+                    "expect": {"return": {"equals": 42}},
+                },
+            ]
+            manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+            paths.set_root(root)
+            wb = bridge._bb_context({"root": str(root)})[2]
+            wb.ROOT = Path(root)
+            wb.DEFAULT_MANIFEST = manifest
+            summary = bridge.cmd_blackbox_run_workbench({"root": str(root), "manifest": str(manifest)})
+            self.assertEqual(summary["code"], 0, summary)
+            self.assertIn("2/2", summary["stdout"])
+
+            # 变体在解析后继承 logs_none 且标记 extends
+            loaded = wb.load_manifest(manifest)
+            variant = next(e for e in loaded["entries"] if e["name"] == "variant_plain")
+            self.assertEqual(variant["expect"]["logs_none"], ["Traceback"])
+            self.assertEqual(variant["extends"], "base_plain")
+
+    def test_extends_validation_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._make_project(root)
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            # 缺失基条目
+            data["entries"] = [{"name": "orphan", "extends": "ghost", "inputs": {}}]
+            manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(workbench.ManifestError) as ctx:
+                workbench.load_manifest(manifest)
+            self.assertIn("目标不存在", str(ctx.exception))
+            # 循环引用
+            data["entries"] = [
+                {"name": "a", "extends": "b", "path": "service.py", "kind": "ast_function",
+                 "symbol": "plain", "inputs": {}, "expect": {}},
+                {"name": "b", "extends": "a", "inputs": {}},
+            ]
+            manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaises(workbench.ManifestError) as ctx:
+                workbench.load_manifest(manifest)
+            self.assertIn("循环引用", str(ctx.exception))
+
+    def test_validate_keeps_variant_structure_intact(self):
+        """load/validate 给消费方解析条目，但不应破坏原始 extends 声明（写盘保护）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = self._make_project(root)
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["entries"] = [
+                {
+                    "name": "base_plain", "path": "service.py", "kind": "ast_function",
+                    "symbol": "plain", "inputs": {"n": 1}, "expect": {"return": {"equals": 2}},
+                },
+                {"name": "variant_plain", "extends": "base_plain", "inputs": {"n": 41}},
+            ]
+            manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            loaded = workbench.load_manifest(manifest)
+            self.assertEqual(len(loaded["entries"]), 2)
+            self.assertEqual(loaded["entries"][1]["path"], "service.py")
+            self.assertEqual(loaded["entries"][1]["kind"], "ast_function")
+
+
 if __name__ == "__main__":
     unittest.main()
 

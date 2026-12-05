@@ -144,7 +144,7 @@ function casePromptEligible(filePath, symbol) {
 }
 
 /** 把选中的方法生成为黑盒工作台 Case（草稿入口），并刷新 Testing 树。 */
-async function generateCaseForFunction(file, symbol) {
+async function generateCaseForFunction(file, symbol, duplicatePolicy) {
   if (!file || !symbol) {
     vscode.window.showWarningMessage('Reelcase：请把光标或选区放到一个 Python 方法定义上。');
     return;
@@ -167,8 +167,24 @@ async function generateCaseForFunction(file, symbol) {
       manifest: path.join(located.root, 'workbench.json'),
       path: file,
       symbol,
+      duplicate_policy: duplicatePolicy || 'error',
     }, (lineText) => log(lineText));
-    log(`📝 已生成 Case「${result.name}」→ ${result.manifest}`);
+    // v0.9.0：同目标判重命中 → 三选一（覆盖 / 变体 / 取消），不再静默堆积 _N 条目。
+    if (result.duplicate) {
+      const overwriteLabel = `覆盖原条目「${result.existing.name}」`;
+      const variantLabel = `新建变体「${result.suggested_variant}」`;
+      const pick = await vscode.window.showQuickPick([overwriteLabel, variantLabel], {
+        placeHolder: `同源码+同方法已有 Case「${result.existing.name}」，如何处理？`,
+        ignoreFocusOut: true,
+      });
+      if (pick === overwriteLabel) {
+        await generateCaseForFunction(file, symbol, 'overwrite');
+      } else if (pick === variantLabel) {
+        await generateCaseForFunction(file, symbol, 'variant');
+      }
+      return;
+    }
+    log(`📝 已生成 Case「${result.name}」→ ${result.manifest}${result.replaced ? '（覆盖原条目）' : ''}`);
     if (result.warning) log(`⚠ ${result.warning}`);
     await vscode.commands.executeCommand('blackbox.refresh');
     const choice = await vscode.window.showInformationMessage(

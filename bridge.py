@@ -367,13 +367,59 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
 
     data = json.loads(manifest.read_text(encoding="utf-8"))
     entries = data.setdefault("entries", [])
-    base_name = entry["name"]
-    suffix = 2
-    while any(isinstance(e, dict) and e.get("name") == entry["name"] for e in entries):
-        entry["name"] = f"{base_name}_{suffix}"
-        suffix += 1
-    entries.append(entry)
+
+    # v0.9.0：同 path+symbol 判重。duplicate_policy：
+    #   error（默认）——不写盘，返回 duplicate 标记由 UI 决策；
+    #   overwrite——原地替换同目标条目（保留原名，CodeLens 身份稳定）；
+    #   variant——自动 _N 变体（旧行为，显式选择才触发）。
+    policy = req.get("duplicate_policy") or "error"
+
+    def _same_target(item) -> bool:
+        if not isinstance(item, dict) or item.get("kind") != "ast_function" or item.get("symbol") != symbol:
+            return False
+        try:
+            item_path = Path(item.get("path") or "")
+            if not item_path.is_absolute():
+                item_path = blackbox_paths.ROOT / item_path
+            return item_path.resolve() == src.resolve()
+        except (OSError, ValueError):
+            return False
+
+    def _variant_name(base: str) -> str:
+        taken = {e.get("name") for e in entries if isinstance(e, dict)}
+        suffix = 2
+        while f"{base}_{suffix}" in taken:
+            suffix += 1
+        return f"{base}_{suffix}"
+
+    existing_index = next((i for i, e in enumerate(entries) if _same_target(e)), None)
+    if existing_index is not None and policy == "error":
+        existing = entries[existing_index]
+        return {
+            "duplicate": True,
+            "policy": policy,
+            "existing": {"name": existing.get("name"), "index": existing_index},
+            "suggested_variant": _variant_name(entry["name"]),
+            "warning": None,
+        }
+
+    replaced = False
+    if existing_index is not None and policy == "overwrite":
+        entry["name"] = entries[existing_index].get("name") or entry["name"]
+        entries[existing_index] = entry
+        replaced = True
+    else:
+        base_name = entry["name"]
+        suffix = 2
+        while any(isinstance(e, dict) and e.get("name") == entry["name"] for e in entries):
+            entry["name"] = f"{base_name}_{suffix}"
+            suffix += 1
+        entries.append(entry)
+    # validate_manifest 会把 extends 变体解析成有效条目；写盘前恢复原始结构，
+    # 避免用户清单里的变体声明被展开覆盖。
+    raw_entries = list(entries)
     workbench.validate_manifest(data)
+    data["entries"] = raw_entries
     manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # v0.8.0：实例方法自动生成 self factory 替身骨架（blackbox_stubs/ 目录内置放行），
@@ -405,6 +451,9 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
         "ref": ref_record,
         "auto_included_refs": auto_included_refs,
         "self_stub": stub_record,
+        "duplicate": False,
+        "policy": policy,
+        "replaced": replaced,
         "warning": warning,
     }
 
@@ -418,15 +467,23 @@ def _file_sha256(path) -> str:
     return digest.hexdigest()
 
 
-SELF_STUB_TEMPLATE = '''"""Reelcase 自动生成的 self 替身骨架（v0.8.0 factory 替身）。
+SELF_STUB_TEMPLATE = '''"""Reelcase 自动生成的 self 替身骨架（v0.9.0 声明式 factory 替身）。
 
-默认行为（Happy-Path）：
-  * 属性访问自动返回嵌套替身对象（self.config.x.y 任意深度可用）；
-  * 替身被调用时返回 status=200 的响应对象（json()/raise_for_status() 可用）；
-  * 布尔上下文恒为真。
-TODO：按被测方法对 self 属性链的真实语义调整——在 make_self 里用 overrides
-固定取值（JSON 可表达的字面量），或给 AutoSelfStub 补充更精确的方法返回。
+make_self(args) 的 args 来自 entry.deps.self.args（纯 JSON，改清单即可调整替身，
+无需编辑本文件）。声明式通道（均可选）：
+
+  * "attrs":   {"config.upgrade_deadline_sec": 300, "lock": "threading.Lock"}
+               点分路径设字面量；值 "threading.Lock" 特殊形式会创建真实锁对象；
+  * "returns": {"_get_service": {...}} 方法名 → JSON 返回值（每次调用深拷贝）；
+  * "raise":   {"_run_smoke_check": {"type": "RuntimeError", "message": "..."}}
+
+未声明的属性访问回退嵌套替身（Happy-Path：任意深度可用、调用返回
+status=200 响应对象、布尔上下文恒真）。复杂语义（状态机、时间推进）仍可
+直接在本文件里写 Python——JSON 声明覆盖不到的部分才需要动代码。
 """
+import builtins as _builtins
+import copy as _copy
+import threading as _threading
 
 
 class _Response:
@@ -465,9 +522,51 @@ class AutoSelfStub:
         return "AutoSelfStub(<happy-path>)"
 
 
+_DECLARATIVE_KEYS = ("attrs", "returns", "raise")
+
+
+def _special_value(value):
+    if value == "threading.Lock":
+        return _threading.Lock()
+    if value == "threading.RLock":
+        return _threading.RLock()
+    return value
+
+
+def _apply_declarative(stub, args):
+    """把声明式 args 落成 stub 实例属性。"""
+    for dotted, value in (args.get("attrs") or {}).items():
+        parts = [p for p in str(dotted).split(".") if p]
+        node = stub
+        for part in parts[:-1]:
+            node = getattr(node, part)
+        object.__setattr__(node, parts[-1], _special_value(value))
+    for name, value in (args.get("returns") or {}).items():
+        def _returned(_v=value):
+            return _copy.deepcopy(_v)
+        object.__setattr__(stub, str(name), _returned)
+    for name, spec in (args.get("raise") or {}).items():
+        if isinstance(spec, dict):
+            exc_name = str(spec.get("type") or "RuntimeError")
+            message = str(spec.get("message") or exc_name)
+        else:
+            exc_name, message = str(spec), str(name)
+        cls = getattr(_builtins, exc_name, None)
+        if not isinstance(cls, type) or not issubclass(cls, BaseException):
+            raise ValueError(f"deps.self.args.raise.{name}: 未知的内置异常类型 {exc_name!r}")
+
+        def _raised(_c=cls, _m=message):
+            raise _c(_m)
+        object.__setattr__(stub, str(name), _raised)
+
+
 def make_self(args):
-    """factory 入口：args 来自 entry.deps.self.args（JSON 可表达的字面量覆盖）。"""
-    return AutoSelfStub(args)
+    """factory 入口：args 来自 entry.deps.self.args（JSON 声明式替身，见模块 docstring）。"""
+    args = dict(args or {})
+    plain = {k: v for k, v in args.items() if k not in _DECLARATIVE_KEYS}
+    stub = AutoSelfStub(plain)
+    _apply_declarative(stub, args)
+    return stub
 '''
 
 
@@ -614,7 +713,9 @@ def cmd_blackbox_record_case(req: dict) -> dict:
         backup = f"{manifest}.bak-record-{timestamp}"
         shutil.copy2(manifest, backup)
         data.setdefault("entries", []).extend(kept)
+        raw_entries = list(data["entries"])
         workbench.validate_manifest(data)
+        data["entries"] = raw_entries
         manifest.write_text(
             json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )

@@ -650,7 +650,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
         id, entry.name || id,
         rawPath ? vscode.Uri.file(rawPath) : undefined,
       );
-      item.description = [entry.kind || 'scenario', entry.path_type].filter(Boolean).join(' · ');
+      item.description = [entry.kind || 'scenario', entry.path_type].filter(Boolean).join(' · ')
+        + (entry.extends ? ` · ↳ ${entry.extends}` : '');
       if (lastDrift.get(entry.index) === 'drifted') {
         item.description += ' · ⚠ source changed';
       }

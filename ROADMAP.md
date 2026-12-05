@@ -124,6 +124,11 @@ remaining two require real time-arithmetic semantics in the stub (by design).
 真实 GLB 项目验证：12/14 通过（含五个类方法）；其余两条需在替身中补真实时间
 算术语义（设计如此）。
 
+## v0.10.0 (planned) / 计划中
+
+- Stub healing: on TypeError/AttributeError during replay, feed the real error back to the AI to rewrite `make_self` semantics (reuses the v0.2.0 heal loop; three-layer self-healing — case, assertion, mock). / 桩自愈：回放报 TypeError/AttributeError 时把真实报错回喂 AI 重写 `make_self` 语义（复用 v0.2.0 自愈闭环；形成 Case/断言/Mock 三层自愈）。
+- Re-bless command (`Blackbox: Approve Current Output`): set the actual return value as the expectation (ApprovalTests style) for derived assertions. / re-bless 命令：把本次实际返回值设为期望（ApprovalTests 模式），派生断言不再手动同步。
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。
