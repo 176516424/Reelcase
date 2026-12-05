@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from . import paths
+from .atomic_io import atomic_write_text
 
 import json
 import os
@@ -69,7 +70,6 @@ def http_post_json(url, payload, cassette, mode="replay", timeout=5, root=None):
     if mode == "replay" and not cassette_path.is_file():
         raise FileNotFoundError(f"VCR cassette 不存在: {cassette_path}")
 
-    record_mode = "none" if mode == "replay" else "once"
     vcr_module = _load_vcr()
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
@@ -79,7 +79,14 @@ def http_post_json(url, payload, cassette, mode="replay", timeout=5, root=None):
         headers={"Content-Type": "application/json"},
     )
     played = False
-    with vcr_module.use_cassette(str(cassette_path), record_mode=record_mode) as tape:
+    # record 旁路也走与主录制同一原子上下文：tmp -> 非空校验 -> os.replace，
+    # 失败保留原 cassette，绝不把终态 cassette 写成空/半截内容。
+    cassette_cm = (
+        _atomic_record_context(vcr_module, cassette_path)
+        if mode == "record"
+        else vcr_module.use_cassette(str(cassette_path), record_mode="none")
+    )
+    with cassette_cm as tape:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as response:
                 status = response.status
@@ -117,6 +124,19 @@ def _record_context(vcr_module, final_path, tmp_path):
                 pass
 
 
+def _atomic_record_context(vcr_module, cassette_path):
+    """为任一录制入口建立同目录临时 cassette 的原子录制上下文。
+
+    两个录制入口（一等 http 字段与兼容路径 http_post_json）共用这一实现，
+    避免任一旁路绕过 tmp -> 非空校验 -> os.replace 保护链。
+    """
+    cassette_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cassette_path.with_name(
+        f".{cassette_path.stem}.{uuid.uuid4().hex}{cassette_path.suffix}"
+    )
+    return _record_context(vcr_module, cassette_path, tmp_path)
+
+
 def cassette_context(cassette, mode="replay", root=None):
     """一等 http 字段的后端：返回 use_cassette 上下文管理器（不写请求逻辑）。
 
@@ -134,12 +154,9 @@ def cassette_context(cassette, mode="replay", root=None):
             raise FileNotFoundError(f"VCR cassette 不存在: {cassette_path}")
         return vcr_module.use_cassette(str(cassette_path), record_mode="none")
 
-    cassette_path.parent.mkdir(parents=True, exist_ok=True)
-    # 保留原后缀供 vcrpy 选序列化器，随机名避免并发重录互相覆盖。
-    tmp_path = cassette_path.with_name(
-        f".{cassette_path.stem}.{uuid.uuid4().hex}{cassette_path.suffix}"
-    )
-    return _record_context(vcr_module, cassette_path, tmp_path)
+    # 随机临时名由 _atomic_record_context 生成：保留原后缀供 vcrpy 选序列化器，
+    # 同时避免并发重录互相覆盖。
+    return _atomic_record_context(vcr_module, cassette_path)
 
 
 def redact_cassette(cassette, redactor, root=None):
@@ -152,5 +169,5 @@ def redact_cassette(cassette, redactor, root=None):
     text = path.read_text(encoding="utf-8")
     redacted = redactor.redact(text)
     if redacted != text:
-        path.write_text(redacted, encoding="utf-8")
+        atomic_write_text(path, redacted)
     return redactor.count_hits(text)

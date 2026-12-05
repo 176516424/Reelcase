@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from . import paths
+from .atomic_io import atomic_write_text
 from .scene_loader import PRESET_SCRUBBERS
 
 import builtins
@@ -153,8 +154,10 @@ def _exception_matches(exception, expected_name):
 def _evaluate_snapshot(spec, context, exception):
     """golden master 快照断言：清洗后与基线文本对比。
 
-    基线缺失时创建并放行（detail 注明需人工核对）；refresh=true 时重建基线；
-    其余情况按 JSON 文本（sort_keys、default=repr）逐行 diff。
+    基线缺失时默认创建并放行（detail 注明需人工核对），保持向后兼容；
+    snapshot.create_if_missing=False 时改为 check=False 且绝不写盘（只读
+    回放/预览/自愈验证走这条）；refresh=true 是显式的 bless/init 重建信号，
+    仍允许创建/覆盖基线。其余情况按 JSON 文本逐行 diff。
     """
     cfg = context.get("snapshot") or {}
     directory = cfg.get("dir")
@@ -167,11 +170,16 @@ def _evaluate_snapshot(spec, context, exception):
     refresh = bool(
         (isinstance(spec, dict) and spec.get("refresh")) or cfg.get("refresh")
     )
+    create_if_missing = cfg.get("create_if_missing", True)
     actual_text = _pretty_text(apply_scrubbers(context.get("return_value"), scrubbers))
     baseline = Path(directory) / f"{case}.snapshot.json"
     if refresh or not baseline.is_file():
+        if not refresh and not create_if_missing:
+            return _check(
+                "snapshot", False, f"基线不存在，未创建（只读回放）: {baseline}"
+            )
         baseline.parent.mkdir(parents=True, exist_ok=True)
-        baseline.write_text(actual_text + "\n", encoding="utf-8")
+        atomic_write_text(baseline, actual_text + "\n")
         note = "基线已重建" if refresh else "基线已创建（请人工核对基线内容）"
         return _check("snapshot", True, f"{note}: {baseline}")
     expected_text = baseline.read_text(encoding="utf-8").rstrip("\n")

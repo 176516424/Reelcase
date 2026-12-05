@@ -92,6 +92,7 @@ class LogCapture:
         self._err = _CaptureStream("stderr", self)
         self._handler = _CaptureHandler(self)
         self._saved = None
+        self._detached = False
 
     def _emit(self, event_type, message, **extra):
         record = {
@@ -115,11 +116,24 @@ class LogCapture:
         root.addHandler(self._handler)
         return self
 
+    def detach_forever(self):
+        """超时后放弃恢复 stdout/stderr：后台守护线程的输出继续落回 capture 流。
+
+        守护线程无法强杀，超时后它仍可能 print；若此时 __exit__ 把 sys.stdout
+        恢复成调用方真实 stdout，这些 print 会污染 bridge 的 JSON 响应协议。
+        调用本方法后 __exit__ 只恢复 logging，不恢复 stdout/stderr；调用方
+        （bridge 路）负责用独立响应通道输出最终 JSON。result 中的
+        stdout_detached 字段用于感知这一状态。
+        """
+        self._detached = True
+
     def __exit__(self, exc_type, exc, tb):
-        sys.stdout, sys.stderr, old_level = self._saved
+        saved_out, saved_err, old_level = self._saved
         root = logging.getLogger()
         root.removeHandler(self._handler)
         root.setLevel(old_level)
+        if not self._detached:
+            sys.stdout, sys.stderr = saved_out, saved_err
         self.stdout = self.redactor.redact(self._out.getvalue())
         self.stderr = self.redactor.redact(self._err.getvalue())
         return False

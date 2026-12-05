@@ -5,9 +5,11 @@ HTML 只有内联 CSS，无外部资源、无 CDN。写入前对所有字符串�
 from __future__ import annotations
 
 from . import paths
+from .atomic_io import atomic_write_text
 
 import html
 import json
+import shutil
 
 from . import executors
 def _serialize_fallback(obj):
@@ -45,9 +47,10 @@ def _esc(value):
 
 def _pretty(value):
     # 入参应是 redact_obj 处理过的安全数据；default 兜底指向单点 _serialize_fallback，
-    # 与脱敏层共用同一口径，避免报告生成失败或旁路泄漏。
+    # 与脱敏层共用同一口径。ensure_ascii=True 把非 ASCII（含目标输出里的孤立
+    # surrogate）转成 \uXXXX 转义，保证任意目标返回值都能安全落盘。
     return json.dumps(
-        value, ensure_ascii=False, indent=2, sort_keys=False,
+        value, ensure_ascii=True, indent=2, sort_keys=False,
         default=_serialize_fallback,
     )
 
@@ -322,20 +325,24 @@ def build_console(report):
 
 
 def write_artifacts(run_dir, report, redactor):
-    """写入四份产物，返回文件名列表。"""
-    report["injection_manifest"] = executors.get_last_injection()
-    safe = redact_obj(report, redactor)
-    artifacts = {
-        "report.json": _pretty(safe) + "\n",
-        "report.html": build_html(safe),
-        "structured_log.jsonl": "".join(
-            _pretty(item) + "\n" for item in safe.get("logs", [])
-        ),
-        "console.log": build_console(safe),
-    }
+    """原子写入四份产物，返回文件名列表；失败时清理刚创建的 run_dir。"""
     written = []
-    for filename, content in artifacts.items():
-        path = run_dir / filename
-        path.write_text(content, encoding="utf-8")
-        written.append(filename)
-    return written
+    try:
+        report["injection_manifest"] = executors.get_last_injection()
+        safe = redact_obj(report, redactor)
+        artifacts = {
+            "report.json": _pretty(safe) + "\n",
+            "report.html": build_html(safe),
+            "structured_log.jsonl": "".join(
+                _pretty(item) + "\n" for item in safe.get("logs", [])
+            ),
+            "console.log": build_console(safe),
+        }
+        for filename, content in artifacts.items():
+            atomic_write_text(run_dir / filename, content)
+            written.append(filename)
+        return written
+    except BaseException:
+        # 目录是先 mkdir 的；写产物失败必须回滚，避免留下空目录/半截文件。
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise

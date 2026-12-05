@@ -12,6 +12,7 @@ import builtins
 import importlib.util
 import json
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -48,6 +49,39 @@ class DepCall:
             "kwargs": self.kwargs,
             "ts": self.ts,
         }
+
+
+def _call_factory_with_timeout(factory, spec, name, config):
+    """factory 软超时：守护线程 + join，超时抛明确异常，不让单进程永久挂死。
+
+    factory 来自 allowlist 模块但仍是可执行用户代码；target.timeout 不覆盖
+    这一段，因此单独用 framework_config.json 的 factory_timeout（默认 5s）
+    看门狗。守护线程无法强杀，超时后只放弃等待并记录明确异常。
+    """
+    timeout = config.get("factory_timeout", 5)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        timeout = 5
+    box = {}
+
+    def runner():
+        try:
+            box["value"] = factory(dict(spec.get("args") or {}))
+        except BaseException as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(
+        target=runner, name=f"blackbox-factory-{name}", daemon=True
+    )
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError(
+            f"deps.{name}.factory 调用超过 {timeout} 秒，已放弃等待（守护线程无法强杀）；"
+            "可用 framework_config.json 的 factory_timeout 调整软超时。"
+        )
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
 
 
 class DepRegistry:
@@ -134,16 +168,17 @@ class DepRegistry:
         sys.modules[module_name] = module
         try:
             module_spec.loader.exec_module(module)
-        except Exception:
+            factory = getattr(module, factory_name, None)
+            if not callable(factory):
+                raise AttributeError(f"factory 模块 {path} 中没有可调用函数 {factory_name}")
+            result = _call_factory_with_timeout(factory, spec, name, self.config)
+            if isinstance(result, tuple) and len(result) == 2:
+                return result[0], result[1]
+            return result, None
+        finally:
+            # S-Run-7：成功路径也要无条件清理，避免同一进程多次构造 registry
+            # 时 _blackbox_factory_N 持续累积、闭包与资源无法回收。
             sys.modules.pop(module_name, None)
-            raise
-        factory = getattr(module, factory_name, None)
-        if not callable(factory):
-            raise AttributeError(f"factory 模块 {path} 中没有可调用函数 {factory_name}")
-        result = factory(dict(spec.get("args") or {}))
-        if isinstance(result, tuple) and len(result) == 2:
-            return result[0], result[1]
-        return result, None
 
     def _make(self, name, spec):
         kind = spec.get("kind", "return")

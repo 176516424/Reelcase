@@ -15,12 +15,17 @@ import functools
 import importlib.util
 import inspect
 import os
+import signal
 import subprocess
 import sys
 import threading
 import types
 from contextlib import contextmanager
 from pathlib import Path
+
+
+# 子进程输出采集上限：超限只保留前缀并记 warning，不让内存/pipe 被大输出撑爆。
+_MAX_SUBPROCESS_OUTPUT = 4 * 1024 * 1024
 
 
 def resolve_path(path, root):
@@ -36,6 +41,7 @@ def base_result():
         "stderr": "",
         "return_code": None,
         "timed_out": False,
+        "stdout_detached": False,
         "warnings": [],
     }
 
@@ -155,10 +161,13 @@ def _inject_top_level(tree, namespace, path, result, allowed_names=None):
             ast.fix_missing_locations(snippet)
             try:
                 exec(compile(snippet, str(path), "exec"), namespace)
-            except Exception as exc:
+            except BaseException as exc:
                 warning = f"顶层 import 失败: {label} -> {type(exc).__name__}: {exc}"
                 result["warnings"].append(warning)
                 imports.append({"statement": label, "status": "failed", "warning": warning})
+                # SystemExit/KeyboardInterrupt 属于 BaseException，不能穿透进程。
+                if not isinstance(exc, Exception):
+                    result["exception"] = exc_info(exc)
             else:
                 imports.append({"statement": label, "status": "ok", "warning": ""})
     for statement in dynamic:
@@ -173,10 +182,12 @@ def _inject_top_level(tree, namespace, path, result, allowed_names=None):
         ast.fix_missing_locations(snippet)
         try:
             exec(compile(snippet, str(path), "exec"), namespace)
-        except Exception as exc:
+        except BaseException as exc:
             warning = f"顶层赋值失败: {label} -> {type(exc).__name__}: {exc}"
             result["warnings"].append(warning)
             assignments.append({"statement": label, "status": "failed", "warning": warning})
+            if not isinstance(exc, Exception):
+                result["exception"] = exc_info(exc)
         else:
             assignments.append({"statement": label, "status": "ok", "warning": ""})
     return {"constants": constants, "imports": imports, "assignments": assignments}
@@ -225,7 +236,13 @@ def _invoke(fn, scenario, result, dep_objects=None):
 
 
 def _target_timeout(scenario, config):
-    """场景 target.timeout 优先，否则用 framework_config.json 的 default_timeout。"""
+    """场景 target.timeout 优先，否则用 framework_config.json 的 default_timeout。
+
+    语义边界：只覆盖“目标函数调用”这一段（含进程内守护线程 / 子进程进程组）。
+    不覆盖 factory 展开、顶层 import/赋值 exec、AST 解析与模块加载——这些来自
+    allowlist 但仍是可执行代码，由各自的软超时/看门狗负责；若确实卡死，需由
+    caller 进程级超时兜底。result.warnings 会提示这一边界。
+    """
     timeout = (scenario.get("target") or {}).get("timeout")
     if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
         return timeout
@@ -242,6 +259,11 @@ def _invoke_with_timeout(fn, scenario, result, dep_objects, timeout):
     并发写入的 result：工作线程只写自己的私有字典，未超时才拷回报告；超时
     则直接标记，避免竞态读到半成品数据。
     """
+    # S-Run-5 的诚实边界：target.timeout 只覆盖目标调用这一段。
+    result["warnings"].append(
+        "target.timeout 只覆盖目标函数调用，不覆盖 factory 展开与顶层 import/赋值 exec；"
+        "factory 由 framework_config.json 的 factory_timeout 软超时兜底。"
+    )
     thread_result = {}
     thread = threading.Thread(
         target=_invoke, args=(fn, scenario, thread_result, dep_objects), daemon=True
@@ -447,7 +469,19 @@ def _run_ast_function(scenario, deps, config, root):
                 module = ast.Module(body=[node], type_ignores=[])
                 ast.fix_missing_locations(module)
                 code = compile(module, str(path), "exec")
-                exec(code, namespace)  # 执行的是目标源码 AST，不是场景字段
+                try:
+                    exec(code, namespace)  # 执行的是目标源码 AST，不是场景字段
+                except BaseException as exc:
+                    if isinstance(exc, Exception):
+                        raise
+                    # 默认参数/装饰器等在 exec 期求值时可能抛 SystemExit/
+                    # KeyboardInterrupt；它们不属于 Exception，穿透会直接终止
+                    # bridge 进程（且 SystemExit(None) 退出码为 0，假绿）。
+                    result["exception"] = exc_info(exc)
+                    result["warnings"].append(
+                        f"目标顶层 exec 抛出 {type(exc).__name__}，已转为结构化错误（进程不退出）"
+                    )
+                    return result
             finally:
                 if saved_module is None:
                     sys.modules.pop(module_key, None)
@@ -481,6 +515,7 @@ def _run_import_call(scenario, deps, config, root):
     if inserted:
         sys.path.insert(0, parent)
     substitutes = deps.substitutes()
+    result = base_result()
     saved_modules = {}
     # exec 前必须把目标模块注册进 sys.modules：dataclass / typing 在
     # exec_module 期间会按 cls.__module__ 回查 sys.modules 解析字符串注解，
@@ -497,13 +532,20 @@ def _run_import_call(scenario, deps, config, root):
                 try:
                     _preinstall_substitutes(module, substitutes, saved_modules)
                     spec.loader.exec_module(module)
+                except BaseException as exc:
+                    if isinstance(exc, Exception):
+                        raise
+                    result["exception"] = exc_info(exc)
+                    result["warnings"].append(
+                        f"目标模块顶层 exec 抛出 {type(exc).__name__}，已转为结构化错误（进程不退出）"
+                    )
+                    return result
                 finally:
                     _restore_modules(saved_modules)
                 # exec 之后重申简单替身：模块顶层若重新绑定同名全局，调用期仍用替身。
                 for name, substitute in substitutes.items():
                     if isinstance(name, str) and "." not in name:
                         setattr(module, name, substitute)
-                result = base_result()
                 return _invoke_with_timeout(
                     getattr(module, target["symbol"]),
                     scenario,
@@ -518,6 +560,53 @@ def _run_import_call(scenario, deps, config, root):
             sys.path.remove(parent)
 
 
+def _spawn_new_group_kwargs():
+    """让子进程自成进程组：POSIX start_new_session，Windows 新进程组 + 无窗口。
+
+    Windows 上不能用 subprocess.run(timeout=)：它超时后 kill 直接子进程，再
+    无超时地二次 communicate()，会被仍持有管道写端的孙进程永久拖住。
+    """
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
+def _terminate_process_group(proc):
+    """超时后按进程组整体终止，杜绝孙进程残留与管道无超时等待。"""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+        except Exception:
+            pass  # taskkill 不可用/进程已退出时回退到直接 kill
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _cap_output(text, result, channel):
+    """大输出保护：超过上限则截断并记录 warning，不让内存被撑爆。"""
+    if not text:
+        return ""
+    if len(text) <= _MAX_SUBPROCESS_OUTPUT:
+        return text
+    result["warnings"].append(
+        f"子进程 {channel} 输出超过 {_MAX_SUBPROCESS_OUTPUT} 字符，已截断（保留前缀）。"
+    )
+    return text[:_MAX_SUBPROCESS_OUTPUT]
+
+
 def _run_subprocess(scenario, config, root):
     target = scenario["target"]
     path = resolve_path(target["path"], root)
@@ -530,28 +619,47 @@ def _run_subprocess(scenario, config, root):
     timeout = _target_timeout(scenario, config)
 
     result = base_result()
+    proc = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             command,
-            input=scenario.get("stdin") or "",
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
             env=env,
             cwd=cwd,
+            **_spawn_new_group_kwargs(),
         )
-    except subprocess.TimeoutExpired as exc:
-        result["exception"] = exc_info(exc)
-        result["timed_out"] = True
-        result["stdout"] = exc.stdout or ""
-        result["stderr"] = exc.stderr or ""
+        try:
+            stdout, stderr = proc.communicate(
+                input=scenario.get("stdin") or "", timeout=timeout
+            )
+        except subprocess.TimeoutExpired as exc:
+            # communicate 已并发收完可用输出；超时后绝不无超时地二次 communicate。
+            result["exception"] = exc_info(exc)
+            result["timed_out"] = True
+            result["warnings"].append(
+                f"子进程超过 {timeout} 秒，已按进程组整体终止；"
+                "孙进程持有的输出管道已丢弃，不再无超时等待。"
+            )
+            _terminate_process_group(proc)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            result["stdout"] = _cap_output(exc.stdout or "", result, "stdout")
+            result["stderr"] = _cap_output(exc.stderr or "", result, "stderr")
+            return result
+        result["stdout"] = _cap_output(stdout, result, "stdout")
+        result["stderr"] = _cap_output(stderr, result, "stderr")
+        result["return_code"] = proc.returncode
         return result
-    result["stdout"] = proc.stdout or ""
-    result["stderr"] = proc.stderr or ""
-    result["return_code"] = proc.returncode
-    return result
+    finally:
+        if proc is not None and proc.poll() is None:
+            _terminate_process_group(proc)
 
 
 def run(scenario, deps, config, root):

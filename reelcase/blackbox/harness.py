@@ -102,6 +102,7 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None,
         "is_subprocess": is_subprocess,
         "in_process_net_guard": in_process_guard,
         "network_isolated": in_process_guard,
+        "env_isolated": not is_subprocess,
         "subprocess_not_isolated": is_subprocess,
         "note": (
             "子进程后端：本进程 net_guard / pyfakefs 无法约束子进程，脚本内的 bash/gcloud 可真实出网。"
@@ -168,11 +169,39 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None,
                     level="WARNING",
                     logger="net-guard",
                 )
-        except Exception as exc:  # 框架级错误也要落报告
+        except BaseException as exc:  # 框架级错误也要落报告，SystemExit 不得穿透进程
             result = executors.base_result()
             result["exception"] = executors.exc_info(exc)
             result["exception"]["framework_error"] = True
             warnings.append(f"框架执行失败: {type(exc).__name__}: {exc}")
+
+    # 执行后端产生的 warning（timeout 边界、进程组终止、大输出截断等）必须
+    # 出现在报告里，不能只留在内部 result 中。
+    for warning in result.get("warnings") or []:
+        if warning not in warnings:
+            warnings.append(warning)
+
+    # S-Run-1/2：超时后如实降级隔离状态。守护线程无法强杀，net_guard/env/stub
+    # 上下文随调用返回而退出，后台线程可能已脱离隔离继续执行；报告不得报绿。
+    isolation_degraded = bool(result.get("timed_out"))
+    if isolation_degraded:
+        isolation["network_isolated"] = False
+        isolation["env_isolated"] = False
+        isolation["degraded"] = True
+        isolation["note"] += (
+            "；超时后隔离上下文已解除，后台线程的真实外连/写盘不受隔离承诺保护"
+        )
+        warnings.append(
+            "超时后隔离已解除：后台线程可能在无 net_guard/env/stub 保护下继续运行。"
+        )
+        if backend in ("ast_function", "import_call"):
+            # stdout 仍可能被守护线程写入 capture 流；core 提供 detach_forever()
+            # 供 bridge 路在超时后调用，避免后台 print 污染 JSON 响应协议。
+            result["stdout_detached"] = True
+            warnings.append(
+                "超时后 stdout 可能仍被后台线程写入；建议 bridge 路调用 "
+                "LogCapture.detach_forever() 或改用独立响应通道。"
+            )
 
     sub_stdout = result.get("stdout") or ""
     sub_stderr = result.get("stderr") or ""
@@ -213,11 +242,15 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None,
     checks.append(
         {
             "name": "isolation",
-            "passed": not isolation_failed,
+            "passed": not isolation_failed and not isolation_degraded,
             "detail": (
                 "子进程显式声明禁止出网但父进程无法隔离，默认 FAIL"
                 if isolation_failed
-                else isolation["note"]
+                else (
+                    "超时后隔离上下文已解除，按 FAIL 处理（不再报隔离成功）"
+                    if isolation_degraded
+                    else isolation["note"]
+                )
             ),
         }
     )
@@ -226,6 +259,7 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None,
         all(check["passed"] for check in checks)
         and not framework_error
         and not isolation_failed
+        and not isolation_degraded
     )
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -267,6 +301,7 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None,
         "exception": result.get("exception"),
         "return_code": result.get("return_code"),
         "timed_out": bool(result.get("timed_out", False)),
+        "stdout_detached": bool(result.get("stdout_detached", False)),
         "checks": checks,
         "passed": passed,
         "warnings": warnings,

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from . import paths
+from .atomic_io import atomic_write_text
 
 import argparse
 import hashlib
@@ -199,8 +200,8 @@ def load_refs(path=None):
 
 def save_refs(data, path=None):
     target = Path(path) if path else REFS_FILE
-    target.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    atomic_write_text(
+        target, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     )
 
 
