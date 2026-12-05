@@ -616,6 +616,17 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
     input_order = [p["name"] for p in params]
     has_self = any(p.get("name") in ("self", "cls") for p in fn.get("params", []))
 
+    # v0.16.0：自定义类型参数（如 release: ReleaseSpec）用现成的 stub factory
+    # 注入真实对象，避免字符串字面量触发 AttributeError。匹配到就改为 $dep 引用。
+    _root_for_factories = blackbox_paths.ROOT.resolve()
+    _factories = _scan_stub_factories(_root_for_factories)
+    matched_factories: dict[str, dict] = {}
+    for p in params:
+        fac = _match_param_factory(p.get("annotation") or "", p["name"], _factories)
+        if fac is not None:
+            matched_factories[p["name"]] = fac
+            inputs[p["name"]] = {"$dep": p["name"]}
+
     entry = {
         "name": req.get("name") or f"auto_{symbol}",
         "path": src.as_posix(),
@@ -759,20 +770,45 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
         manifest_guard.check()
         _atomic_write_text(manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
-    warning = None
+    # v0.16.0：把匹配到的自定义类型 factory 接进 deps（与 self deps 合并）。
+    # 每个 factory 的全局引用名 = deps 键名 = 参数名，inputs 侧已填 {"$dep": 参数名}。
+    if matched_factories:
+        deps = entry.setdefault("deps", {})
+        for param_name, fac in matched_factories.items():
+            deps[param_name] = {
+                "kind": "factory",
+                "module": fac["module"],
+                "factory": fac["factory"],
+                "args": {},
+            }
+        manifest_guard.check()
+        _atomic_write_text(manifest, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+    warning_parts = []
     if has_self:
-        warning = (
+        warning_parts.append(
             f"该方法是实例方法：已自动生成 self 替身骨架（{stub_record['module']}，"
             "默认 Happy-Path：属性链自动嵌套、调用返回 status=200 响应对象）。"
             "如需真实语义请按替身内 TODO 调整后重放。"
         )
+    if matched_factories:
+        desc = "、".join(
+            f"{name}→{fac['factory']}（{fac['module']}）"
+            for name, fac in matched_factories.items()
+        )
+        warning_parts.append(
+            f"已识别自定义类型参数并复用现成 factory：{desc}；"
+            f"inputs 已改为 $dep 引用，首跑即可拿到真实对象。"
+        )
+    warning = " ".join(warning_parts) if warning_parts else None
     return {
         "name": entry["name"],
         "manifest": str(manifest),
         "entry": entry,
         "ref": ref_record,
         "auto_included_refs": auto_included_refs,
-        "self_stub": stub_record,
+        "self_stub": stub_record if has_self else None,
+        "matched_factories": matched_factories,
         "duplicate": False,
         "policy": policy,
         "replaced": replaced,
@@ -787,6 +823,88 @@ def _file_sha256(path) -> str:
         for chunk in iter(lambda: handle.read(65536), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# v0.16.0：生成 Case 时识别「自定义类型参数」，自动引用现成的 stub factory。
+# 背景：sample_value() 对 ReleaseSpec 这类自定义类型只能返回 "fixture-value"
+# 字符串，目标函数一访问 release.desired_digest 就 AttributeError。工作区里
+# 往往已有 make_release 等 factory，只是草稿没接上。这里在生成阶段扫描
+# blackbox_stubs/*.py 的顶层 factory，按参数注解/名字匹配，生成 deps.<param>
+# + inputs.<param>={"$dep":"<param>"}  declaration，让草稿首跑即可用。
+# ---------------------------------------------------------------------------
+
+# 注解里出现这些内置词时属于标量/容器，直接用 sample_value 填字面量即可，
+# 不必找 factory（避免 int/bool/dict 误匹配到名字相近的 factory）。
+_SAMPLE_BUILTIN_HINTS = (
+    "bool", "int", "float", "str", "bytes", "list", "tuple", "set",
+    "dict", "mapping", "sequence", "iterable", "any", "object", "none",
+)
+
+
+def _scan_stub_factories(root: Path) -> list[dict]:
+    """扫描 root/blackbox_stubs/*.py 顶层 `def make_xxx(args)` 工厂。
+
+    返回 [{module, factory, stem, tokens}]；tokens 是工厂名去掉 make_ 前缀后
+    的小写词元，用于和参数注解匹配（make_release -> ['release']）。
+    只读、失败即跳过，绝不让扫描异常破坏 Case 生成主流程。
+    """
+    stub_dir = Path(root) / "blackbox_stubs"
+    if not stub_dir.is_dir():
+        return []
+    found = []
+    for path in sorted(stub_dir.glob("*.py")):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        names = []
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not node.name.startswith("make_") or node.name == "make_self":
+                continue
+            names.append(node.name)
+        if not names:
+            continue
+        for factory in names:
+            stem = factory[len("make_"):]
+            tokens = [t for t in re.split(r"[_\W]+", stem.lower()) if t]
+            found.append({
+                "module": f"blackbox_stubs/{path.name}",
+                "factory": factory,
+                "stem": stem,
+                "tokens": tokens,
+            })
+    return found
+
+
+def _match_param_factory(annotation: str, param_name: str, factories: list[dict]) -> dict | None:
+    """按参数注解/名字匹配 stub factory；匹配不到返回 None。
+
+    匹配规则（保守，宁缺勿滥）：
+      1. 注解含内置标量词 -> 不匹配（字面量足够）；
+      2. 注解去修饰后的类型词（ReleaseSpec -> releasespec / release）与工厂
+         token 互相包含/前缀匹配 -> 命中；
+      3. 注解为空时用参数名与工厂 token 精确匹配（release -> make_release）。
+    """
+    ann = (annotation or "").strip()
+    ann_lower = ann.lower()
+    if any(hint in ann_lower for hint in _SAMPLE_BUILTIN_HINTS):
+        return None
+    # 取注解里的类型词：ReleaseSpec / Optional[ReleaseSpec] / list[Foo] 等
+    type_words = [w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", ann) if w]
+    # 去掉常见修饰词，保留实体类型词
+    type_words = [w for w in type_words if w not in ("optional", "union", "annotated", "typing", "list", "dict", "set", "tuple")]
+    name_lower = (param_name or "").lower()
+    for fac in factories:
+        for token in fac["tokens"]:
+            for word in type_words + [name_lower]:
+                if not word:
+                    continue
+                if word == token or word.startswith(token) or token.startswith(word):
+                    return fac
+    return None
 
 
 SELF_STUB_TEMPLATE = '''"""Reelcase 自动生成的 self 替身骨架（v0.9.0 声明式 factory 替身）。

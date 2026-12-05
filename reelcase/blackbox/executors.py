@@ -47,11 +47,38 @@ def base_result():
 
 
 def exc_info(exc):
-    return {
+    info = {
         "type": type(exc).__name__,
         "message": str(exc),
         "framework_error": False,
     }
+    # v0.16.0：附带调用栈（文件/行号/函数/源码行），让报告能显示"哪行、什么
+    # 内容报错"。AST 后端 compile 用真实源码路径，行号直接对应源文件。
+    # 异常路径才导入 traceback，且只读源码失败时静默留空，不影响主流程。
+    try:
+        import traceback as _tb
+        frames = []
+        for frame in _tb.extract_tb(exc.__traceback__)[-8:]:
+            line = (frame.line or "").strip()
+            if not line and frame.filename and not frame.filename.startswith("<"):
+                try:
+                    with open(frame.filename, encoding="utf-8", errors="replace") as fh:
+                        for i, text in enumerate(fh, 1):
+                            if i == frame.lineno:
+                                line = text.strip()
+                                break
+                except OSError:
+                    pass
+            frames.append({
+                "file": frame.filename,
+                "line": frame.lineno,
+                "function": frame.name,
+                "source": line,
+            })
+        info["traceback"] = frames
+    except Exception:  # noqa: BLE001 - 追踪信息是增强项，失败不影响报告
+        info["traceback"] = []
+    return info
 
 
 # 顶层依赖注入清单：最近一次 ast_function 运行的追溯信息，供报告生成器读取。

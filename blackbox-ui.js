@@ -389,6 +389,26 @@ function injectReportBanner(html, banner) {
   return html.slice(0, match.index + match[0].length) + banner + html.slice(match.index + match[0].length);
 }
 
+// v0.16.0：把 AI 分诊结果渲染成报告横幅（放在 Reelcase 运行横幅之后）。
+function buildAiAnalysisBanner(result) {
+  if (!result) return '';
+  const summary = escapeHtml(result.summary || '');
+  const items = (result.per_case || []).map((c) => {
+    const cat = escapeHtml(c.category || 'other');
+    const cause = escapeHtml(c.cause || '');
+    const action = escapeHtml(c.suggested_action || '');
+    return `<li style="margin:4px 0;"><b>[${cat}]</b> ${escapeHtml(c.name || '')}`
+      + (cause ? ` · ${cause}` : '')
+      + (action ? `<div style="color:#555;">建议：${action}</div>` : '')
+      + '</li>';
+  }).join('');
+  return `<div style="padding:8px 14px;background:#f3f0ff;border-bottom:1px solid #ccc;`
+    + `font-family:sans-serif;font-size:0.9rem;">`
+    + `<b>AI 分析</b> · ${summary}`
+    + (items ? `<ul style="margin:6px 0 2px;padding-left:20px;">${items}</ul>` : '')
+    + '</div>';
+}
+
 // ------------------------------------------------------------------- activation
 let vscode;
 
@@ -511,6 +531,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   const lastFailures = [];           // 最近一次回放的失败明细（name/path/symbol/status/detail），供 AI 分诊（v0.11.0）
   let lastSummary;
   let currentReportPanel;            // S-UI-8：报告 Webview 单例，复用 + relocate 时 dispose
+  const aiAnalysisCache = new Map(); // v0.16.0：runDir -> AI 分析结果（避免重复调用消耗 token）
   const codeLensEmitter = new vscode.EventEmitter();
 
   /** entry -> 绝对路径 + symbol 行号；供跳转/CodeLens 共用。 */
@@ -567,6 +588,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       currentReportPanel.dispose();
       currentReportPanel = undefined;
     }
+    aiAnalysisCache.clear(); // v0.16.0：AI 分析缓存按项目隔离
     rebuildWatchers();
     output.appendLine(`Active workbench root: ${root}`);
     applyPrecheck();
@@ -1027,6 +1049,44 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     const runEntries = runEntriesByDir.get(runDir);
     if (runEntries && runEntries.length) {
       html = injectReportBanner(html, buildReportBanner(runEntries));
+    }
+    // v0.16.0：打开报告时按需 AI 分析（失败 Case 才分析），结果按 runDir 缓存。
+    // 分析失败/无 AI 配置时静默跳过，绝不阻塞报告展示。
+    try {
+      const reportJsonPath = path.join(target, 'report.json');
+      let failures = [];
+      if (fs.existsSync(reportJsonPath)) {
+        const rep = JSON.parse(fs.readFileSync(reportJsonPath, 'utf8'));
+        const failedChecks = ((rep.checks || []).filter((c) => c && !c.passed)
+          .map((c) => c.detail).filter(Boolean)).join('；');
+        const exc = rep.exception || {};
+        const detail = [
+          failedChecks,
+          exc.type ? `${exc.type}: ${exc.message || ''}` : '',
+          ((exc.traceback || []).slice(-1)[0] || {}).source || '',
+        ].filter(Boolean).join(' | ');
+        if (detail) {
+          failures = [{
+            name: (rep.scenario && rep.scenario.name) || runDir,
+            path: (rep.scenario && rep.scenario.target && rep.scenario.target.path) || '',
+            symbol: rep.scenario && rep.scenario.target && rep.scenario.target.symbol,
+            detail: detail.slice(0, 1200),
+          }];
+        }
+      }
+      if (failures.length && !aiAnalysisCache.has(runDir)) {
+        output.appendLine(`Report AI 分析（${failures.length} 条失败）…`);
+        const ai = await bbCall('blackbox_triage_failures', {
+          manifest: manifestPath, failures,
+        });
+        aiAnalysisCache.set(runDir, ai);
+        output.appendLine(`AI 分析完成：${ai.summary || ''}`);
+      }
+      const cached = aiAnalysisCache.get(runDir);
+      if (cached) html = injectReportBanner(html, buildAiAnalysisBanner(cached));
+    } catch (error) {
+      // AI 分析是增强项：失败只在输出面板记一行，不影响报告本身。
+      output.appendLine(`[WARN] Report AI 分析跳过：${errorText(error)}`);
     }
     // S-UI-8：复用同一个报告面板（reveal + 换 html），不再每次新建标签页。
     if (!currentReportPanel) {

@@ -197,6 +197,26 @@ def build_html(report):
         )
         if exception.get("framework_error"):
             exc_html += '<div class="warn">该项为框架级错误，非目标函数行为。</div>'
+        # v0.16.0：异常位置明细——哪一行、什么内容报错（调用栈逐帧）。
+        tb_frames = exception.get("traceback") or []
+        if tb_frames:
+            exc_html += "<h3>异常位置（报错行 · 调用栈）</h3>"
+            tb_rows = []
+            for i, frame in enumerate(tb_frames):
+                location = (
+                    f'{_esc(frame.get("file") or "?")}:{_esc(frame.get("line") or "?")}'
+                    f' · {_esc(frame.get("function") or "?")}()'
+                )
+                source = frame.get("source") or ""
+                marker = " >>> " if i == len(tb_frames) - 1 else "     "
+                tb_rows.append(
+                    (marker, location, f'<code>{_esc(source)}</code>' if source else "-")
+                )
+            exc_html += _table(["", "位置（文件:行号 · 函数）", "源码内容"], tb_rows)
+            exc_html += (
+                '<div class="hint">最后一帧（<code>&gt;&gt;&gt;</code>）即抛出异常的位置；'
+                '行号对应源文件真实行号，可直接跳转查看。</div>'
+            )
     else:
         exc_html = _placeholder("异常")
     sections.append(
@@ -273,6 +293,7 @@ def build_html(report):
         "font-size:0.85rem;word-break:break-all}"
         ".exc{background:#fff;border:1px solid #ccc;padding:10px;margin:8px 0}"
         ".exc code{background:#f5f5f5;padding:1px 4px}"
+        ".hint{color:#666;font-size:0.85rem;margin:6px 0 12px}"
     )
     return (
         "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"

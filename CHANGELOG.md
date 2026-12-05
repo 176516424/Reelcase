@@ -8,6 +8,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
+## [0.16.0] - 2026-12-05
+
+### Fixed
+- [生成器] 自定义类型参数（如 `release: ReleaseSpec`）不再被填成 `"fixture-value"` 字符串：生成 Case 时扫描 `blackbox_stubs/*.py` 的 `make_*` factory，按注解/参数名匹配后自动写 `deps.<param>` 声明并把 `inputs.<param>` 改为 `{"$dep":"<param>"}` 引用，草稿首跑即可拿到真实对象（修复 `AttributeError: 'str' object has no attribute ...`）。 / Case generation now recognizes custom-typed params by matching existing stub factories and wires them via `$dep` instead of literal strings.
+
+### Added
+- [报告] 异常明细新增"异常位置（报错行 · 调用栈）"表：逐帧显示 `文件:行号 · 函数` 与源码内容，最后一帧标记 `>>>` 即抛错位置；行号对应源文件真实行号，可直接跳转。 / Report now shows an exception location table with per-frame file:line, function and source line.
+- [报告] 打开报告时按需 AI 分析失败 Case：复用现有 `blackbox_triage_failures`，把根因分类与可执行建议注入报告横幅；结果按 runDir 缓存避免重复消耗 token，AI 不可用/分析失败时静默降级不影响报告展示。 / On-demand AI analysis of failed cases when opening a report, cached per run, with graceful degradation.
+
 ## [0.15.0] - 2026-12-05
 
 ### Added
