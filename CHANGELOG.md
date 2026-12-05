@@ -3,6 +3,11 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.7.2] - 2026-12-05
+
+### Fixed
+- Bridge progress logs (and any final JSON containing Chinese) rendered as mojibake on Chinese-locale Windows: the bridge child process inherited no UTF-8 settings, so Python wrote stdout/stderr in the ANSI code page (cp936) while Node decoded as UTF-8 — every CJK character in engine progress lines (`① 静态分析：…`) became a replacement glyph while ASCII digits survived. The spawn env now pins `PYTHONUTF8=1` + `PYTHONIOENCODING=utf-8` (same class of fix as the CI cp1252 issue).
+
 ## [0.7.1] - 2026-12-05
 
 ### Fixed

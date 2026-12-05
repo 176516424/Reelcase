@@ -53,7 +53,15 @@ function callBridge(req, onProgress, interpreter) {
     const py = interpreter || pythonPath();
     const child = spawn(py, [BRIDGE], {
       cwd: EXT_ROOT,
-      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+      // 强制 UTF-8 管道编码：Windows 中文系统 ACP=936，Python 默认用 GBK 写
+      // stdout/stderr，Node 按 UTF-8 解码会把引擎进度日志（含中文）变乱码、
+      // 含中文的最终 JSON 也可能解析失败（与 CI 修复同一类问题，v0.7.2）。
+      env: {
+        ...process.env,
+        PYTHONDONTWRITEBYTECODE: '1',
+        PYTHONUTF8: '1',
+        PYTHONIOENCODING: 'utf-8',
+      },
     });
     let stdout = '';
     let stderr = '';
