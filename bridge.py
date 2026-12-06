@@ -14,6 +14,7 @@ import ast
 import builtins
 import contextlib
 import hashlib
+import io
 import json
 import os
 import time
@@ -522,30 +523,58 @@ def emit_progress(op, phase, index=None, total=None, message=""):
     }
     try:
         os.write(2, (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-    except OSError:
+    except (OSError, UnicodeError):
         pass
 
 
-class _ProgressWriter:
-    """边捕获 stdout 边把 [PASS]/[FAIL] 行转成进度事件。"""
+# 顶层 Case 行以 [PASS]/[FAIL] 开头；workbench._print_result 的 check 行有
+# 4 空格缩进，绝不能被误计为 Case（P1-2）。name 用捕获组提取并去掉尾随冒号。
+_PROGRESS_LINE_RE = re.compile(r"^\[(PASS|FAIL)\]\s+(\S+)")
+
+
+class _ProgressWriter(io.TextIOBase):
+    """边捕获 stdout 边把顶层 [PASS]/[FAIL] 行转成进度事件。
+
+    继承 TextIOBase 以充当完整 sys.stdout 替身（P2-2）：isatty/writelines/
+    encoding/fileno 具备与 StringIO 一致的行为，write 返回写入字符数。
+    """
 
     def __init__(self, sink, op, total):
+        super().__init__()
         self.sink = sink
         self.op = op
         self.total = total
         self.count = 0
         self.buffer = ""
 
+    @property
+    def encoding(self):
+        return getattr(self.sink, "encoding", None) or "utf-8"
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        return self.sink.fileno()
+
+    def writable(self):
+        return True
+
     def write(self, text):
-        self.sink.write(text)
+        written = self.sink.write(text)
         self.buffer += text
         while "\n" in self.buffer:
             line, self.buffer = self.buffer.split("\n", 1)
-            stripped = line.strip()
-            if stripped.startswith("[PASS] ") or stripped.startswith("[FAIL] "):
+            match = _PROGRESS_LINE_RE.match(line)
+            if match:
                 self.count += 1
-                name = stripped.split(" ", 2)[1] if len(stripped.split(" ", 2)) > 2 else ""
+                name = match.group(2).rstrip(":")
                 emit_progress(self.op, "executing", self.count, self.total, name)
+        return written
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
 
     def flush(self):
         try:
@@ -559,11 +588,14 @@ def _capture(fn, *args, **kwargs):
     import contextlib
     import io
 
+    # 结构化进度总额由调用方（cmd_blackbox_run_workbench）从 manifest 推断；
+    # 无法推断时用 None，Node 侧 total != null 判据不会显示分母（P1-1）。
+    progress_total = kwargs.pop("_progress_total", None)
     out, err = io.StringIO(), io.StringIO()
     code = 0
     with contextlib.redirect_stderr(err):
         # 仅在结构化进度开启时包装 stdout，避免影响旧行为的精确输出
-        stdout_writer = _ProgressWriter(out, "blackbox.runAll", 0) \
+        stdout_writer = _ProgressWriter(out, "blackbox.runAll", progress_total) \
             if os.environ.get("REELCASE_STRUCTURED_PROGRESS", "") == "1" else out
         with contextlib.redirect_stdout(stdout_writer):
             try:
@@ -2134,10 +2166,24 @@ def cmd_blackbox_generate_workbench(req: dict) -> dict:
 
 def cmd_blackbox_run_workbench(req: dict) -> dict:
     _, _, workbench = _bb_context(req)
+    # P1-1：进度分母取自清单 entries 数，而不是硬编码 0。读不到清单时保持
+    # None，Node 侧不会显示分母。注意不改变交给 cmd_run 的原始 manifest 实参。
+    manifest_arg = req.get("manifest") or workbench.DEFAULT_MANIFEST
+    total = None
+    try:
+        manifest_path = Path(manifest_arg)
+        if not manifest_path.is_absolute():
+            manifest_path = blackbox_paths.ROOT / manifest_path
+        entries = json.loads(manifest_path.read_text(encoding="utf-8")).get("entries")
+        if isinstance(entries, list):
+            total = len(entries)
+    except (OSError, ValueError, TypeError, AttributeError):
+        total = None
     return _capture(
         workbench.cmd_run,
         req.get("manifest"),
         bool(req.get("allowOverride")),
+        _progress_total=total,
     )
 
 

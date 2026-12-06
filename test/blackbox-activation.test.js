@@ -237,6 +237,21 @@ function noisyChild() {
   return child;
 }
 const PROGRESS_INTERPRETER = '<progress-bridge-fixture>';
+// fixture 不再写死假想值：total / name 直接读取桥接侧同一份真实清单，
+// 与 cmd_blackbox_run_workbench 的推断口径一致，消除「假绿」（P1-3）。
+const REAL_MANIFEST = path.resolve(EXT_ROOT, 'cross_project', 'workbench.json');
+function realProgressPayload() {
+  const manifest = JSON.parse(fs.readFileSync(REAL_MANIFEST, 'utf8'));
+  const entries = Array.isArray(manifest.entries) ? manifest.entries : [];
+  return {
+    type: 'progress', op: 'blackbox.runAll', phase: 'executing',
+    index: 7,
+    total: entries.length,
+    message: (entries[0] && entries[0].name) || 'case_alpha',
+    ts: 1,
+  };
+}
+const REAL_PROGRESS = realProgressPayload();
 function progressChild() {
   const EventEmitter = require('node:events');
   const child = new EventEmitter();
@@ -245,10 +260,7 @@ function progressChild() {
   child.stdin = { write() {}, end() {}, on() {} };
   setImmediate(() => {
     child.stderr.emit('data', Buffer.from('普通进度文本行\n'));
-    child.stderr.emit('data', Buffer.from(JSON.stringify({
-      type: 'progress', op: 'blackbox.runAll', phase: 'executing',
-      index: 7, total: 34, message: 'gcp_joinurl_basic', ts: 1,
-    }) + '\n'));
+    child.stderr.emit('data', Buffer.from(JSON.stringify(REAL_PROGRESS) + '\n'));
     child.stdout.emit('data', Buffer.from(JSON.stringify({
       ok: true, data: { done: true },
     }) + '\n'));
@@ -868,12 +880,10 @@ test('callBridge 把 NDJSON 进度行解析成第二参数对象', async () => {
   await extension.callBridge({ cmd: 'probe' }, (text, payload) => seen.push({ text, payload }), PROGRESS_INTERPRETER);
   const structured = seen.filter((s) => s.payload);
   assert.equal(structured.length, 1);
-  assert.deepEqual(structured[0].payload, {
-    type: 'progress', op: 'blackbox.runAll', phase: 'executing',
-    index: 7, total: 34, message: 'gcp_joinurl_basic', ts: 1,
-  });
-  assert.match(structured[0].text, /7\/34/);
-  assert.match(structured[0].text, /gcp_joinurl_basic/);
+  assert.deepEqual(structured[0].payload, REAL_PROGRESS);
+  assert.match(structured[0].text,
+    new RegExp(`\\[executing\\] ${REAL_PROGRESS.index}/${REAL_PROGRESS.total} `));
+  assert.ok(structured[0].text.includes(REAL_PROGRESS.message));
 });
 
 test('callBridge 纯文本进度行仍按原样回调（向后兼容）', async () => {

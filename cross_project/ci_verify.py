@@ -50,6 +50,12 @@ def main(argv=None) -> int:
     out = Path(args.out) if args.out else FW / "cross_project" / "ci_summary.json"
     out.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    # 把归因结果交给 workflow 的消费者步骤（P0-1/P1-6）。本地无 GITHUB_OUTPUT 时跳过。
+    github_output = os.environ.get("GITHUB_OUTPUT")
+    if github_output:
+        with open(github_output, "a", encoding="utf-8") as fh:
+            fh.write(f"category={summary['dominant_category']}\n")
+
     print(proc.stdout, end="")
     if proc.stderr:
         print(proc.stderr, end="", file=sys.stderr)

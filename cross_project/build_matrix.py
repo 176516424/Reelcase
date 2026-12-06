@@ -136,22 +136,22 @@ CASES = [
          expect={"return": {"equals": hashlib.sha256(
              b'{"a":1,"b":2}').hexdigest()}, "logs_none": ["Traceback"]}),
 
-    # ---------- 09_框架自身 ----------
+    # ---------- 框架自身（reelcase-vscode 内置核心，夹具指向自身，不再依赖 09 旧副本）----------
     dict(project="09_框架", scene="JSON 序列化·多行文本", name="fw_pretty_text",
-         path="09_通用黑盒回放框架/assertions.py", kind="ast_function", symbol="_pretty_text",
+         path="reelcase-vscode/reelcase/blackbox/assertions.py", kind="ast_function", symbol="_pretty_text",
          inputs={"value": {"b": 1, "a": 2}},
          expect={"return": {"equals": '{\n  "a": 2,\n  "b": 1\n}'}, "logs_none": ["Traceback"]}),
     dict(project="09_框架", scene="正则断言引擎", name="fw_match_pattern_regex",
-         path="09_通用黑盒回放框架/assertions.py", kind="ast_function", symbol="_match_pattern",
+         path="reelcase-vscode/reelcase/blackbox/assertions.py", kind="ast_function", symbol="_match_pattern",
          inputs={"message": "renewal failed at step 3", "pattern": "re:step \\d+"},
          expect={"return": {"equals": True}, "logs_none": ["Traceback"]}),
     dict(project="09_框架", scene="异常继承判定", name="fw_exception_matches",
-         path="09_通用黑盒回放框架/assertions.py", kind="ast_function", symbol="_exception_matches",
+         path="reelcase-vscode/reelcase/blackbox/assertions.py", kind="ast_function", symbol="_exception_matches",
          inputs={"exception": {"type": "ValueError", "framework_error": False},
                  "expected_name": "Exception"},
          expect={"return": {"equals": True}, "logs_none": ["Traceback"]}),
     dict(project="09_框架", scene="不可序列化入参处理", name="fw_json_safe",
-         path="09_通用黑盒回放框架/deps.py", kind="ast_function", symbol="_json_safe",
+         path="reelcase-vscode/reelcase/blackbox/deps.py", kind="ast_function", symbol="_json_safe",
          inputs={"value": [1, 2]},
          expect={"return": {"equals": [1, 2]}, "logs_none": ["Traceback"]}),
 
@@ -199,7 +199,7 @@ CASES = [
 
     # ---------- 新增：异常继承判定（自定义异常子类被 exception_matches 识别）----------
     dict(project="09_框架", scene="异常继承·自定义子类识别", name="fw_exception_matches_custom_subclass",
-         path="09_通用黑盒回放框架/assertions.py", kind="ast_function", symbol="_exception_matches",
+         path="reelcase-vscode/reelcase/blackbox/assertions.py", kind="ast_function", symbol="_exception_matches",
          inputs={"exception": {"type": "RenewalConfigError", "framework_error": False},
                  "expected_name": "Exception"},
          deps={"CUSTOM_EXC": {"kind": "factory",

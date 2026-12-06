@@ -82,6 +82,8 @@ def _diff_block(expected, actual, max_lines=40):
     )
     if len(diff) > max_lines:
         diff = diff[:max_lines] + [f"...（diff 截断，共 {len(diff)} 行）"]
+    # 修复 R1/P2-5：单行可能极长（大字符串 / 大 payload），逐行限制字符数
+    diff = [line[:300] + "…" if len(line) > 300 else line for line in diff]
     return "\n".join(diff)
 
 
@@ -95,28 +97,89 @@ def _match_pattern(message, pattern):
     return pattern in message
 
 
-def _canonical_key(value):
-    """把任意值转成稳定可比键：dict 键序无关，1 与 1.0 视为同一数值。"""
-    if isinstance(value, dict):
-        return tuple(sorted((str(k), _canonical_key(v)) for k, v in value.items()))
-    if isinstance(value, (list, tuple)):
-        return tuple(_canonical_key(v) for v in value)
-    if isinstance(value, bool):
-        return ("bool", value)
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return ("num", float(value))
-    if isinstance(value, str):
-        return ("str", value)
+def _brief(value, limit=300):
+    """失败详情里的值摘要：限制长度，避免大 payload 膨胀日志/泄露过多内容。"""
+    text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "…(已截断)"
+
+
+def _json_normalize(value):
+    """归一化为 JSON 安全、键序无关、可稳定序列化的中间结构。
+
+    - 数值统一为十进制字符串：1 与 1.0 同值、大整数不丢精度、超大整数不溢出
+    - bool / None / str 各带类型标签，避免 True == 1、数值与字符串混淆
+    - NaN / ±inf 用显式 token，保证自等
+    - dict 键序无关；list / tuple 统一为数组
+    """
     if value is None:
-        return ("none",)
-    return ("repr", repr(value))
+        return {"t": "none"}
+    if isinstance(value, bool):
+        return {"t": "bool", "v": value}
+    if isinstance(value, int):
+        return {"t": "num", "v": str(value)}
+    if isinstance(value, float):
+        if value != value:
+            return {"t": "num", "v": "nan"}
+        if value == float("inf"):
+            return {"t": "num", "v": "inf"}
+        if value == float("-inf"):
+            return {"t": "num", "v": "-inf"}
+        if value.is_integer():
+            return {"t": "num", "v": str(int(value))}
+        return {"t": "num", "v": repr(value)}
+    if isinstance(value, str):
+        return {"t": "str", "v": value}
+    if isinstance(value, dict):
+        return {
+            "t": "dict",
+            "v": sorted(
+                ((str(k), _json_normalize(v)) for k, v in value.items()),
+                key=lambda kv: kv[0],
+            ),
+        }
+    if isinstance(value, (list, tuple)):
+        return {"t": "array", "v": [_json_normalize(v) for v in value]}
+    return {"t": "repr", "v": repr(value)}
+
+
+def _canonical_key(value):
+    """稳定全序键：返回 (tag, json_str)，任意类型之间都可比较。
+
+    修复 R1/P0-1：旧实现 dict/list 返回嵌套 tuple、标量返回 ("tag", value)，
+    异构 list 排序时 tuple 与 str 比较抛 TypeError；改用统一的 str 序列化键后
+    异构元素之间永远可比较。修复 R1/P1-1：不再用 float() 归一数值。
+    """
+    return (
+        "key",
+        json.dumps(
+            _json_normalize(value),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ),
+    )
 
 
 def _parse_path(path):
-    """点号路径拆成段；'*' 段保留为通配标记。"""
-    if not isinstance(path, str) or not path:
+    """点号路径拆成段；'*' 段保留为通配标记。空段会被忽略但计数上限，防恶意超长输入。"""
+    if not isinstance(path, str) or not path or len(path) > 4096:
         return None
     return tuple(seg for seg in path.split(".") if seg != "")
+
+
+def _as_paths(value):
+    """规则配置规范化为路径列表：字符串视为单个路径，数字等非法类型直接忽略。
+
+    修复 R1/P2-2：旧实现直接 for p in ignore，传字符串 'ts' 会按字符拆成 't'/'s'，
+    传整数会 TypeError；这里统一规范化。
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return [p for p in value if isinstance(p, str)]
+    return []
 
 
 def _path_matches(segments, target, wildcard):
@@ -160,40 +223,66 @@ def _drop_path(value, segments):
         result = dict(value)
         result[head] = _drop_path(value[head], rest)
         return result
-    # list：数字下标或通配
+    # list：数字下标或通配。修复 R1/P1-2：真正剔除元素（原实现置 None，
+    # 数组长度不变导致「忽略一个元素」后两边仍不相等，提示却写「剔除」）。
     result = list(value)
-    indices = range(len(value)) if head == "*" else [int(head)] if head.isdigit() else []
-    for idx in indices:
-        if 0 <= idx < len(value):
-            result[idx] = _drop_path(value[idx], rest) if rest else None
-            if not rest:
-                result[idx] = None
+    if head == "*":
+        indices = list(range(len(value)))
+    elif head.isdigit() and len(head) <= 9:  # 防超长数字 int() 崩溃（R1/P2-3）
+        indices = [int(head)]
+    else:
+        return value
+    if rest:
+        for idx in indices:
+            if 0 <= idx < len(value):
+                result[idx] = _drop_path(value[idx], rest)
+        return result
+    # 无剩余路径：降序删除，避免索引前移错删
+    for idx in sorted(set(indices), reverse=True):
+        if 0 <= idx < len(result):
+            del result[idx]
     return result
 
 
 def _sort_unordered(value, rules):
-    """对规则命中的 list 路径排序（稳定 canonical JSON 键），返回新对象+说明。"""
+    """对规则命中的 list 路径排序（稳定 canonical JSON 键），返回新对象+说明。
+
+    修复 R1/P1-3：旧实现 walk 把遇到的每个 (list, tuple) 都重建为 list，
+    即使该路径未命中 unordered 规则，导致 exact 模式下 tuple/list 差异被抹平。
+    这里改为「按需重建」——只有子树中存在命中规则的路径时才重建容器，
+    否则原样返回节点对象（保持 tuple/list 类型不变）。
+    """
     notes = []
-    segments_list = [_parse_path(p) for p in (rules or [])]
-    segments_list = [s for s in segments_list if s]
+    segments_list = [s for s in (_parse_path(p) for p in _as_paths(rules)) if s]
+    if not segments_list:
+        return value, notes
+
+    def subtree_hit(node, path):
+        """子树内（含自身）是否存在命中任一规则的路径。"""
+        for p, _ in _walk_paths(node, path):
+            if any(_path_matches(rule, p, "*" in rule) for rule in segments_list):
+                return True
+        return False
 
     def walk(node, path):
+        if not isinstance(node, (dict, list, tuple)):
+            return node
+        if not subtree_hit(node, path):
+            return node  # 无命中：原样返回，保持类型（含 tuple）
         if isinstance(node, dict):
             return {k: walk(v, path + (str(k),)) for k, v in node.items()}
-        if isinstance(node, (list, tuple)):
-            item = [walk(v, path + (str(i),)) for i, v in enumerate(node)]
-            hit = any(
-                _path_matches(rule, path, "*" in rule)
-                for rule in segments_list
-            )
-            if hit:
-                before = [repr(v) for v in item]
+        # list / tuple：子树有命中
+        item = [walk(v, path + (str(i),)) for i, v in enumerate(node)]
+        hit = any(_path_matches(rule, path, "*" in rule) for rule in segments_list)
+        if hit:
+            before = [repr(v) for v in item]
+            try:
                 item.sort(key=_canonical_key)
-                after = [repr(v) for v in item]
-                if before != after:
-                    notes.append(f"字段 {'.'.join(path)} 已按集合语义重排")
-            return item
-        return node
+            except (TypeError, ValueError):
+                return node  # 兜底：无法排序则原样返回，绝不崩溃
+            if before != [repr(v) for v in item]:
+                notes.append(f"字段 {'.'.join(path) or '$'} 已按稳定键重排（保留重复）")
+        return tuple(item) if isinstance(node, tuple) else item
 
     return walk(value, ()), notes
 
@@ -202,21 +291,20 @@ def _apply_compare_rules(actual, expected, spec):
     """应用字段级比对规则；返回 (norm_actual, norm_expected, notes)。"""
     notes = []
     a, e = actual, expected
-    ignore = spec.get("ignore_fields") or []
+    ignore = _as_paths(spec.get("ignore_fields"))
     if ignore:
-        rules = [_parse_path(p) for p in ignore]
-        rules = [r for r in rules if r]
+        rules = [r for r in (_parse_path(p) for p in ignore) if r]
         for parsed in rules:
             wildcard = "*" in parsed
             for path, _ in list(_walk_paths(a)):
                 if _path_matches(parsed, path, wildcard):
                     a = _drop_path(a, path)
-                    notes.append(f"实际剔除字段 {'.'.join(path)}")
+                    notes.append(f"已从实际剔除字段 {'.'.join(path) or '$'}")
             for path, _ in list(_walk_paths(e)):
                 if _path_matches(parsed, path, wildcard):
                     e = _drop_path(e, path)
-                    notes.append(f"期望剔除字段 {'.'.join(path)}")
-    unordered = spec.get("unordered") or []
+                    notes.append(f"已从期望剔除字段 {'.'.join(path) or '$'}")
+    unordered = _as_paths(spec.get("unordered"))
     if unordered:
         a, na = _sort_unordered(a, unordered)
         e, ne = _sort_unordered(e, unordered)
@@ -254,11 +342,12 @@ def _match_return(actual, spec):
         passed = _values_equal(a, e, comparator)
         rule_note = "；".join(notes) if notes else "（规则未触发字段变化）"
         if passed:
-            return True, f"按比对规则通过（{rule_note}）"
+            return True, f"按比对规则通过（{rule_note}）；实际 {_brief(actual)}"
+        # 修复 R1/P2-5：不重复输出原始值 + 归一化值 + diff 三份大 payload；
+        # 只给一份截断后的归一化 diff + 规则说明，成功详情保留实际值摘要。
         detail = (
-            f"期望 equals {expected!r}，实际 {actual!r}"
+            f"归一化后 期望 {_brief(e)}，实际 {_brief(a)}"
             f"\n比对规则：{rule_note}"
-            f"\n归一化后 期望 {e!r}，实际 {a!r}"
             f"\n{_diff_block(e, a)}"
         )
         return False, detail

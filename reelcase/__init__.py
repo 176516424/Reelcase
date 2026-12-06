@@ -6,4 +6,4 @@ analyze → plan → generate → validate → pytest → triage → retry。
 AI 后端通过 `reelcase ai add` 配置，支持任意 OpenAI 兼容 API。
 """
 
-__version__ = "0.21.0"
+__version__ = "0.21.1"

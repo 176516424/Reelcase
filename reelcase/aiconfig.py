@@ -30,6 +30,10 @@ class AIError(RuntimeError):
     """AI 链路统一异常（超时 / HTTP / 连接 / 解析失败都归一到这里）。"""
 
 
+class BudgetExceededError(AIError):
+    """token 预算闸门拒绝：独立子类型，跨档降级遇到它必须立即上抛。"""
+
+
 # 请求总期限兜底常量；实际默认取 profile.timeout（120s）
 CHAT_TOTAL_DEADLINE = 120
 # 服务端"模型不存在/404/invalid model"错误关键字，用于触发回退主 model
@@ -191,6 +195,8 @@ class AIUsage:
     total_tokens: int = 0
     estimated: bool = False
     elapsed_ms: int = 0
+    # 预算闸门拒绝的调用：真实花费仍记账，但用该标记区分"已花"与"被拒"
+    rejected: bool = False
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -294,10 +300,19 @@ class AIConfig:
             if not isinstance(k, str) or not isinstance(v, dict):
                 print(f"警告：配置档 {k!r} 格式非法，已跳过。", file=sys.stderr)
                 continue
+            fields = {f: v[f] for f in AIProfile.__dataclass_fields__ if f in v}
+            # P1-7：预算/超时字段必须为非负整数（bool 是 int 子类，需显式排除），
+            # 坏类型在加载时就归 0 并告警，不让 TypeError 逃逸到第一次 AI 调用。
+            for key in ("max_tokens_per_run", "max_tokens_per_session", "timeout"):
+                if key not in fields:
+                    continue
+                val = fields[key]
+                if (not isinstance(val, int) or isinstance(val, bool) or val < 0):
+                    print(f"警告：配置档 {k!r} 字段 {key}={val!r} 非法"
+                          "（应为非负整数），已归 0。", file=sys.stderr)
+                    fields[key] = 0
             try:
-                profiles[k] = AIProfile(**{
-                    f: v[f] for f in AIProfile.__dataclass_fields__ if f in v
-                })
+                profiles[k] = AIProfile(**fields)
             except TypeError as exc:
                 print(f"警告：配置档 {k!r} 字段非法（{exc}），已跳过。", file=sys.stderr)
         active = data.get("active", "")
@@ -417,46 +432,114 @@ def _is_model_error(exc: BaseException) -> bool:
     return any(hint in msg for hint in _MODEL_ERROR_HINTS)
 
 
+def _rough_tokens(text_value: str) -> int:
+    """粗估 token 数：非 ASCII（中文等）约 1.5 字符/token，ASCII 约 4 字符/token。"""
+    if not text_value:
+        return 0
+    non_ascii = sum(1 for ch in text_value if ord(ch) > 127)
+    ascii_n = len(text_value) - non_ascii
+    # ceil(non_ascii / 1.5) = ceil(2 * non_ascii / 3)
+    return (non_ascii * 2 + 2) // 3 + (ascii_n + 3) // 4
+
+
+def _message_text(message: dict) -> str:
+    """取消息文本；多模态 content(list[dict]) 只取 text 字段，不把 repr 算进 token。"""
+    content = message.get("content", "") if isinstance(message, dict) else ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and "text" in item:
+                parts.append(str(item.get("text") or ""))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    return str(content or "")
+
+
+def _estimate_messages(messages: list[dict]) -> int:
+    """调用前粗估 prompt token，用于会话预算的预判（不参与单次硬闸门）。"""
+    return sum(_rough_tokens(_message_text(m)) for m in (messages or []))
+
+
 def _extract_usage(result: dict, profile: AIProfile, stage: str,
-                   elapsed_ms: int, messages: list[dict], text: str) -> AIUsage:
-    """从 OpenAI 兼容响应提取 usage；缺失时按字符粗估并标记 estimated。"""
+                   elapsed_ms: int, messages: list[dict], text: str,
+                   *, model_used: str | None = None) -> AIUsage:
+    """从 OpenAI 兼容响应提取 usage；缺失/异常/空时回退粗估并标记 estimated。
+
+    任何输入都返回 AIUsage，绝不抛非 AIError：非法 token 字段逐字段回退 0。
+    """
     raw = result.get("usage") if isinstance(result, dict) else None
+    model = model_used or profile.model_for(stage)
+    base = dict(profile=profile.name, model=model, stage=stage,
+                elapsed_ms=elapsed_ms)
     if isinstance(raw, dict):
-        prompt = int(raw.get("prompt_tokens") or 0)
-        completion = int(raw.get("completion_tokens") or 0)
-        total = int(raw.get("total_tokens") or (prompt + completion))
-        return AIUsage(
-            profile=profile.name, model=profile.model_for(stage), stage=stage,
-            prompt_tokens=prompt, completion_tokens=completion, total_tokens=total,
-            estimated=False, elapsed_ms=elapsed_ms,
-        )
-    # 粗估：中文/多数非 ASCII 约 1 字符 1 token，ASCII 约 4 字符 1 token
-    def _rough(text_value: str) -> int:
-        if not text_value:
-            return 0
-        non_ascii = sum(1 for ch in text_value if ord(ch) > 127)
-        ascii_n = len(text_value) - non_ascii
-        return non_ascii + (ascii_n // 4 + 1)
-    prompt = sum(_rough(str(m.get("content", ""))) for m in messages)
-    completion = _rough(text)
-    return AIUsage(
-        profile=profile.name, model=profile.model_for(stage), stage=stage,
-        prompt_tokens=prompt, completion_tokens=completion,
-        total_tokens=prompt + completion, estimated=True, elapsed_ms=elapsed_ms,
-    )
+        prompt = completion = total = 0
+        bad = False
+        for key, target in (("prompt_tokens", "prompt"),
+                            ("completion_tokens", "completion"),
+                            ("total_tokens", "total")):
+            try:
+                value = int(raw.get(key) or 0)
+                if value < 0:
+                    raise ValueError(key)
+            except (TypeError, ValueError):
+                bad = True
+                value = 0
+            if target == "prompt":
+                prompt = value
+            elif target == "completion":
+                completion = value
+            else:
+                total = value
+        if not total:
+            total = prompt + completion
+        if not bad and (prompt or completion or total):
+            # P2-1：dict 但全 0 视为缺失，回退粗估，避免静默归零
+            return AIUsage(**base, prompt_tokens=prompt,
+                           completion_tokens=completion, total_tokens=total,
+                           estimated=False)
+        if bad:
+            # P1-1：非法字段回退 0，只标记 estimated，不做硬闸门
+            return AIUsage(**base, prompt_tokens=0, completion_tokens=0,
+                           total_tokens=0, estimated=True)
+        # 空 usage：按消息 + 回复粗估
+        prompt = _estimate_messages(messages)
+        completion = _rough_tokens(text)
+        return AIUsage(**base, prompt_tokens=prompt, completion_tokens=completion,
+                       total_tokens=prompt + completion, estimated=True)
+
+    prompt = _estimate_messages(messages)
+    completion = _rough_tokens(text)
+    return AIUsage(**base, prompt_tokens=prompt, completion_tokens=completion,
+                   total_tokens=prompt + completion, estimated=True)
+
+
+def _cap_of(profile: AIProfile, attr: str) -> int:
+    """安全读取预算 cap：非正整数（含 bool/字符串）一律视为不限。"""
+    cap = getattr(profile, attr, 0)
+    return cap if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0 else 0
 
 
 def record_usage(profile: AIProfile, text: str, usage: AIUsage,
                  usage_out: list[AIUsage] | None = None) -> str:
-    """记录 usage 并执行单次 token 预算闸门；返回原文本。"""
+    """先记账（真实花费必记），再执行单次 token 预算闸门；返回原文本。"""
     if usage_out is not None:
         usage_out.append(usage)
-    cap = profile.max_tokens_per_run
-    if cap > 0 and usage.total_tokens > cap:
-        raise AIError(
-            f"单次 token 预算超限：{usage.total_tokens} > {cap}"
-            f"（模型 {usage.model}，profile {profile.name}）"
-        )
+    cap = _cap_of(profile, "max_tokens_per_run")
+    if cap and usage.total_tokens > cap:
+        if usage.estimated:
+            # P1-6：粗估只告警，不做硬闸门，避免误拒预算内请求
+            print(f"警告：单次 token 粗估 {usage.total_tokens} > {cap}"
+                  f"（profile {profile.name}，estimated=True，不硬性拒绝）",
+                  file=sys.stderr)
+        else:
+            usage.rejected = True
+            raise BudgetExceededError(
+                f"单次 token 预算超限：{usage.total_tokens} > {cap}"
+                f"（模型 {usage.model}，profile {profile.name}）"
+            )
     return text
 
 
@@ -563,7 +646,7 @@ def chat(profile: AIProfile, messages: list[dict], *, stage: str = "generator",
             raise AIError(f"返回结构异常：{str(result)[:300]}") from e
         usage = _extract_usage(
             result, profile, stage, int((time.monotonic() - started) * 1000),
-            messages, text,
+            messages, text, model_used=use_model,
         )
         return text, usage
 
@@ -573,11 +656,16 @@ def chat(profile: AIProfile, messages: list[dict], *, stage: str = "generator",
     try:
         text, usage = _request(model)
         return _record(text, usage)
+    except BudgetExceededError:
+        # 预算拒绝不是模型失败，绝不触发分层回退
+        raise
     except AIError as exc:
         if fallback_model and fallback_model != model and _is_model_error(exc):
             try:
                 text, usage = _request(fallback_model)
                 return _record(text, usage)
+            except BudgetExceededError:
+                raise
             except AIError as exc2:
                 raise AIError(
                     f"{exc2}（分层模型 {model} 返回 404/invalid model，"
@@ -603,29 +691,56 @@ def chat_with_fallback(config: AIConfig, messages: list[dict], *,
     if not profiles:
         raise AIError("没有可用的 AI profile（检查 active 与 fallback_profiles）")
     errors: list[str] = []
+    budget_hit = False
+    # P1-2：调用前粗估本次 token，参与会话预算预判（estimated 不参与单次硬闸门）
+    next_tokens = _estimate_messages(messages)
     for idx, profile in enumerate(profiles):
-        cap = profile.max_tokens_per_session
-        if cap > 0 and session_used >= cap:
-            errors.append(f"{profile.name}: 会话预算已用尽（{session_used}/{cap}）")
-            print(f"[AI 降级] 跳过 {profile.name}：会话预算已用尽（{session_used}/{cap}）",
-                  file=sys.stderr)
+        cap = _cap_of(profile, "max_tokens_per_session")
+        if cap and session_used + next_tokens >= cap:
+            msg = (f"会话预算将超限（已用 {session_used} + 预估 {next_tokens}"
+                   f" >= {cap}）")
+            errors.append(f"{profile.name}: {msg}")
+            budget_hit = True
+            print(f"[AI 降级] 跳过 {profile.name}：{msg}", file=sys.stderr)
             continue
+        # 单次 profile 的 usage 先收局部，但无论成功/失败都要并入外部 usage_out：
+        # 真实花费必须记账，失败档也不能丢。
+        local_usage: list[AIUsage] = []
         try:
-            # 单次 profile 的 usage 先收集到局部，成功后再并入外部 usage_out
-            local_usage: list[AIUsage] = []
             text = chat(profile, messages, stage=stage,
                         temperature=temperature, max_tokens=max_tokens,
                         response_format=response_format, usage_out=local_usage)
+        except AIError as exc:
             if usage_out is not None:
                 usage_out.extend(local_usage)
-            if idx > 0:
-                print(f"[AI 降级] 已切到 profile {profile.name}（第 {idx + 1} 档）",
-                      file=sys.stderr)
-            return text
-        except AIError as exc:
             errors.append(f"{profile.name}: {exc}")
             print(f"[AI 降级] {profile.name} 失败：{exc}", file=sys.stderr)
-    raise AIError("所有 AI profile 均失败 → " + " | ".join(errors))
+            if isinstance(exc, BudgetExceededError):
+                budget_hit = True
+                raise  # 预算拒绝不降级，立即上抛
+            continue
+        if usage_out is not None:
+            usage_out.extend(local_usage)
+        # P1-2：按实际精确 usage 结算会话额度；estimated 调用只放行不硬拒
+        real = sum(u.total_tokens for u in local_usage
+                   if not u.estimated and not u.rejected)
+        session_used += real
+        if cap and real and session_used >= cap:
+            for u in local_usage:
+                if not u.estimated:
+                    u.rejected = True
+            msg = f"会话预算结算后超限（{session_used}/{cap}）"
+            errors.append(f"{profile.name}: {msg}")
+            budget_hit = True
+            raise BudgetExceededError(msg)
+        if idx > 0:
+            print(f"[AI 降级] 已切到 profile {profile.name}（第 {idx + 1} 档）",
+                  file=sys.stderr)
+        return text
+    detail = "所有 AI profile 均失败 → " + " | ".join(errors)
+    if budget_hit:
+        raise BudgetExceededError(detail)
+    raise AIError(detail)
 
 
 def strip_code_fence(text: str) -> str:

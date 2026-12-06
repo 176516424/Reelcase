@@ -265,6 +265,31 @@ def factory_dep_name_check() -> dict:
     }
 
 
+# 检测类校验（阴性对照/漂移检测）失败 = 框架未检出预期失败 → tool；
+# 其余（快照/基线不一致）失败 → case_diff。
+_DETECTION_SCENARIOS = {
+    "negative control (baseline case)",
+    "source drift (baseline case)",
+    "new-case negative controls",
+    "new-case source drift",
+    "extends deep merge",
+    "factory dep_name callback",
+}
+
+
+def synthesized_check_case(c: dict) -> dict:
+    """为失败 check 合成真实 [FAIL] 行，让归类规则可命中并保留 category/evidence。"""
+    scenario = c.get("scenario", "?")
+    payload = json.dumps(c, ensure_ascii=False)
+    if scenario in _DETECTION_SCENARIOS:
+        # 阴性对照未触发：框架 bug 的强证据，tool 优先于 case_diff。
+        stdout = f"[FAIL] {scenario}: 阴性对照未触发 {payload}"
+    else:
+        # 快照/基线类：snapshot_match=false 等，走 case_diff 默认规则。
+        stdout = f"[FAIL] {scenario}: {payload}"
+    return {"name": scenario, "stdout": stdout, "returncode": 1}
+
+
 if __name__ == "__main__":
     checks = [
         snapshot_check(),
@@ -287,14 +312,7 @@ if __name__ == "__main__":
         failed_checks = [c for c in checks if not c.get("verified", False)]
         if failed_checks:
             result["ci_summary"] = _classify.build_summary(
-                [
-                    {
-                        "name": c.get("scenario", "?"),
-                        "stdout": json.dumps(c, ensure_ascii=False),
-                        "returncode": 0 if c.get("verified") else 1,
-                    }
-                    for c in failed_checks
-                ],
+                [synthesized_check_case(c) for c in failed_checks],
                 total=len(checks),
             )
     except Exception as exc:  # 归因失败不应破坏原有验证产物

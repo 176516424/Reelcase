@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -156,6 +157,8 @@ class Reelcase:
         self.config = config
         self.usage: list[aiconfig.AIUsage] = []
         self.source_bug_reports: list[dict] = []
+        # P1-3：把「读已用 + 实际调用 + 记账」串成临界区，堵住并发 TOCTOU
+        self._usage_lock = threading.Lock()
 
     def log(self, msg: str):
         if self.verbose:
@@ -163,31 +166,74 @@ class Reelcase:
 
     def _call_ai(self, messages: list[dict], *, stage: str,
                  max_tokens: int | None = None) -> str:
-        """AI 调用入口：有 config 走跨档降级，否则单 profile（旧行为）。"""
-        if self.config is None:
-            return aiconfig.chat(
-                self.profile, messages, stage=stage,
-                max_tokens=max_tokens, usage_out=self.usage,
+        """AI 调用入口：有 config 走跨档降级，否则单 profile（旧行为）。
+
+        整段持锁：避免两个线程同时读到同一个 session_used 而双双放行（P1-3）。
+        """
+        with self._usage_lock:
+            if self.config is None:
+                return aiconfig.chat(
+                    self.profile, messages, stage=stage,
+                    max_tokens=max_tokens, usage_out=self.usage,
+                )
+            session_used = sum(u.total_tokens for u in self.usage)
+            # P1-5：显式以构造时的 profile 为降级链起点，不能被 config.active 静默改掉
+            return aiconfig.chat_with_fallback(
+                self.config, messages, stage=stage, max_tokens=max_tokens,
+                usage_out=self.usage, session_used=session_used,
+                active=self.profile.name,
             )
-        session_used = sum(u.total_tokens for u in self.usage)
-        return aiconfig.chat_with_fallback(
-            self.config, messages, stage=stage, max_tokens=max_tokens,
-            usage_out=self.usage, session_used=session_used,
-        )
+
+    def _budget_limit(self) -> int:
+        """本次会话的累计预算上限（取所有 profile 会话 cap 的最小正值；0=不限）。"""
+        caps: list[int] = []
+        profiles = [self.profile]
+        if self.config is not None:
+            profiles.extend(self.config.profiles.values())
+        for p in profiles:
+            cap = getattr(p, "max_tokens_per_session", 0)
+            if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+                caps.append(cap)
+        return min(caps) if caps else 0
+
+    def _budget_blocked(self) -> bool:
+        """写盘前统一预算闸门：被拒调用或累计超限都必须拦截。"""
+        if any(bool(getattr(u, "rejected", False)) for u in self.usage):
+            return True
+        limit = self._budget_limit()
+        return bool(limit and self.usage_summary()["total_tokens"] > limit)
 
     def usage_summary(self) -> dict:
         """返回本次会话的 token 汇总，供报告/UI 展示。"""
         total = sum(u.total_tokens for u in self.usage)
         return {
             "calls": len(self.usage),
+            "total": total,  # 规格/P2-7 使用的别名
             "total_tokens": total,
             "estimated": any(u.estimated for u in self.usage),
+            "estimated_calls": sum(1 for u in self.usage if u.estimated),
+            "rejected_calls": sum(1 for u in self.usage
+                                  if bool(getattr(u, "rejected", False))),
             "by_profile": sorted({u.profile for u in self.usage if u.profile}),
         }
 
     def generate(self, source_path: str | Path, output_path: str | Path | None = None,
                  test_root: str | Path | None = None) -> dict:
-        """完整闭环。返回 {ok, test_source, output_path, rounds, source_bugs}。"""
+        """完整闭环；预算异常统一转成 written=False 的结果，不再半路落盘。"""
+        try:
+            return self._generate_impl(source_path, output_path, test_root)
+        except aiconfig.BudgetExceededError as e:
+            self.log(f"⛔ token 预算超限，终止生成：{e}")
+            return {
+                "ok": False, "written": False,
+                "error": f"token 预算超限：{e}", "rounds": 0,
+                "test_source": "", "source_bugs": self.source_bug_reports,
+            }
+
+    def _generate_impl(self, source_path: str | Path,
+                       output_path: str | Path | None = None,
+                       test_root: str | Path | None = None) -> dict:
+        """完整闭环的实际实现（预算异常由 generate 统一兜底）。"""
         source_path = Path(source_path).resolve()
         source = source_path.read_text(encoding="utf-8", errors="replace")
         a = analyzer.analyze_source(source, str(source_path))
@@ -202,6 +248,8 @@ class Reelcase:
                 {"role": "user", "content": plan_prompt},
             ], stage="planner")
             plan = aiconfig.extract_json(plan_raw)
+        except aiconfig.BudgetExceededError:
+            raise  # P1-4：预算超限不是"规划失败"，绝不降级成 AST plan
         except aiconfig.AIError as e:
             # 规划失败时降级：用 AST 结果直接构造最小 plan
             self.log(f"   ⚠️ 规划失败（{e}），降级为 AST 直接规划")
@@ -279,8 +327,12 @@ class Reelcase:
         # pytest 超时（returncode=-1 / errors>0）或未执行（run.ok=False）一律不写盘。
         written = False
         backup: str | None = None
+        # P1-4：写盘前统一预算闸门——被拒调用或累计超 cap 一律不写盘
+        budget_blocked = self._budget_blocked()
+        if budget_blocked:
+            self.log("⛔ token 预算超限或存在被拒调用，拒绝写盘")
         may_write = (output_path or self.keep_on_disk) and run.ok \
-            and run.returncode != -1 and run.errors == 0
+            and run.returncode != -1 and run.errors == 0 and not budget_blocked
         if may_write:
             final_errors = [i for i in validator.validate(test_source, source)
                             if i.severity == "error"]
@@ -365,6 +417,8 @@ class Reelcase:
             ], stage="triage", max_tokens=2048)
             data = aiconfig.extract_json(raw)
             return data.get("triage", []) if isinstance(data, dict) else []
+        except aiconfig.BudgetExceededError:
+            raise  # P1-4：预算超限不降级为启发式分诊
         except aiconfig.AIError:
             # 降级：按关键词启发式分类
             out = []

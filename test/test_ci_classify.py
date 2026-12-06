@@ -49,9 +49,9 @@ class ClassifyTest(unittest.TestCase):
         r = classify.classify_run(text, "", 1)
         self.assertEqual(r["category"], "tool")
 
-    def test_09_unknown_falls_back_to_tool(self):
+    def test_09_no_fail_nonzero_rc_falls_back_to_environment(self):
         r = classify.classify_run("something unexpected happened", "", 1)
-        self.assertEqual(r["category"], "tool")
+        self.assertEqual(r["category"], "environment")
         self.assertFalse(r["matched"])
         self.assertIn("evidence_excerpt", r)
 
@@ -80,6 +80,51 @@ class ClassifyTest(unittest.TestCase):
         s = classify.build_summary(cases, total=1)
         self.assertEqual(s["overall"], "PASS")
         self.assertEqual(classify.exit_code_for(s), 0)
+
+
+    # ---- 真实 workbench/assertions 输出格式回归（不是自证式合成串）----
+    def test_13_real_stdout_contains_fail_is_case_diff(self):
+        r = classify.classify_run("[FAIL] stdout_contains:k: 日志中未命中 'k'", "", 1)
+        self.assertEqual(r["category"], "case_diff")
+
+    def test_14_real_deps_called_fail_is_case_diff(self):
+        r = classify.classify_run("[FAIL] deps_called:f:min: 调用 0 次，少于 1", "", 1)
+        self.assertEqual(r["category"], "case_diff")
+
+    def test_15_real_multiline_traceback_is_tool(self):
+        stdout = ('Traceback (most recent call last):\n'
+                  '  File "x/bridge.py", line 42\n'
+                  '    raise RuntimeError("boom")')
+        r = classify.classify_run(stdout, "", 1)
+        self.assertEqual(r["category"], "tool")
+        self.assertTrue(r["matched"])
+        self.assertIn("bridge.py", r["evidence"])
+
+    def test_16_manifest_error_chinese_is_environment(self):
+        r = classify.classify_run("", "ERROR: 清单文件不存在: /home/runner/x", 1)
+        self.assertEqual(r["category"], "environment")
+
+    def test_17_killed_by_signal_empty_output_is_environment(self):
+        r = classify.classify_run("", "", -9)
+        self.assertEqual(r["category"], "environment")
+        self.assertIn("rc=-9", r["evidence"])
+        self.assertTrue(r["evidence_excerpt"])
+
+    def test_18_counts_self_consistency_with_explicit_total(self):
+        cases = [
+            {"name": "a", "stdout": "汇总: 1/1 通过", "returncode": 0},
+            {"name": "b", "stdout": "[FAIL] stdout_contains:k: 日志中未命中 'k'", "returncode": 1},
+            {"name": "c", "stdout": "[FAIL] deps_called:f:min: 调用 0 次，少于 1", "returncode": 1},
+        ]
+        s = classify.build_summary(cases, total=7)
+        self.assertEqual(s["counts"], {"total": 7, "passed": 5, "failed": 2})
+
+    def test_19_exit_code_for_all_categories(self):
+        for category, expected in (("PASS", 0), ("case_diff", 2),
+                                   ("environment", 3), ("tool", 4)):
+            with self.subTest(category=category):
+                self.assertEqual(
+                    classify.exit_code_for({"dominant_category": category}), expected)
 
 
 if __name__ == "__main__":

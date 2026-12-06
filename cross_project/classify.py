@@ -31,32 +31,60 @@ _ENV_PATTERNS = [
     (r"UnicodeDecodeError|UnicodeEncodeError|codec can't (decode|encode)", "编码问题"),
     (r"FileNotFoundError", "依赖文件或路径不存在"),
     (r"python was not found|python3?: command not found", "Python 解释器不可用"),
+    # ManifestError 只向 stderr 打中文文案 + "ERROR:"，不打 [FAIL]。
+    (r"清单文件不存在|清单 JSON 解析失败|场景文件不存在|未登记的框架外路径|^ERROR:",
+     "框架配置/清单错误"),
 ]
 # tool: 框架自身 bug——bridge 协议、符号抽取、文件守卫、框架内 traceback
 _TOOL_PATTERNS = [
     (r"LookupError|符号.*抽取失败|could not extract", "符号抽取失败"),
     (r"并发|guard|FileGuard|_SELF_WRITE|文件守卫", "文件并发守卫冲突"),
-    (r"Traceback.*(?:bridge\.py|reelcase[\\/]blackbox)", "框架内部异常"),
+    # 真实 traceback 跨行：Traceback (...) \n  File "x/bridge.py", line 42。
+    (r"Traceback[\s\S]{0,2000}?(?:bridge\.py|reelcase[\\/]blackbox)",
+     "框架内部异常 traceback: bridge.py / reelcase.blackbox"),
     (r"non-JSON|JSONDecodeError|响应不是合法 JSON|bridge.*解析", "bridge 协议输出异常"),
+    # verify_scenarios：阴性对照/漂移检测未触发 = 框架未检出预期失败。
+    (r"阴性对照未触发|未能检出预期失败|框架未检出", "阴性对照未触发，框架未能检出预期失败"),
 ]
 # case_diff: 被测源码或期望变化——断言失败、快照漂移、源码指纹变化
 _CASE_PATTERNS = [
     (r"引用指纹失配|sha256.*mismatch|drifted", "源码指纹漂移"),
     (r"快照与基线不一致|snapshot.*mismatch", "快照与基线不一致"),
-    (r"\[FAIL\].*(?:return|equals|raises|断言)", "断言失败"),
+    # assertions.py 真实失败 check 名前缀，detail 往往是中文且不含 return/equals/raises。
+    (r"\[FAIL\].*?(?:stdout_contains|logs_any|logs_none|deps_called|exception|snapshot|return|equals|raises|断言)",
+     "断言失败"),
 ]
 
 
 def _first_hit(text: str, patterns: list[tuple[str, str]]) -> tuple[bool, str]:
     for pattern, reason in patterns:
-        if re.search(pattern, text, re.IGNORECASE):
+        if re.search(pattern, text, re.IGNORECASE | re.MULTILINE):
             return True, reason
     return False, ""
+
+
+def _excerpt(text: str) -> str:
+    """兜底证据：最多 40 行 / 4000 字符；空输出给明确标记而不是空串。"""
+    lines = text.splitlines()
+    if not lines or not "".join(lines).strip():
+        return "(stdout/stderr 均为空，无可用原文)"
+    return "\n".join(lines[:40])[:4000]
 
 
 def classify_run(stdout: str, stderr: str = "", returncode: int = 0) -> dict:
     """对单次运行归一个类；返回 {category, evidence, hint, matched}。"""
     text = (stdout or "") + "\n" + (stderr or "")
+
+    # runner 层 OOM/超时/信号杀死：属于环境故障，绝不误报为框架 bug。
+    if returncode < 0 or returncode == 124:
+        return {
+            "category": "environment",
+            "evidence": f"killed by signal/timeout (rc={returncode})",
+            "hint": "子进程被信号终止或超时，请检查 runner 资源/时限后重试。",
+            "matched": True,
+            "evidence_excerpt": _excerpt(text),
+        }
+
     if returncode == 0 and not re.search(r"\[FAIL\]", text):
         return {
             "category": "PASS",
@@ -68,6 +96,7 @@ def classify_run(stdout: str, stderr: str = "", returncode: int = 0) -> dict:
     env_hit, env_reason = _first_hit(text, _ENV_PATTERNS)
     tool_hit, tool_reason = _first_hit(text, _TOOL_PATTERNS)
     case_hit, case_reason = _first_hit(text, _CASE_PATTERNS)
+    has_fail = re.search(r"\[FAIL\]", text) is not None
 
     # 优先级：tool > environment > case_diff
     if tool_hit:
@@ -91,14 +120,30 @@ def classify_run(stdout: str, stderr: str = "", returncode: int = 0) -> dict:
             "hint": "确认源码变更是否符合预期：是则重新 bless/drift 更新基线，否则修复代码。",
             "matched": True,
         }
-    # 兜底归 tool：保守处理，附原始证据前 40 行
-    excerpt = "\n".join(text.splitlines()[:40])
+    if has_fail:
+        # 真实 workbench 断言失败一律 case_diff：关键词白名单永远追不上 check 名。
+        return {
+            "category": "case_diff",
+            "evidence": "存在 [FAIL] 行且无环境/工具强证据（断言失败）",
+            "hint": "确认源码变更是否符合预期：是则重新 bless/drift 更新基线，否则修复代码。",
+            "matched": False,
+        }
+    if returncode != 0:
+        # 非零退出且无任何 [FAIL]：配置/启动失败（ManifestError 只打 ERROR:）。
+        return {
+            "category": "environment",
+            "evidence": "退出码非 0 且无 [FAIL] 行（配置/启动失败）",
+            "hint": "检查清单/场景文件与启动参数，修环境后重试。",
+            "matched": False,
+            "evidence_excerpt": _excerpt(text),
+        }
+    # 兜底归 tool：保守处理，附原始证据
     return {
         "category": "tool",
         "evidence": "未命中任何已知规则，保守归入工具问题",
         "hint": "请人工核查；原始输出前 40 行见 evidence_excerpt。",
         "matched": False,
-        "evidence_excerpt": excerpt,
+        "evidence_excerpt": _excerpt(text),
     }
 
 
@@ -116,7 +161,12 @@ def build_summary(cases: list[dict[str, Any]], total: int | None = None) -> dict
             buckets[cat].append(item.get("name", "?"))
 
     failed = sum(1 for c in classified if c["category"] != "PASS")
-    passed = len(classified) - failed
+    # total 是外部指定的真实规模（如 verify_scenarios 的全部 check 数），
+    # 此时 passed 必须按 total-failed 算，否则 total != passed + failed。
+    if total is not None and total > failed:
+        passed = total - failed
+    else:
+        passed = len(classified) - failed
     overall = "FAIL" if failed else "PASS"
     worst = max((c["category"] for c in classified), key=lambda k: _SEVERITY[k], default="PASS")
 

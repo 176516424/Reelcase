@@ -407,7 +407,7 @@
     },
     {
       "name": "fw_pretty_text",
-      "path": "D:\\UserData\\WorkBuddy-Cache\\intermediate\\reelcase-improve\\reelcase\\blackbox\\assertions.py",
+      "path": "G:\\code\\Zero Touch\\reelcase-vscode\\reelcase\\blackbox\\assertions.py",
       "kind": "ast_function",
       "symbol": "_pretty_text",
       "inputs": {
@@ -427,7 +427,7 @@
     },
     {
       "name": "fw_match_pattern_regex",
-      "path": "D:\\UserData\\WorkBuddy-Cache\\intermediate\\reelcase-improve\\reelcase\\blackbox\\assertions.py",
+      "path": "G:\\code\\Zero Touch\\reelcase-vscode\\reelcase\\blackbox\\assertions.py",
       "kind": "ast_function",
       "symbol": "_match_pattern",
       "inputs": {
@@ -445,7 +445,7 @@
     },
     {
       "name": "fw_exception_matches",
-      "path": "D:\\UserData\\WorkBuddy-Cache\\intermediate\\reelcase-improve\\reelcase\\blackbox\\assertions.py",
+      "path": "G:\\code\\Zero Touch\\reelcase-vscode\\reelcase\\blackbox\\assertions.py",
       "kind": "ast_function",
       "symbol": "_exception_matches",
       "inputs": {
@@ -466,7 +466,7 @@
     },
     {
       "name": "fw_json_safe",
-      "path": "D:\\UserData\\WorkBuddy-Cache\\intermediate\\reelcase-improve\\reelcase\\blackbox\\deps.py",
+      "path": "G:\\code\\Zero Touch\\reelcase-vscode\\reelcase\\blackbox\\deps.py",
       "kind": "ast_function",
       "symbol": "_json_safe",
       "inputs": {
@@ -602,7 +602,7 @@
     },
     {
       "name": "fw_exception_matches_custom_subclass",
-      "path": "D:\\UserData\\WorkBuddy-Cache\\intermediate\\reelcase-improve\\reelcase\\blackbox\\assertions.py",
+      "path": "G:\\code\\Zero Touch\\reelcase-vscode\\reelcase\\blackbox\\assertions.py",
       "kind": "ast_function",
       "symbol": "_exception_matches",
       "inputs": {

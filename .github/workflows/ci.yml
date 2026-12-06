@@ -93,17 +93,31 @@ jobs:
           python -m reelcase.blackbox.workbench validate
           python -m reelcase.blackbox.workbench validate workbench.glb-project.template.json
 
-      - name: Run default portable workbench
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-          PYTHONPATH: ${{ github.workspace }}
-        run: python -m reelcase.blackbox.workbench run
-
+      # 唯一 workbench 入口：ci_verify.py 内部执行回放，即使回放失败也会完成归因。
       - name: Replay with failure attribution (v0.19.0)
+        id: attribution
         env:
           PYTHONPATH: ${{ github.workspace }}
           PYTHONDONTWRITEBYTECODE: "1"
         run: python cross_project/ci_verify.py
+
+      - name: Environment failure — retry suggested
+        if: failure() && steps.attribution.outputs.category == 'environment'
+        run: |
+          echo "::notice::环境故障，建议重试（详见 ci_summary.json artifact）"
+
+      - name: Tool defect — alert maintainer
+        if: failure() && steps.attribution.outputs.category == 'tool'
+        run: |
+          echo "::warning::疑似框架缺陷，请附 ci_summary.json 报 bug"
+
+      - name: Upload CI summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-summary-${{ matrix.os }}-py${{ matrix.python }}
+          path: cross_project/ci_summary.json
+          if-no-files-found: ignore
 
       - name: Build VSIX
         env:

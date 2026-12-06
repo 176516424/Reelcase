@@ -29,6 +29,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Added
 - [结构化进度] bridge 新增 `emit_progress()`（环境变量 `REELCASE_STRUCTURED_PROGRESS=1` 开启，默认关闭完全兼容），批量回放时把 `[PASS]/[FAIL]` 行转成 NDJSON 进度事件（op/phase/index/total/message）；`extension.js` 解析 NDJSON 并以第二参数回调，纯文本行原样兼容；`blackbox-ui.js` 展示 `7/34` 进度。/ Structured NDJSON progress with backward-compatible text fallback.
 
+## [0.21.1] - 2026-12-06
+
+### Fixed（四路全量 Review 的 P0/P1）
+- [字段级比对 P0] `unordered` 遇异构 list 不再抛 TypeError：canonical key 改为统一 JSON 全序字符串；大整数不再丢精度/溢出；NaN 自等；数组下标 ignore 真删除；按需重建消除 tuple→list 泄漏；规则类型校验、详情截断。+16 项回归测试。
+- [CI 归因 P0] 归因步骤成为唯一 workbench 入口并接入 GITHUB_OUTPUT/artifact 消费者，真实失败不再被跳过；三分类匹配真实断言格式、多行 traceback、ManifestError 中文报；counts 自洽、证据脱敏；+7 项真实格式测试。
+- [AI 预算 P0] 新增 `BudgetExceededError` 不跨档降级，失败档真实 token 必记账；会话预算预估算、并发锁、超限不写盘、粗估不硬拒、配置字段类型校验；9 探针自验全通过 +6 类判别测试。
+- [结构化进度 P1] `total` 从 manifest entries 推断（不再 N/0）；顶层行正则匹配避免缩进行误计；_ProgressWriter 补齐 TextIO 接口；+7 项 Python 测试并修正 Node fixture 假绿。
+- [跨项目引用] 清除 worktree 临时绝对路径，统一为仓库永久路径并重算指纹。
+
 ## [Unreleased]
 
 ### Planned
