@@ -1,0 +1,54 @@
+name: Reelcase replay
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: ${{ github.workspace }}/.reelcase-runner
+    steps:
+      - name: Check out the project under test
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch Reelcase CLI
+        run: |
+          # Pin this to a published Reelcase tag for reproducible CI.
+          git clone --depth 1 --branch main https://github.com/176516424/Reelcase.git .reelcase-runner
+
+      # Add the project's own dependency-install step here when its replay targets need it.
+      - name: Validate workbench
+        run: >-
+          python -m reelcase.blackbox.workbench validate
+          "$GITHUB_WORKSPACE/workbench.json"
+          --root "$GITHUB_WORKSPACE"
+
+      - name: Replay workbench and write JUnit XML
+        run: >-
+          python -m reelcase.blackbox.workbench run
+          "$GITHUB_WORKSPACE/workbench.json"
+          --root "$GITHUB_WORKSPACE"
+          --format junit
+          --output test-results/reelcase-junit.xml
+          --no-snapshot-write
+
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reelcase-junit
+          path: test-results/reelcase-junit.xml
+          if-no-files-found: ignore

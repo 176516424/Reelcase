@@ -40,8 +40,27 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+### Merged
+- 合并 origin/main 的 CI-ready replay（v0.18.0：workbench-run-v1 JSON / JUnit XML / --root 外部工作区 / --no-snapshot-write 只读回放 / subprocess timeout bytes 归一化）到本功能线，版本统一为 0.21.1。双方测试全绿（257 py + 50 node + 11 compat）。
+
+
+
 ### Planned
 - (open) JS/TS ast_function equivalents.
+
+## [0.18.0] - 2026-12-06
+
+### Added
+- [CI-ready replay] `workbench run` supports stable `workbench-run-v1` JSON and JUnit XML output, optional atomic `--output`, per-entry failure/error results, and reliable nonzero exit status. Default text output is unchanged.
+- [外部工作区] `validate` and `run` accept `--root`; relative manifests, refs, target files, project config and report paths now resolve from the consumer project's root. Added a copyable GitHub Actions workflow under `examples/ci/`.
+- [快照安全] `run --no-snapshot-write` rejects missing snapshot baselines and explicit refresh without creating or replacing files; the JSON contract records whether snapshot writes were enabled. AI credentials are not needed for replay.
+
+### Fixed
+- [超时输出类型] Python 的 `TimeoutExpired.stdout/stderr` 在 `Popen(text=True)` 下仍可能是 bytes；现显式按 UTF-8（非法字节替换）归一化后再组装报告，避免超时路径出现 bytes/str 拼接异常。 / Normalize `TimeoutExpired` byte streams before assembling replay reports, preserving partial output and preventing bytes/string concatenation failures.
+
+### Tests
+- 新增真实外部工作区 pass/fail JSON 回放、JUnit XML 文件与异常计数、中文名称/路径、snapshot 禁写及 root 状态恢复测试；由 Ubuntu/Windows × Python 3.10/3.12 CI 矩阵验收。
+- 解码单测直接覆盖 `TimeoutExpired` 的非法 UTF-8 bytes、已有文本和空输出；进程组超时集成测试不再依赖子进程必须在极短时限内启动并写出内容。
 
 ## [0.17.7] - 2026-12-06
 

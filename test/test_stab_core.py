@@ -162,13 +162,21 @@ class StabCoreTest(unittest.TestCase):
         finally:
             sys.stdout, sys.stderr = real_out, real_err
 
+    def test_timeout_output_bytes_decode_with_replacement(self):
+        """TimeoutExpired 的 bytes 输出转成文本，非法 UTF-8 安全替换。"""
+        self.assertEqual(
+            executors._decode_timeout_output(b"started\xff\n"), "started\ufffd\n"
+        )
+        self.assertEqual(executors._decode_timeout_output("already text"), "already text")
+        self.assertEqual(executors._decode_timeout_output(None), "")
+
     # ----------------------------------------------------------------- S-Run-4
     def test_subprocess_timeout_uses_process_group(self):
-        """子进程超时走 Popen + 新进程组：到点即返回，保留输出。"""
+        """子进程超时走 Popen + 新进程组：到点即返回并生成文本报告。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "sleep.py").write_text(
-                "import time\nprint('started', flush=True)\ntime.sleep(5)\n",
+                "import os, time\nos.write(1, b'started\\xff\\n')\ntime.sleep(5)\n",
                 encoding="utf-8",
             )
             scene = {
@@ -191,6 +199,8 @@ class StabCoreTest(unittest.TestCase):
             elapsed = time.monotonic() - started
             self.assertTrue(result["report"]["timed_out"])
             self.assertLess(elapsed, 3.0, "子进程超时未按进程组及时终止")
+            self.assertIsInstance(result["report"]["stdout"], str)
+            self.assertIsInstance(result["report"]["stderr"], str)
             self.assertTrue(
                 any("进程组整体终止" in warning for warning in result["report"]["warnings"])
             )

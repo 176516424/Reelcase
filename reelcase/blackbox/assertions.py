@@ -399,7 +399,8 @@ def _evaluate_snapshot(spec, context, exception):
     基线缺失时默认创建并放行（detail 注明需人工核对），保持向后兼容；
     snapshot.create_if_missing=False 时改为 check=False 且绝不写盘（只读
     回放/预览/自愈验证走这条）；refresh=true 是显式的 bless/init 重建信号，
-    仍允许创建/覆盖基线。其余情况按 JSON 文本逐行 diff。
+    仍允许创建/覆盖基线。运行时 write_enabled=False 时，缺失基线和 refresh
+    都只报错、不落盘。其余情况按 JSON 文本逐行 diff。
     """
     cfg = context.get("snapshot") or {}
     directory = cfg.get("dir")
@@ -413,9 +414,13 @@ def _evaluate_snapshot(spec, context, exception):
         (isinstance(spec, dict) and spec.get("refresh")) or cfg.get("refresh")
     )
     create_if_missing = cfg.get("create_if_missing", True)
+    write_enabled = cfg.get("write_enabled", True)
     actual_text = _pretty_text(apply_scrubbers(context.get("return_value"), scrubbers))
     baseline = Path(directory) / f"{case}.snapshot.json"
     if refresh or not baseline.is_file():
+        if not write_enabled:
+            reason = "只读回放禁止刷新快照" if refresh else "基线不存在，未创建（只读回放）"
+            return _check("snapshot", False, f"{reason}: {baseline}")
         if not refresh and not create_if_missing:
             return _check(
                 "snapshot", False, f"基线不存在，未创建（只读回放）: {baseline}"
