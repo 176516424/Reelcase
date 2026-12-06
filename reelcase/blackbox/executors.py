@@ -633,6 +633,12 @@ def _cap_output(text, result, channel):
     )
     return text[:_MAX_SUBPROCESS_OUTPUT]
 
+def _decode_timeout_output(output):
+    """Normalize TimeoutExpired output, which may be bytes despite text=True."""
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output or ""
+
 
 def _run_subprocess(scenario, config, root):
     target = scenario["target"]
@@ -677,8 +683,12 @@ def _run_subprocess(scenario, config, root):
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
-            result["stdout"] = _cap_output(exc.stdout or "", result, "stdout")
-            result["stderr"] = _cap_output(exc.stderr or "", result, "stderr")
+            result["stdout"] = _cap_output(
+                _decode_timeout_output(exc.stdout), result, "stdout"
+            )
+            result["stderr"] = _cap_output(
+                _decode_timeout_output(exc.stderr), result, "stderr"
+            )
             return result
         result["stdout"] = _cap_output(stdout, result, "stdout")
         result["stderr"] = _cap_output(stderr, result, "stderr")
