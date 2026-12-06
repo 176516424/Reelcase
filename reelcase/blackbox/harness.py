@@ -52,7 +52,7 @@ def _declared_network_block(scenario_path):
 
 
 def run_scenario(scenario_path, config=None, root=None, ref_check=None,
-                 write_report=True):
+                 write_report=True, snapshot_write_enabled=True):
     """执行单个场景，返回含 passed / run_dir / checks / report 的结果字典。
 
     ref_check 可选：工作台引用指纹校对结果，原样写入 report.ref_check 供报告追溯。
@@ -236,6 +236,7 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None,
                     isinstance((scenario.get("expect") or {}).get("snapshot"), dict)
                     and (scenario.get("expect") or {}).get("snapshot", {}).get("refresh")
                 ),
+                "write_enabled": bool(snapshot_write_enabled),
             },
         },
     )

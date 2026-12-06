@@ -117,6 +117,21 @@ python -m reelcase.blackbox.workbench run
 python -m reelcase.blackbox.verify_compat        # migration self-check
 ```
 
+### CI-ready replay (v0.18.0)
+
+For a consumer project, pass `--root` so the manifest, `refs.json`, source files, config and relative report paths resolve against that project rather than the Reelcase checkout. `run` keeps human-readable text as its default; `--format json` emits the stable `workbench-run-v1` contract, and `--format junit` emits a JUnit XML `<testsuite>` with one `<testcase>` per entry. `--output` atomically writes either structured format. Exit status is `0` only when every entry passes; failed checks and per-entry execution errors return `1`.
+
+Use `--no-snapshot-write` in CI: missing snapshot baselines and explicit `refresh` entries fail without creating or replacing baselines. The run does not require an AI key; install your own project dependencies before replay if its target code needs them. A copyable workflow is in [`examples/ci/reelcase-replay.yml`](examples/ci/reelcase-replay.yml); pin the Reelcase checkout to a release tag when one is available.
+
+```bash
+PYTHONPATH=/path/to/Reelcase python -m reelcase.blackbox.workbench validate workbench.json --root "$GITHUB_WORKSPACE"
+PYTHONPATH=/path/to/Reelcase python -m reelcase.blackbox.workbench run workbench.json \
+  --root "$GITHUB_WORKSPACE" --format junit --output test-results/reelcase.xml \
+  --no-snapshot-write
+```
+
+JSON top-level fields are `schema_version`, `manifest`, `snapshot_writes_enabled`, `summary` (`total`, `passed`, `failed`), `duration_seconds` and `results`. Each result includes `name`, `status`, `passed`, `duration_seconds`, `run_dir`, `checks`, `ref_check`, `exception` and `error`.
+
 **Stability note (v0.14.0):** read-only replays (including snapshot preview/diff) never modify the golden-master baseline — only an explicit refresh does; on timeout the isolated context is torn down before results are emitted, and cancelling a Testing run marks the items errored, suppresses late results and resets `blackbox.running` (the bridge subprocess kill is coordinated on the bridge side).
 ### Replay executor semantics (important)
 
@@ -249,6 +264,21 @@ record_once("src/main.py", "_env_int", args=("TEST_PORT",), kwargs={"default": 8
 18. **黑盒工作台**：打开含 `workbench.json` 的工作区即自动激活，左侧出现 Blackbox Workbench 面板。常用命令：`Blackbox: Run All`、`Blackbox: Validate Manifest`、`Blackbox: Run Replay Coverage`、`Blackbox: AI Triage Failed Cases (失败一键分诊)`、`Blackbox: AI Edit Case in Natural Language (自然语言改 Case)`、`Blackbox: Show Snapshot Diff (快照基线对比)`；含 v0.10–v0.13 完整命令与设置的表见上方「Black-box workbench commands / Settings」。
 
 **稳定性说明（v0.14.0）：** 只读回放（含快照预览/对比）不改金母版基线，只有显式 refresh 才重建；超时会先拆掉隔离上下文再出结果；在 Testing 视图取消回放会把测试项标为错误、丢弃迟到结果并复位 `blackbox.running`（bridge 子进程 kill 由 bridge 侧配合）。
+
+### CI 稳定回放（v0.18.0）
+
+CI 从 Reelcase 仓库加载 CLI 时，使用 `--root` 将 `workbench.json`、`refs.json`、目标源码、配置与相对报告路径锚定到**被测项目**。默认文本输出保持兼容；`--format json` 输出稳定的 `workbench-run-v1` JSON 契约，`--format junit` 输出每条入口对应一个 testcase 的 JUnit XML；`--output` 原子写入报告。全部入口通过才返回 0；断言失败或单条入口执行异常均返回 1。
+
+CI 推荐加 `--no-snapshot-write`：缺失的金母版或 manifest 中显式 `refresh` 都会失败并说明原因，但不会新建或覆盖 snapshot。回放无需 AI 密钥；如果目标代码依赖项目包，请在 workflow 中先安装项目自身依赖。可直接复制 [`examples/ci/reelcase-replay.yml`](examples/ci/reelcase-replay.yml)，正式使用时建议把 Reelcase checkout 固定到发布 tag。
+
+```bash
+PYTHONPATH=/path/to/Reelcase python -m reelcase.blackbox.workbench validate workbench.json --root "$GITHUB_WORKSPACE"
+PYTHONPATH=/path/to/Reelcase python -m reelcase.blackbox.workbench run workbench.json \
+  --root "$GITHUB_WORKSPACE" --format junit --output test-results/reelcase.xml \
+  --no-snapshot-write
+```
+
+JSON 顶层字段：`schema_version`、`manifest`、`snapshot_writes_enabled`、`summary`（`total`、`passed`、`failed`）、`duration_seconds`、`results`。每个 result 固定包含 `name`、`status`、`passed`、`duration_seconds`、`run_dir`、`checks`、`ref_check`、`exception`、`error`。
 
 ### 回放执行语义
 
