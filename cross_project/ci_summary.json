@@ -1,0 +1,20 @@
+{
+  "schema": "reelcase-ci-summary-v1",
+  "overall": "PASS",
+  "dominant_category": "PASS",
+  "classification": [],
+  "counts": {
+    "total": 1,
+    "passed": 1,
+    "failed": 0
+  },
+  "cases": [
+    {
+      "case": "portable-workbench",
+      "category": "PASS",
+      "evidence": "退出码 0 且无 FAIL 行",
+      "hint": "",
+      "matched": false
+    }
+  ]
+}

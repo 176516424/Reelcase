@@ -9,6 +9,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - [字段级比对] `expect.return` 新增三项比对规则：`ignore_fields`（点号路径，支持 `*` 通配，从期望与实际同时剔除）、`unordered`（指定路径的 list 按稳定 canonical 键排序后比对，保留重复元素）、`comparator: semantic_json`（tuple/list 视为同一 JSON 数组、严格区分数字与布尔、dict 键序无关；字符串仍大小写敏感）。失败详情展示被忽略字段与归一化前后差异，避免规则被误认为静默放松。默认 `exact` 行为与旧版完全一致。/ Field-level comparison rules for return assertions with negative-control tests.
 - [跨项目引用修复] 把 `cross_project/` 中已失效的 `09_通用黑盒回放框架` 引用重定向到 `reelcase-vscode/reelcase/blackbox/`，并重算 SHA256；恢复 34/34 矩阵。/ Redirected stale cross-project refs to the in-repo framework and refreshed SHA-256.
 
+## [0.19.0] - 2026-12-06
+
+### Added
+- [CI 失败归因] 新增 `cross_project/classify.py`：把失败归入 environment / tool / case_diff 三类，按优先级短路并给出证据与可执行 hint；`reelcase-ci-summary-v1` 结构化摘要 + 语义退出码（0 全绿 / 2 案例差异 / 3 环境 / 4 工具）。CI 新增 `ci_verify.py` 步骤，据此分别处理环境重试与工具报警。/ Structured CI failure attribution with semantic exit codes.
+
 ## [Unreleased]
 
 ### Planned

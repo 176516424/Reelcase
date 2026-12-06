@@ -99,6 +99,12 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
         run: python -m reelcase.blackbox.workbench run
 
+      - name: Replay with failure attribution (v0.19.0)
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python cross_project/ci_verify.py
+
       - name: Build VSIX
         env:
           PYTHONDONTWRITEBYTECODE: "1"

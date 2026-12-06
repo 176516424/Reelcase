@@ -281,6 +281,24 @@ if __name__ == "__main__":
         "checks": checks,
         "all_verified": all(c["verified"] for c in checks),
     }
+    # v0.19.0：附加 CI 失败归因摘要（若 check 有失败）。不影响既有 checks 结构。
+    try:
+        import classify as _classify
+        failed_checks = [c for c in checks if not c.get("verified", False)]
+        if failed_checks:
+            result["ci_summary"] = _classify.build_summary(
+                [
+                    {
+                        "name": c.get("scenario", "?"),
+                        "stdout": json.dumps(c, ensure_ascii=False),
+                        "returncode": 0 if c.get("verified") else 1,
+                    }
+                    for c in failed_checks
+                ],
+                total=len(checks),
+            )
+    except Exception as exc:  # 归因失败不应破坏原有验证产物
+        result["ci_summary_error"] = f"{type(exc).__name__}: {exc}"
     (OUT / "verification.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False, indent=2))
