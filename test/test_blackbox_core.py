@@ -151,6 +151,126 @@ class BlackboxCoreTest(unittest.TestCase):
         self.assertIn("[PASS] second", output)
         self.assertIn("汇总: 1/2 通过", output)
 
+    def test_workbench_json_report_runs_against_external_workspace_root(self):
+        """CI 根目录模式应解析相对 manifest/refs/源码并输出稳定 JSON。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text(
+                "def add(a, b):\n    return a + b\n", encoding="utf-8"
+            )
+            (root / "refs.json").write_text(
+                json.dumps({"schema_version": "refs-v1", "refs": []}),
+                encoding="utf-8",
+            )
+            manifest = {
+                "schema_version": workbench.SCHEMA_VERSION,
+                "name": "外部 CI 工作区",
+                "refs": "refs.json",
+                "entries": [
+                    {
+                        "name": "加法通过",
+                        "path": "calc.py",
+                        "kind": "ast_function",
+                        "symbol": "add",
+                        "inputs": {"a": 2, "b": 3},
+                        "expect": {"return": {"equals": 5}},
+                    },
+                    {
+                        "name": "断言失败",
+                        "path": "calc.py",
+                        "kind": "ast_function",
+                        "symbol": "add",
+                        "inputs": {"a": 2, "b": 3},
+                        "expect": {"return": {"equals": 6}},
+                    },
+                    {
+                        "name": "快照缺失只读",
+                        "path": "calc.py",
+                        "kind": "ast_function",
+                        "symbol": "add",
+                        "inputs": {"a": 2, "b": 3},
+                        "expect": {"snapshot": True},
+                    },
+                ],
+                "options": {},
+            }
+            (root / "workbench.json").write_text(
+                json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                validate_rc = workbench.main([
+                    "validate", "workbench.json", "--root", str(root)
+                ])
+            with contextlib.redirect_stdout(io.StringIO()) as captured:
+                rc = workbench.main([
+                    "run", "workbench.json", "--root", str(root), "--format", "json",
+                    "--no-snapshot-write",
+                ])
+
+        payload = json.loads(captured.getvalue())
+        self.assertEqual(validate_rc, 0)
+        self.assertEqual(rc, 1)
+        self.assertEqual(payload["schema_version"], "workbench-run-v1")
+        self.assertEqual(payload["manifest"], "外部 CI 工作区")
+        self.assertFalse(payload["snapshot_writes_enabled"])
+        self.assertEqual(payload["summary"], {"total": 3, "passed": 1, "failed": 2})
+        self.assertEqual(
+            [item["status"] for item in payload["results"]],
+            ["passed", "failed", "failed"],
+        )
+        self.assertTrue(payload["results"][0]["checks"][0]["passed"])
+        self.assertFalse((root / "snapshots" / "快照缺失只读.snapshot.json").exists())
+        self.assertEqual(workbench.ROOT, ROOT)
+        self.assertEqual(paths.ROOT, ROOT)
+
+    def test_workbench_junit_file_counts_entry_exceptions_as_errors(self):
+        """JUnit 文件写入原子路径，异常逐例隔离并计入 errors。"""
+        import xml.etree.ElementTree as ET
+
+        manifest_data = {
+            "schema_version": workbench.SCHEMA_VERSION,
+            "name": "CI XML", "refs": [],
+            "entries": [
+                {"name": "passed", "path": "calc.py", "kind": "ast_function", "symbol": "add"},
+                {"name": "异常例", "path": "calc.py", "kind": "ast_function", "symbol": "add"},
+            ],
+            "options": {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "calc.py").write_text("def add():\n    return 1\n", encoding="utf-8")
+            (root / "workbench.json").write_text(
+                json.dumps(manifest_data, ensure_ascii=False), encoding="utf-8"
+            )
+            with mock.patch.object(
+                harness,
+                "run_scenario",
+                side_effect=[
+                    {"passed": True, "run_dir": "run-1", "checks": [], "report": {}},
+                    RuntimeError("simulated crash\x00"),
+                ],
+            ), contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                rc = workbench.main([
+                    "run", "workbench.json", "--root", str(root),
+                    "--format", "junit", "--output", "test-results/reelcase.xml",
+                ])
+            report_path = root / "test-results" / "reelcase.xml"
+            report = ET.parse(report_path).getroot()
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("报告已写入", stderr.getvalue())
+        self.assertEqual(report.tag, "testsuite")
+        self.assertEqual(report.attrib["tests"], "2")
+        self.assertEqual(report.attrib["failures"], "0")
+        self.assertEqual(report.attrib["errors"], "1")
+        self.assertEqual(report.find("testcase[@name='passed']").findall("*"), [])
+        error = report.find("testcase[@name='异常例']/error")
+        self.assertIsNotNone(error)
+        self.assertIn("simulated crash", error.text)
+        self.assertIn("\ufffd", error.text)
+
     def test_cli_all_with_every_scenario_skipped_fails(self):
         original = (cli._scenario_files, cli.is_private_scenario, cli.include_private)
         try:
@@ -1489,6 +1609,35 @@ class RecorderTest(unittest.TestCase):
             checks = assertions.evaluate({"snapshot": True}, context3)
             self.assertTrue(checks[0]["passed"])
             self.assertIn("基线已重建", checks[0]["detail"])
+
+    def test_snapshot_write_disabled_prevents_create_and_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_dir = Path(tmp) / "snapshots"
+            baseline = snap_dir / "ci_case.snapshot.json"
+            context = {
+                "return_value": {"value": 1},
+                "exception": None,
+                "snapshot": {
+                    "dir": snap_dir,
+                    "case": "ci_case",
+                    "write_enabled": False,
+                },
+            }
+            checks = assertions.evaluate({"snapshot": True}, context)
+            self.assertFalse(checks[0]["passed"])
+            self.assertIn("未创建", checks[0]["detail"])
+            self.assertFalse(baseline.exists())
+
+            snap_dir.mkdir()
+            baseline.write_text('{"value": 0}\n', encoding="utf-8")
+            original = baseline.read_text(encoding="utf-8")
+            refresh_context = dict(context)
+            refresh_context["return_value"] = {"value": 1}
+            refresh_context["snapshot"] = dict(context["snapshot"], refresh=True)
+            checks = assertions.evaluate({"snapshot": True}, refresh_context)
+            self.assertFalse(checks[0]["passed"])
+            self.assertIn("禁止刷新", checks[0]["detail"])
+            self.assertEqual(baseline.read_text(encoding="utf-8"), original)
 
     def test_schema_accepts_snapshot_and_scrubbers(self):
         scene = scene_loader.validate({

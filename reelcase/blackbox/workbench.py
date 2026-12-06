@@ -2,9 +2,10 @@
 
 零第三方依赖，标准库实现。清单（workbench.json）才是源，CLI 只做四件事：
     python workbench.py init [清单]                 从模板生成清单
-    python workbench.py validate [清单]             只校验，不跑目标代码
+    python workbench.py validate [清单] [--root DIR] 只校验，不跑目标代码
     python workbench.py register-ref <path>         登记引用（计算 SHA256，不复制源码）
-    python workbench.py run [清单] [--allow-sha256-mismatch]
+    python workbench.py run [清单] [--root DIR] [--format text|json|junit]
+                            [--output 报告] [--no-snapshot-write]
                                                     按清单顺序跑真实目标代码
 
 引用规则：框架内相对路径直接可用；绝对路径必须已登记（refs.json）且指纹一致，
@@ -21,6 +22,9 @@ import json
 import shutil
 import sys
 import tempfile
+import time
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import scene_loader
@@ -42,6 +46,38 @@ TARGET_KINDS = {"ast_function", "import_call", "subprocess"}
 
 class ManifestError(ValueError):
     """工作台清单或引用登记不合法。"""
+
+
+@contextmanager
+def _workspace_root(root=None):
+    """临时将 CLI 路径锚定到用户工作区，退出时恢复模块状态。"""
+    global ROOT, REFS_FILE, TEMPLATE, DEFAULT_MANIFEST
+    if root is None:
+        yield ROOT
+        return
+
+    new_root = Path(root).expanduser().resolve()
+    if not new_root.is_dir():
+        raise ManifestError(f"工作区根目录不存在或不是目录: {new_root}")
+
+    old_root = ROOT
+    old_refs_file = REFS_FILE
+    old_template = TEMPLATE
+    old_manifest = DEFAULT_MANIFEST
+    old_paths_root = paths.ROOT
+    try:
+        ROOT = new_root
+        REFS_FILE = new_root / "refs.json"
+        TEMPLATE = new_root / "templates" / "workbench_template.json"
+        DEFAULT_MANIFEST = new_root / "workbench.json"
+        paths.set_root(new_root)
+        yield new_root
+    finally:
+        ROOT = old_root
+        REFS_FILE = old_refs_file
+        TEMPLATE = old_template
+        DEFAULT_MANIFEST = old_manifest
+        paths.set_root(old_paths_root)
 
 
 def _validate_scrubbers(value, label, errors):
@@ -409,14 +445,15 @@ def cmd_init(path=None):
     return 0
 
 
-def cmd_validate(path=None):
-    manifest = load_manifest(path)
-    refs = effective_refs(manifest)
-    print(
-        f"清单校验通过: {manifest['name']} "
-        f"({len(manifest['entries'])} 个入口, {len(refs)} 条引用登记)"
-    )
-    return 0
+def cmd_validate(path=None, root=None):
+    with _workspace_root(root):
+        manifest = load_manifest(path)
+        refs = effective_refs(manifest)
+        print(
+            f"清单校验通过: {manifest['name']} "
+            f"({len(manifest['entries'])} 个入口, {len(refs)} 条引用登记)"
+        )
+        return 0
 
 
 def cmd_register_ref(path):
@@ -525,38 +562,206 @@ def _print_result(name, result):
         )
 
 
-def cmd_run(path=None, allow_override=False):
+RUN_REPORT_SCHEMA = "workbench-run-v1"
+
+
+def _run_record(name, result=None, error=None, duration_seconds=0.0):
+    """将单入口执行结果归一化为稳定、JSON 可序列化的契约。"""
+    result = result or {}
+    report = result.get("report")
+    report = report if isinstance(report, dict) else {}
+    checks = []
+    for check in result.get("checks") or []:
+        checks.append({
+            "name": str(check.get("name", "check")),
+            "passed": bool(check.get("passed", False)),
+            "detail": str(check.get("detail", "")),
+        })
+    passed = bool(result.get("passed", False)) and error is None
+    normalized_error = None
+    if error is not None:
+        normalized_error = {
+            "type": type(error).__name__,
+            "message": str(error),
+        }
+    run_dir = result.get("run_dir")
+    return {
+        "name": str(name),
+        "status": "passed" if passed else "failed",
+        "passed": passed,
+        "duration_seconds": round(float(duration_seconds), 3),
+        "run_dir": str(run_dir) if run_dir is not None else None,
+        "checks": checks,
+        "ref_check": report.get("ref_check"),
+        "exception": str(report["exception"]) if report.get("exception") is not None else None,
+        "error": normalized_error,
+    }
+
+
+def _run_report(manifest, records, snapshot_writes_enabled=True):
+    total = len(records)
+    passed = sum(1 for record in records if record["passed"])
+    return {
+        "schema_version": RUN_REPORT_SCHEMA,
+        "manifest": manifest["name"],
+        "snapshot_writes_enabled": bool(snapshot_writes_enabled),
+        "summary": {
+            "total": total,
+            "passed": passed,
+            "failed": total - passed,
+        },
+        "duration_seconds": round(
+            sum(record["duration_seconds"] for record in records), 3
+        ),
+        "results": records,
+    }
+
+
+def _xml_safe(value):
+    """替换 XML 1.0 不允许的码点，避免异常文本破坏整个 JUnit 文件。"""
+    def valid(codepoint):
+        return (
+            codepoint in (0x9, 0xA, 0xD)
+            or 0x20 <= codepoint <= 0xD7FF
+            or 0xE000 <= codepoint <= 0xFFFD
+            or 0x10000 <= codepoint <= 0x10FFFF
+        )
+
+    return "".join(char if valid(ord(char)) else "\uFFFD" for char in str(value))
+
+
+def _junit_report(payload):
+    records = payload["results"]
+    failures = sum(1 for record in records if not record["passed"] and record["error"] is None)
+    errors = sum(1 for record in records if record["error"] is not None)
+    suite = ET.Element("testsuite", {
+        "name": _xml_safe(payload["manifest"]),
+        "tests": str(len(records)),
+        "failures": str(failures),
+        "errors": str(errors),
+        "skipped": "0",
+        "time": f"{payload['duration_seconds']:.3f}",
+    })
+    for record in records:
+        case = ET.SubElement(suite, "testcase", {
+            "classname": _xml_safe(payload["manifest"]),
+            "name": _xml_safe(record["name"]),
+            "time": f"{record['duration_seconds']:.3f}",
+        })
+        if record["passed"]:
+            continue
+        details = []
+        if record["error"] is not None:
+            details.append(_xml_safe(
+                f"{record['error']['type']}: {record['error']['message']}"
+            ))
+        if record["exception"]:
+            details.append(_xml_safe(f"exception: {record['exception']}"))
+        details.extend(
+            _xml_safe(f"{check['name']}: {check['detail']}")
+            for check in record["checks"] if not check["passed"]
+        )
+        message = details[0] if details else "replay failed"
+        tag = "error" if record["error"] is not None else "failure"
+        element = ET.SubElement(case, tag, {"message": message})
+        element.text = "\n".join(details) or message
+    # ASCII output keeps stdout portable on Windows consoles; XML character
+    # references preserve non-ASCII case names for parsers.
+    body = ET.tostring(suite, encoding="us-ascii").decode("ascii")
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + body + "\n"
+
+
+def _serialize_run_report(payload, report_format):
+    if report_format == "json":
+        return json.dumps(payload, ensure_ascii=True, indent=2) + "\n"
+    if report_format == "junit":
+        return _junit_report(payload)
+    raise ManifestError(f"不支持的报告格式: {report_format}")
+
+
+def cmd_run(
+    path=None,
+    allow_override=False,
+    report_format="text",
+    output=None,
+    root=None,
+    no_snapshot_write=False,
+):
     from . import harness
-    manifest = load_manifest(path)
-    refs = effective_refs(manifest)
-    default_override = bool(manifest["options"].get("allow_sha256_mismatch", False))
-    allow = default_override or allow_override
-    results = []
-    for index, entry in enumerate(manifest["entries"], start=1):
-        name = entry.get("name") or entry.get("scenario") or entry.get("path") or f"entry_{index}"
-        tmp_dir = None
-        try:
-            scene_path, ref_check, tmp_dir = _scene_for_entry(
-                entry, index, manifest["options"], refs, allow
-            )
-            result = harness.run_scenario(
-                str(scene_path), root=ROOT, ref_check=ref_check
-            )
-            _print_result(name, result)
-            results.append(bool(result["passed"]))
-        except ManifestError as exc:
-            print(f"[FAIL] {name}: {exc}")
-            results.append(False)
-        except Exception as exc:  # noqa: BLE001 - isolate failures to this entry
-            print(f"[FAIL] {name}: {type(exc).__name__}: {exc}")
-            results.append(False)
-        finally:
-            if tmp_dir is not None:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-    passed = sum(results)
-    total = len(manifest["entries"])
-    print(f"汇总: {passed}/{total} 通过")
-    return 0 if passed == total else 1
+
+    if report_format not in {"text", "json", "junit"}:
+        raise ManifestError(f"不支持的报告格式: {report_format}")
+    if output and report_format == "text":
+        raise ManifestError("--output 仅适用于 --format json 或 --format junit")
+
+    with _workspace_root(root):
+        manifest = load_manifest(path)
+        if output:
+            report_target = _resolve(output, ROOT).resolve()
+            manifest_target = (
+                _resolve(path, ROOT) if path else DEFAULT_MANIFEST
+            ).resolve()
+            if report_target == manifest_target:
+                raise ManifestError("报告输出文件不能覆盖工作台清单")
+
+        refs = effective_refs(manifest)
+        default_override = bool(manifest["options"].get("allow_sha256_mismatch", False))
+        allow = default_override or allow_override
+        records = []
+        for index, entry in enumerate(manifest["entries"], start=1):
+            name = entry.get("name") or entry.get("scenario") or entry.get("path") or f"entry_{index}"
+            tmp_dir = None
+            started = time.perf_counter()
+            result = None
+            error = None
+            try:
+                scene_path, ref_check, tmp_dir = _scene_for_entry(
+                    entry, index, manifest["options"], refs, allow
+                )
+                result = harness.run_scenario(
+                    str(scene_path),
+                    root=ROOT,
+                    ref_check=ref_check,
+                    snapshot_write_enabled=not no_snapshot_write,
+                )
+                if report_format == "text":
+                    _print_result(name, result)
+            except Exception as exc:  # noqa: BLE001 - isolate failures to this entry
+                error = exc
+                if report_format == "text":
+                    if isinstance(exc, ManifestError):
+                        print(f"[FAIL] {name}: {exc}")
+                    else:
+                        print(f"[FAIL] {name}: {type(exc).__name__}: {exc}")
+            finally:
+                if tmp_dir is not None:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+            records.append(_run_record(
+                name,
+                result=result,
+                error=error,
+                duration_seconds=time.perf_counter() - started,
+            ))
+
+        payload = _run_report(
+            manifest, records, snapshot_writes_enabled=not no_snapshot_write
+        )
+        if report_format == "text":
+            print(f"汇总: {payload['summary']['passed']}/{payload['summary']['total']} 通过")
+        else:
+            serialized = _serialize_run_report(payload, report_format)
+            if output:
+                target = _resolve(output, ROOT)
+                try:
+                    atomic_write_text(target, serialized)
+                except OSError as exc:
+                    print(f"ERROR: 报告写入失败 {target}: {exc}", file=sys.stderr)
+                    return 1
+                print(f"报告已写入: {target}", file=sys.stderr)
+            else:
+                print(serialized, end="")
+
+        return 0 if payload["summary"]["failed"] == 0 else 1
 
 
 # ------------------------------------------------------------- refs-status
@@ -735,8 +940,10 @@ def main(argv=None):
     sub.add_parser("init", help="从模板生成清单").add_argument(
         "manifest", nargs="?", default=None
     )
-    sub.add_parser("validate", help="只校验，不跑目标代码").add_argument(
-        "manifest", nargs="?", default=None
+    validate_parser = sub.add_parser("validate", help="只校验，不跑目标代码")
+    validate_parser.add_argument("manifest", nargs="?", default=None)
+    validate_parser.add_argument(
+        "--root", help="用户工作区根目录；清单、refs 和目标路径相对此目录解析"
     )
     sub.add_parser("refs-status", help="只读输出清单入口与引用登记状态").add_argument(
         "manifest", nargs="?", default=None
@@ -747,6 +954,20 @@ def main(argv=None):
     run_parser.add_argument(
         "--allow-sha256-mismatch", action="store_true",
         help="显式允许指纹失配覆盖（报告仍标记 mismatch）",
+    )
+    run_parser.add_argument(
+        "--root", help="用户工作区根目录；清单、refs 和目标路径相对此目录解析"
+    )
+    run_parser.add_argument(
+        "--format", choices=("text", "json", "junit"), default="text",
+        help="结果格式；默认 text，CI 常用 junit",
+    )
+    run_parser.add_argument(
+        "--output", help="报告文件；相对路径基于 --root，且仅适用于 json/junit"
+    )
+    run_parser.add_argument(
+        "--no-snapshot-write", action="store_true",
+        help="CI 安全模式：缺失快照或 refresh 时失败，不创建/覆盖基线",
     )
     diff_parser = sub.add_parser(
         "diff", help="同一清单分别对 old/new 根回放，报告行为差异"
@@ -759,13 +980,20 @@ def main(argv=None):
         if args.command == "init":
             return cmd_init(args.manifest)
         if args.command == "validate":
-            return cmd_validate(args.manifest)
+            return cmd_validate(args.manifest, root=args.root)
         if args.command == "refs-status":
             return cmd_refs_status(args.manifest)
         if args.command == "register-ref":
             return cmd_register_ref(args.path)
         if args.command == "run":
-            return cmd_run(args.manifest, args.allow_sha256_mismatch)
+            return cmd_run(
+                args.manifest,
+                args.allow_sha256_mismatch,
+                report_format=args.format,
+                output=args.output,
+                root=args.root,
+                no_snapshot_write=args.no_snapshot_write,
+            )
         if args.command == "diff":
             from .diff_replay import cmd_diff
             return cmd_diff(args.manifest, args.old_root, args.new_root)
