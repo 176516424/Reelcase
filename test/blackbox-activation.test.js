@@ -624,9 +624,12 @@ test('快照 diff URI 编码 Case 名；relocate 清空旧状态并重建 watche
   }
 });
 
-test('package.json：版本 0.17.7、命令激活事件与 running 守卫声明齐全', () => {
+test('package.json：版本与 core 一致、命令激活事件与 running 守卫声明齐全', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.17.7');
+  const initText = fs.readFileSync(path.join(EXT_ROOT, 'reelcase', '__init__.py'), 'utf8');
+  const coreMatch = initText.match(/__version__\s*=\s*["']([^"']+)["']/);
+  assert.ok(coreMatch, '无法从 reelcase/__init__.py 读取 __version__');
+  assert.equal(pkg.version, coreMatch[1], 'package.json 与 core __version__ 漂移');
   for (const cmd of [
     'blackbox.generateWorkbench', 'blackbox.resyncCases', 'blackbox.healStub',
     'blackbox.driftAnalyze', 'blackbox.triageFailures', 'blackbox.blessCase',

@@ -181,6 +181,22 @@ PRESETS: dict[str, dict] = {
 
 
 @dataclass
+class AIUsage:
+    """单次 AI 调用的 token 计量；usage 由服务端返回，缺失时给出粗估。"""
+    profile: str = ""
+    model: str = ""
+    stage: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated: bool = False
+    elapsed_ms: int = 0
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
 class AIProfile:
     name: str
     base_url: str
@@ -194,6 +210,8 @@ class AIProfile:
     timeout: int = 120
     note: str = ""
     extra_body: dict = field(default_factory=dict)  # 透传 OpenAI 兼容扩展字段（如关思考）
+    max_tokens_per_run: int = 0      # 单次调用 token 预算上限；0=不限
+    max_tokens_per_session: int = 0  # 会话累计 token 预算上限；0=不限
 
     def model_for(self, stage: str) -> str:
         """按阶段选模型（分层模型），未设置则回退到主 model。"""
@@ -210,6 +228,17 @@ class AIConfig:
     profiles: dict[str, AIProfile] = field(default_factory=dict)
     # 载入坏文件且无可用 .bak 时的标记，供 UI 显示；非 force 时禁止 save 覆盖
     load_error: str = ""
+    # 跨档降级顺序：active 用尽后依次尝试这里的 profile 名（须在 profiles 中存在）
+    fallback_profiles: list[str] = field(default_factory=list)
+
+    def resolve_fallbacks(self, active: str | None = None) -> list[AIProfile]:
+        """返回 [active, *fallbacks]，去重且跳过不存在的名字。"""
+        name = active or self.active
+        order: list[str] = []
+        for candidate in [name, *self.fallback_profiles]:
+            if candidate and candidate in self.profiles and candidate not in order:
+                order.append(candidate)
+        return [self.profiles[n] for n in order]
 
     # ---------- 持久化 ----------
     def save(self, path: Path | None = None, *, force: bool = False) -> Path:
@@ -223,6 +252,8 @@ class AIConfig:
             "active": self.active,
             "profiles": {k: asdict(v) for k, v in self.profiles.items()},
         }
+        if self.fallback_profiles:
+            data["fallback_profiles"] = list(self.fallback_profiles)
         try:
             payload = json.dumps(data, ensure_ascii=False, indent=2)
         except (TypeError, ValueError) as e:
@@ -270,7 +301,16 @@ class AIConfig:
             except TypeError as exc:
                 print(f"警告：配置档 {k!r} 字段非法（{exc}），已跳过。", file=sys.stderr)
         active = data.get("active", "")
-        return cls(active=active if isinstance(active, str) else "", profiles=profiles)
+        raw_fallbacks = data.get("fallback_profiles", [])
+        fallbacks = (
+            [n for n in raw_fallbacks if isinstance(n, str)]
+            if isinstance(raw_fallbacks, list) else []
+        )
+        return cls(
+            active=active if isinstance(active, str) else "",
+            profiles=profiles,
+            fallback_profiles=fallbacks,
+        )
 
     @classmethod
     def _recover(cls, path: Path, reason: str) -> "AIConfig":
@@ -377,10 +417,54 @@ def _is_model_error(exc: BaseException) -> bool:
     return any(hint in msg for hint in _MODEL_ERROR_HINTS)
 
 
+def _extract_usage(result: dict, profile: AIProfile, stage: str,
+                   elapsed_ms: int, messages: list[dict], text: str) -> AIUsage:
+    """从 OpenAI 兼容响应提取 usage；缺失时按字符粗估并标记 estimated。"""
+    raw = result.get("usage") if isinstance(result, dict) else None
+    if isinstance(raw, dict):
+        prompt = int(raw.get("prompt_tokens") or 0)
+        completion = int(raw.get("completion_tokens") or 0)
+        total = int(raw.get("total_tokens") or (prompt + completion))
+        return AIUsage(
+            profile=profile.name, model=profile.model_for(stage), stage=stage,
+            prompt_tokens=prompt, completion_tokens=completion, total_tokens=total,
+            estimated=False, elapsed_ms=elapsed_ms,
+        )
+    # 粗估：中文/多数非 ASCII 约 1 字符 1 token，ASCII 约 4 字符 1 token
+    def _rough(text_value: str) -> int:
+        if not text_value:
+            return 0
+        non_ascii = sum(1 for ch in text_value if ord(ch) > 127)
+        ascii_n = len(text_value) - non_ascii
+        return non_ascii + (ascii_n // 4 + 1)
+    prompt = sum(_rough(str(m.get("content", ""))) for m in messages)
+    completion = _rough(text)
+    return AIUsage(
+        profile=profile.name, model=profile.model_for(stage), stage=stage,
+        prompt_tokens=prompt, completion_tokens=completion,
+        total_tokens=prompt + completion, estimated=True, elapsed_ms=elapsed_ms,
+    )
+
+
+def record_usage(profile: AIProfile, text: str, usage: AIUsage,
+                 usage_out: list[AIUsage] | None = None) -> str:
+    """记录 usage 并执行单次 token 预算闸门；返回原文本。"""
+    if usage_out is not None:
+        usage_out.append(usage)
+    cap = profile.max_tokens_per_run
+    if cap > 0 and usage.total_tokens > cap:
+        raise AIError(
+            f"单次 token 预算超限：{usage.total_tokens} > {cap}"
+            f"（模型 {usage.model}，profile {profile.name}）"
+        )
+    return text
+
+
 def chat(profile: AIProfile, messages: list[dict], *, stage: str = "generator",
          temperature: float | None = None, max_tokens: int | None = None,
          response_format: dict | None = None,
-         fallback_model: str | None = None) -> str:
+         fallback_model: str | None = None,
+         usage_out: list[AIUsage] | None = None) -> str:
     """调用 OpenAI 兼容 /chat/completions，返回 assistant 文本。
 
     response_format={"type":"json_object"} 时要求服务端返回 JSON
@@ -414,7 +498,8 @@ def chat(profile: AIProfile, messages: list[dict], *, stage: str = "generator",
             payload.update(profile.extra_body)
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-    def _request(use_model: str) -> str:
+    def _request(use_model: str) -> tuple[str, AIUsage]:
+        started = time.monotonic()
         req = urllib.request.Request(url, data=_body(use_model),
                                      headers=headers, method="POST")
         state: dict = {"resp": None, "timed_out": False}
@@ -473,22 +558,74 @@ def chat(profile: AIProfile, messages: list[dict], *, stage: str = "generator",
             timer.cancel()
 
         try:
-            return result["choices"][0]["message"]["content"] or ""
+            text = result["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError) as e:
             raise AIError(f"返回结构异常：{str(result)[:300]}") from e
+        usage = _extract_usage(
+            result, profile, stage, int((time.monotonic() - started) * 1000),
+            messages, text,
+        )
+        return text, usage
+
+    def _record(text: str, usage: AIUsage) -> str:
+        return record_usage(profile, text, usage, usage_out)
 
     try:
-        return _request(model)
+        text, usage = _request(model)
+        return _record(text, usage)
     except AIError as exc:
         if fallback_model and fallback_model != model and _is_model_error(exc):
             try:
-                return _request(fallback_model)
+                text, usage = _request(fallback_model)
+                return _record(text, usage)
             except AIError as exc2:
                 raise AIError(
                     f"{exc2}（分层模型 {model} 返回 404/invalid model，"
                     f"已回退主 model {fallback_model} 仍失败）"
                 ) from exc2
         raise
+
+
+def chat_with_fallback(config: AIConfig, messages: list[dict], *,
+                       stage: str = "generator", usage_out: list[AIUsage] | None = None,
+                       temperature: float | None = None, max_tokens: int | None = None,
+                       response_format: dict | None = None,
+                       active: str | None = None,
+                       session_used: int = 0) -> str:
+    """跨 profile 降级调用：active 用尽后按 config.fallback_profiles 依次尝试。
+
+    每个 profile 内部仍走 chat()（含同档 404 分层模型回退）。
+    只有所有 profile 都失败才抛 AIError，错误信息含每个 profile 的失败原因。
+    session_used 为调用方累计已用 token；若任一 profile 设置了
+    max_tokens_per_session 且 session_used + 本次预算超限，则跳过该 profile。
+    """
+    profiles = config.resolve_fallbacks(active)
+    if not profiles:
+        raise AIError("没有可用的 AI profile（检查 active 与 fallback_profiles）")
+    errors: list[str] = []
+    for idx, profile in enumerate(profiles):
+        cap = profile.max_tokens_per_session
+        if cap > 0 and session_used >= cap:
+            errors.append(f"{profile.name}: 会话预算已用尽（{session_used}/{cap}）")
+            print(f"[AI 降级] 跳过 {profile.name}：会话预算已用尽（{session_used}/{cap}）",
+                  file=sys.stderr)
+            continue
+        try:
+            # 单次 profile 的 usage 先收集到局部，成功后再并入外部 usage_out
+            local_usage: list[AIUsage] = []
+            text = chat(profile, messages, stage=stage,
+                        temperature=temperature, max_tokens=max_tokens,
+                        response_format=response_format, usage_out=local_usage)
+            if usage_out is not None:
+                usage_out.extend(local_usage)
+            if idx > 0:
+                print(f"[AI 降级] 已切到 profile {profile.name}（第 {idx + 1} 档）",
+                      file=sys.stderr)
+            return text
+        except AIError as exc:
+            errors.append(f"{profile.name}: {exc}")
+            print(f"[AI 降级] {profile.name} 失败：{exc}", file=sys.stderr)
+    raise AIError("所有 AI profile 均失败 → " + " | ".join(errors))
 
 
 def strip_code_fence(text: str) -> str:

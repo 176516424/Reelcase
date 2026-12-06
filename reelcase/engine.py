@@ -146,16 +146,44 @@ Failures:
 
 class Reelcase:
     def __init__(self, profile: aiconfig.AIProfile, *, rounds: int = 3,
-                 verbose: bool = True, keep_on_disk: bool = False):
+                 verbose: bool = True, keep_on_disk: bool = False,
+                 config: aiconfig.AIConfig | None = None):
         self.profile = profile
         self.rounds = max(1, rounds)
         self.verbose = verbose
         self.keep_on_disk = keep_on_disk
+        # v0.20.0：可选 config 启用跨 profile 降级；不传时行为完全兼容旧版
+        self.config = config
+        self.usage: list[aiconfig.AIUsage] = []
         self.source_bug_reports: list[dict] = []
 
     def log(self, msg: str):
         if self.verbose:
             print(msg, flush=True)
+
+    def _call_ai(self, messages: list[dict], *, stage: str,
+                 max_tokens: int | None = None) -> str:
+        """AI 调用入口：有 config 走跨档降级，否则单 profile（旧行为）。"""
+        if self.config is None:
+            return aiconfig.chat(
+                self.profile, messages, stage=stage,
+                max_tokens=max_tokens, usage_out=self.usage,
+            )
+        session_used = sum(u.total_tokens for u in self.usage)
+        return aiconfig.chat_with_fallback(
+            self.config, messages, stage=stage, max_tokens=max_tokens,
+            usage_out=self.usage, session_used=session_used,
+        )
+
+    def usage_summary(self) -> dict:
+        """返回本次会话的 token 汇总，供报告/UI 展示。"""
+        total = sum(u.total_tokens for u in self.usage)
+        return {
+            "calls": len(self.usage),
+            "total_tokens": total,
+            "estimated": any(u.estimated for u in self.usage),
+            "by_profile": sorted({u.profile for u in self.usage if u.profile}),
+        }
 
     def generate(self, source_path: str | Path, output_path: str | Path | None = None,
                  test_root: str | Path | None = None) -> dict:
@@ -169,10 +197,10 @@ class Reelcase:
         # ② 规划
         plan_prompt = build_plan_prompt(analysis)
         try:
-            plan_raw = aiconfig.chat(self.profile, [
+            plan_raw = self._call_ai([
                 {"role": "system", "content": "You are a test planner. Return only JSON."},
                 {"role": "user", "content": plan_prompt},
-            ], stage="planner", fallback_model=self.profile.model)
+            ], stage="planner")
             plan = aiconfig.extract_json(plan_raw)
         except aiconfig.AIError as e:
             # 规划失败时降级：用 AST 结果直接构造最小 plan
@@ -202,10 +230,10 @@ class Reelcase:
                                            issues=last_issues or None,
                                            failures=last_failures or None)
             try:
-                raw = aiconfig.chat(self.profile, [
+                raw = self._call_ai([
                     {"role": "system", "content": SYSTEM_GENERATE},
                     {"role": "user", "content": prompt},
-                ], stage="generator", fallback_model=self.profile.model)
+                ], stage="generator")
                 test_source = aiconfig.strip_code_fence(raw)
             except aiconfig.AIError as e:
                 return {"ok": False, "written": False,
@@ -331,11 +359,10 @@ class Reelcase:
             return []
         prompt = TRIAGE_PROMPT + json.dumps(failures, ensure_ascii=False)[:5000]
         try:
-            raw = aiconfig.chat(self.profile, [
+            raw = self._call_ai([
                 {"role": "system", "content": "Classify test failures. Return only JSON."},
                 {"role": "user", "content": prompt},
-            ], stage="triage", max_tokens=2048,
-                fallback_model=self.profile.model)
+            ], stage="triage", max_tokens=2048)
             data = aiconfig.extract_json(raw)
             return data.get("triage", []) if isinstance(data, dict) else []
         except aiconfig.AIError:

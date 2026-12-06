@@ -14,6 +14,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Added
 - [CI 失败归因] 新增 `cross_project/classify.py`：把失败归入 environment / tool / case_diff 三类，按优先级短路并给出证据与可执行 hint；`reelcase-ci-summary-v1` 结构化摘要 + 语义退出码（0 全绿 / 2 案例差异 / 3 环境 / 4 工具）。CI 新增 `ci_verify.py` 步骤，据此分别处理环境重试与工具报警。/ Structured CI failure attribution with semantic exit codes.
 
+## [0.20.0] - 2026-12-06
+
+### Added
+- [AI 跨档降级] `AIConfig.fallback_profiles` + `chat_with_fallback()`：active profile 失败后按序切到备用档，每个 profile 内仍保留分层模型 404 回退；`AIUsage` 从响应 usage 提取 token（缺失时粗估并标记），engine 汇总 `usage_summary()`。/
+ Cross-profile AI fallback with token accounting.
+- [预算闸门] `AIProfile.max_tokens_per_run` / `max_tokens_per_session`，超限放弃写盘并给出可行动信息。/
+ Token budget gates.
+- [测试债] 版本测试改为读 `reelcase/__init__.py` 动态比对，不再钉死 0.17.7；已验证版本漂移会被捕获。/
+ Version test now reads core version dynamically.
+
 ## [Unreleased]
 
 ### Planned
