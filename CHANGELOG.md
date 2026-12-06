@@ -3,6 +3,12 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.18.0] - 2026-12-06
+
+### Added
+- [字段级比对] `expect.return` 新增三项比对规则：`ignore_fields`（点号路径，支持 `*` 通配，从期望与实际同时剔除）、`unordered`（指定路径的 list 按稳定 canonical 键排序后比对，保留重复元素）、`comparator: semantic_json`（tuple/list 视为同一 JSON 数组、严格区分数字与布尔、dict 键序无关；字符串仍大小写敏感）。失败详情展示被忽略字段与归一化前后差异，避免规则被误认为静默放松。默认 `exact` 行为与旧版完全一致。/ Field-level comparison rules for return assertions with negative-control tests.
+- [跨项目引用修复] 把 `cross_project/` 中已失效的 `09_通用黑盒回放框架` 引用重定向到 `reelcase-vscode/reelcase/blackbox/`，并重算 SHA256；恢复 34/34 矩阵。/ Redirected stale cross-project refs to the in-repo framework and refreshed SHA-256.
+
 ## [Unreleased]
 
 ### Planned

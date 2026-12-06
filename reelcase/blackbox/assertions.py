@@ -95,6 +95,142 @@ def _match_pattern(message, pattern):
     return pattern in message
 
 
+def _canonical_key(value):
+    """把任意值转成稳定可比键：dict 键序无关，1 与 1.0 视为同一数值。"""
+    if isinstance(value, dict):
+        return tuple(sorted((str(k), _canonical_key(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_canonical_key(v) for v in value)
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return ("num", float(value))
+    if isinstance(value, str):
+        return ("str", value)
+    if value is None:
+        return ("none",)
+    return ("repr", repr(value))
+
+
+def _parse_path(path):
+    """点号路径拆成段；'*' 段保留为通配标记。"""
+    if not isinstance(path, str) or not path:
+        return None
+    return tuple(seg for seg in path.split(".") if seg != "")
+
+
+def _path_matches(segments, target, wildcard):
+    """target 路径是否命中规则 segments；'*' 匹配任意一段。"""
+    if len(segments) != len(target):
+        return False
+    for seg, node in zip(segments, target):
+        if seg == "*":
+            if wildcard:
+                continue
+            return False
+        if seg != str(node):
+            return False
+    return True
+
+
+def _walk_paths(value, prefix=()):
+    """产出 (路径元组, 值) 的所有叶子与容器节点（含根）。"""
+    yield prefix, value
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from _walk_paths(child, prefix + (str(key),))
+    elif isinstance(value, (list, tuple)):
+        for idx, child in enumerate(value):
+            yield from _walk_paths(child, prefix + (str(idx),))
+
+
+def _drop_path(value, segments):
+    """从容器里剔除路径 segments 指向的字段；返回新对象。"""
+    if not segments or not isinstance(value, (dict, list)):
+        return value
+    head = segments[0]
+    rest = segments[1:]
+    if isinstance(value, dict):
+        if head not in value:
+            return value
+        if not rest:
+            result = dict(value)
+            del result[head]
+            return result
+        result = dict(value)
+        result[head] = _drop_path(value[head], rest)
+        return result
+    # list：数字下标或通配
+    result = list(value)
+    indices = range(len(value)) if head == "*" else [int(head)] if head.isdigit() else []
+    for idx in indices:
+        if 0 <= idx < len(value):
+            result[idx] = _drop_path(value[idx], rest) if rest else None
+            if not rest:
+                result[idx] = None
+    return result
+
+
+def _sort_unordered(value, rules):
+    """对规则命中的 list 路径排序（稳定 canonical JSON 键），返回新对象+说明。"""
+    notes = []
+    segments_list = [_parse_path(p) for p in (rules or [])]
+    segments_list = [s for s in segments_list if s]
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            return {k: walk(v, path + (str(k),)) for k, v in node.items()}
+        if isinstance(node, (list, tuple)):
+            item = [walk(v, path + (str(i),)) for i, v in enumerate(node)]
+            hit = any(
+                _path_matches(rule, path, "*" in rule)
+                for rule in segments_list
+            )
+            if hit:
+                before = [repr(v) for v in item]
+                item.sort(key=_canonical_key)
+                after = [repr(v) for v in item]
+                if before != after:
+                    notes.append(f"字段 {'.'.join(path)} 已按集合语义重排")
+            return item
+        return node
+
+    return walk(value, ()), notes
+
+
+def _apply_compare_rules(actual, expected, spec):
+    """应用字段级比对规则；返回 (norm_actual, norm_expected, notes)。"""
+    notes = []
+    a, e = actual, expected
+    ignore = spec.get("ignore_fields") or []
+    if ignore:
+        rules = [_parse_path(p) for p in ignore]
+        rules = [r for r in rules if r]
+        for parsed in rules:
+            wildcard = "*" in parsed
+            for path, _ in list(_walk_paths(a)):
+                if _path_matches(parsed, path, wildcard):
+                    a = _drop_path(a, path)
+                    notes.append(f"实际剔除字段 {'.'.join(path)}")
+            for path, _ in list(_walk_paths(e)):
+                if _path_matches(parsed, path, wildcard):
+                    e = _drop_path(e, path)
+                    notes.append(f"期望剔除字段 {'.'.join(path)}")
+    unordered = spec.get("unordered") or []
+    if unordered:
+        a, na = _sort_unordered(a, unordered)
+        e, ne = _sort_unordered(e, unordered)
+        notes.extend(na)
+        notes.extend(ne)
+    return a, e, notes
+
+
+def _values_equal(actual, expected, comparator):
+    if comparator == "semantic_json":
+        return _canonical_key(actual) == _canonical_key(expected)
+    return actual == expected
+
+
 def _match_return(actual, spec):
     if not isinstance(spec, dict):
         if actual == spec:
@@ -103,10 +239,27 @@ def _match_return(actual, spec):
         return False, detail
     if "equals" in spec:
         expected = spec["equals"]
-        if actual == expected:
-            return True, f"实际 {actual!r}"
+        rules_active = bool(
+            spec.get("ignore_fields") or spec.get("unordered") or spec.get("comparator")
+        )
+        if not rules_active:
+            if actual == expected:
+                return True, f"实际 {actual!r}"
+            detail = (
+                f"期望 equals {expected!r}，实际 {actual!r}\n{_diff_block(expected, actual)}"
+            )
+            return False, detail
+        comparator = spec.get("comparator", "exact")
+        a, e, notes = _apply_compare_rules(actual, expected, spec)
+        passed = _values_equal(a, e, comparator)
+        rule_note = "；".join(notes) if notes else "（规则未触发字段变化）"
+        if passed:
+            return True, f"按比对规则通过（{rule_note}）"
         detail = (
-            f"期望 equals {expected!r}，实际 {actual!r}\n{_diff_block(expected, actual)}"
+            f"期望 equals {expected!r}，实际 {actual!r}"
+            f"\n比对规则：{rule_note}"
+            f"\n归一化后 期望 {e!r}，实际 {a!r}"
+            f"\n{_diff_block(e, a)}"
         )
         return False, detail
     if "contains" in spec:
