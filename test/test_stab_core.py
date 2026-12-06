@@ -168,7 +168,7 @@ class StabCoreTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "sleep.py").write_text(
-                "import time\nprint('started', flush=True)\ntime.sleep(5)\n",
+                "import os, time\nos.write(1, b'started\\xff\\n')\ntime.sleep(5)\n",
                 encoding="utf-8",
             )
             scene = {
@@ -191,6 +191,8 @@ class StabCoreTest(unittest.TestCase):
             elapsed = time.monotonic() - started
             self.assertTrue(result["report"]["timed_out"])
             self.assertLess(elapsed, 3.0, "子进程超时未按进程组及时终止")
+            self.assertIsInstance(result["report"]["stdout"], str)
+            self.assertEqual(result["report"]["stdout"], "started�\n")
             self.assertTrue(
                 any("进程组整体终止" in warning for warning in result["report"]["warnings"])
             )

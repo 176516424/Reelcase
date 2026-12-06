@@ -5,6 +5,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ## [Unreleased]
 
+### Fixed
+- [超时输出类型] Python 的 `TimeoutExpired.stdout/stderr` 在 `Popen(text=True)` 下仍可能是 bytes；现显式按 UTF-8（非法字节替换）归一化后再组装报告，避免超时路径出现 bytes/str 拼接异常。 / Normalize `TimeoutExpired` byte streams before assembling replay reports, preserving partial output and preventing bytes/string concatenation failures.
+
+### Tests
+- 进程组超时回归写入包含非法 UTF-8 的部分输出，验证报告文本仍可生成且输出内容被保留。
+
 ### Planned
 - (open) JS/TS ast_function equivalents.
 

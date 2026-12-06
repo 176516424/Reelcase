@@ -677,8 +677,14 @@ def _run_subprocess(scenario, config, root):
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
-            result["stdout"] = _cap_output(exc.stdout or "", result, "stdout")
-            result["stderr"] = _cap_output(exc.stderr or "", result, "stderr")
+            stdout = exc.stdout
+            stderr = exc.stderr
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode("utf-8", errors="replace")
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            result["stdout"] = _cap_output(stdout or "", result, "stdout")
+            result["stderr"] = _cap_output(stderr or "", result, "stderr")
             return result
         result["stdout"] = _cap_output(stdout, result, "stdout")
         result["stderr"] = _cap_output(stderr, result, "stderr")
