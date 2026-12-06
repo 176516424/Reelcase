@@ -236,6 +236,26 @@ function noisyChild() {
   });
   return child;
 }
+const PROGRESS_INTERPRETER = '<progress-bridge-fixture>';
+function progressChild() {
+  const EventEmitter = require('node:events');
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = { write() {}, end() {}, on() {} };
+  setImmediate(() => {
+    child.stderr.emit('data', Buffer.from('普通进度文本行\n'));
+    child.stderr.emit('data', Buffer.from(JSON.stringify({
+      type: 'progress', op: 'blackbox.runAll', phase: 'executing',
+      index: 7, total: 34, message: 'gcp_joinurl_basic', ts: 1,
+    }) + '\n'));
+    child.stdout.emit('data', Buffer.from(JSON.stringify({
+      ok: true, data: { done: true },
+    }) + '\n'));
+    child.emit('close', 0);
+  });
+  return child;
+}
 const originalLoad = Module._load;
 Module._load = function (request, parent, isMain) {
   if (request === 'vscode') return vscodeMock;
@@ -244,7 +264,9 @@ Module._load = function (request, parent, isMain) {
       ...realChildProcess,
       spawn: (py, args, opts) => (py === NOISY_INTERPRETER
         ? noisyChild()
-        : realChildProcess.spawn(py, args, opts)),
+        : py === PROGRESS_INTERPRETER
+          ? progressChild()
+          : realChildProcess.spawn(py, args, opts)),
     };
   }
   return originalLoad.call(this, request, parent, isMain);
@@ -838,4 +860,31 @@ test('callBridge 解析 stdout 前置业务 print 噪音，取最后一行 JSON�
   // 依赖 bridge 路在 extension.js 中实现的「最后一行 JSON」解析。
   const data = await extension.callBridge({ cmd: 'probe' }, undefined, NOISY_INTERPRETER);
   assert.deepEqual(data, { cmd: 'noisy', parsed_last_line: true });
+});
+
+// ---------------------------------------------------------------- v0.21.0 结构化进度
+test('callBridge 把 NDJSON 进度行解析成第二参数对象', async () => {
+  const seen = [];
+  await extension.callBridge({ cmd: 'probe' }, (text, payload) => seen.push({ text, payload }), PROGRESS_INTERPRETER);
+  const structured = seen.filter((s) => s.payload);
+  assert.equal(structured.length, 1);
+  assert.deepEqual(structured[0].payload, {
+    type: 'progress', op: 'blackbox.runAll', phase: 'executing',
+    index: 7, total: 34, message: 'gcp_joinurl_basic', ts: 1,
+  });
+  assert.match(structured[0].text, /7\/34/);
+  assert.match(structured[0].text, /gcp_joinurl_basic/);
+});
+
+test('callBridge 纯文本进度行仍按原样回调（向后兼容）', async () => {
+  const seen = [];
+  await extension.callBridge({ cmd: 'probe' }, (text, payload) => seen.push({ text, payload }), PROGRESS_INTERPRETER);
+  const plain = seen.filter((s) => !s.payload);
+  assert.equal(plain.length, 1);
+  assert.equal(plain[0].text, '普通进度文本行');
+});
+
+test('callBridge 无 onProgress 回调时结构化进度不报错', async () => {
+  const data = await extension.callBridge({ cmd: 'probe' }, undefined, PROGRESS_INTERPRETER);
+  assert.deepEqual(data, { done: true });
 });

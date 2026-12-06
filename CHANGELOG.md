@@ -24,6 +24,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 - [测试债] 版本测试改为读 `reelcase/__init__.py` 动态比对，不再钉死 0.17.7；已验证版本漂移会被捕获。/
  Version test now reads core version dynamically.
 
+## [0.21.0] - 2026-12-06
+
+### Added
+- [结构化进度] bridge 新增 `emit_progress()`（环境变量 `REELCASE_STRUCTURED_PROGRESS=1` 开启，默认关闭完全兼容），批量回放时把 `[PASS]/[FAIL]` 行转成 NDJSON 进度事件（op/phase/index/total/message）；`extension.js` 解析 NDJSON 并以第二参数回调，纯文本行原样兼容；`blackbox-ui.js` 展示 `7/34` 进度。/ Structured NDJSON progress with backward-compatible text fallback.
+
 ## [Unreleased]
 
 ### Planned

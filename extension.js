@@ -128,7 +128,21 @@ function callBridge(req, onProgress, interpreter) {
       const text = chunk.toString();
       stderr += text;
       if (onProgress) {
-        text.split(/\r?\n/).filter((l) => l.trim()).forEach((l) => onProgress(l));
+        text.split(/\r?\n/).filter((l) => l.trim()).forEach((l) => {
+          // v0.21.0：结构化进度 NDJSON 走第二参数；非 JSON 行按原样传（向后兼容）。
+          let payload = null;
+          if (l.startsWith('{')) {
+            try {
+              const parsed = JSON.parse(l);
+              if (parsed && parsed.type === 'progress') payload = parsed;
+            } catch (_) { /* 非合法 JSON：当作普通文本行 */ }
+          }
+          const human = payload
+            ? `[${payload.phase || 'progress'}] ${payload.index != null && payload.total != null
+                ? `${payload.index}/${payload.total} ` : ''}${payload.message || ''}`
+            : l;
+          onProgress(human, payload);
+        });
       }
     });
     child.on('error', (err) => reject(new Error(`启动 Python 失败（${py}）：${err.message}`)));

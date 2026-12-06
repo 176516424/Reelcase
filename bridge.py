@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import json
 import os
+import time
 import re
 import shutil
 import sys
@@ -506,20 +507,71 @@ def _bb_context(req: dict):
     return cli, harness, workbench
 
 
-def _capture(fn, *args, **kwargs) -> dict:
+def emit_progress(op, phase, index=None, total=None, message=""):
+    """v0.21.0：向 stderr 输出 NDJSON 进度行（默认关闭，完全兼容旧行为）。
+
+    开启方式：环境变量 REELCASE_STRUCTURED_PROGRESS=1。
+    extension.js 的 onProgress 会解析 {"type":"progress",...}，纯文本行仍原样转发。
+    """
+    if os.environ.get("REELCASE_STRUCTURED_PROGRESS", "") != "1":
+        return
+    payload = {
+        "type": "progress", "op": op, "phase": phase,
+        "index": index, "total": total, "message": str(message),
+        "ts": int(time.time()),
+    }
+    try:
+        os.write(2, (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+class _ProgressWriter:
+    """边捕获 stdout 边把 [PASS]/[FAIL] 行转成进度事件。"""
+
+    def __init__(self, sink, op, total):
+        self.sink = sink
+        self.op = op
+        self.total = total
+        self.count = 0
+        self.buffer = ""
+
+    def write(self, text):
+        self.sink.write(text)
+        self.buffer += text
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            stripped = line.strip()
+            if stripped.startswith("[PASS] ") or stripped.startswith("[FAIL] "):
+                self.count += 1
+                name = stripped.split(" ", 2)[1] if len(stripped.split(" ", 2)) > 2 else ""
+                emit_progress(self.op, "executing", self.count, self.total, name)
+
+    def flush(self):
+        try:
+            self.sink.flush()
+        except Exception:
+            pass
+
+
+def _capture(fn, *args, **kwargs):
     """捕获 CLI 的 stdout/stderr 与退出码，供 Node 侧按原 stdout 契约解析。"""
     import contextlib
     import io
 
     out, err = io.StringIO(), io.StringIO()
     code = 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            result = fn(*args, **kwargs)
-            code = int(result or 0)
-        except Exception as exc:  # noqa: BLE001
-            err.write(f"{type(exc).__name__}: {exc}\n")
-            code = 1
+    with contextlib.redirect_stderr(err):
+        # 仅在结构化进度开启时包装 stdout，避免影响旧行为的精确输出
+        stdout_writer = _ProgressWriter(out, "blackbox.runAll", 0) \
+            if os.environ.get("REELCASE_STRUCTURED_PROGRESS", "") == "1" else out
+        with contextlib.redirect_stdout(stdout_writer):
+            try:
+                result = fn(*args, **kwargs)
+                code = int(result or 0)
+            except Exception as exc:  # noqa: BLE001
+                err.write(f"{type(exc).__name__}: {exc}\n")
+                code = 1
     return {"code": code, "stdout": out.getvalue(), "stderr": err.getvalue()}
 
 

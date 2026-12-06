@@ -786,7 +786,15 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     return root;
   };
 
-  const bbCall = (cmd, extra = {}) => callBridge({ cmd, root, ...extra }, undefined, effectivePython());
+  // v0.21.0：结构化进度（NDJSON 第二参数）显示 index/total；纯文本行忽略，
+  // 因为调用方已在结果里逐行 append stdout/stderr，避免重复输出。
+  const bbProgress = (_text, payload) => {
+    if (!payload || payload.type !== 'progress') return;
+    const part = payload.index != null && payload.total != null
+      ? ` ${payload.index}/${payload.total}` : '';
+    output.appendLine(`[${payload.phase || 'progress'}]${part} ${payload.message || ''}`);
+  };
+  const bbCall = (cmd, extra = {}) => callBridge({ cmd, root, ...extra }, bbProgress, effectivePython());
 
   /**
    * 统一节点解析：面板 TreeItem / Testing TestItem / CodeAction {name} 载荷 → 清单条目。
