@@ -653,12 +653,14 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }
     const last = lastSummary ? ` · ${lastSummary.passed}/${lastSummary.total}` : '';
     statusBar.text = `$(beaker) Reelcase ${runnable}/${entries.length}${last}`;
-    statusBar.tooltip = new vscode.MarkdownString(
+    const tipMd = new vscode.MarkdownString(
       `**Reelcase Workbench**\n\nManifest: \`${manifestPath}\`\n\n`
       + `${runnable}/${entries.length} entries runnable`
       + (lastSummary ? ` · last run: ${lastSummary.passed}/${lastSummary.total} passed` : ' · not run yet')
-      + '\n\nClick to run all entries.',
+      + '\n\nClick to run all entries · [打开快捷动作中枢](command:blackbox.quickMenu)',
     );
+    tipMd.isTrusted = true;
+    statusBar.tooltip = tipMd;
     statusBar.show();
   };
 
@@ -687,6 +689,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     normalizePath,
     hasValidManifest: () => Boolean(lastStatus),
   });
+  const mutantOverlay = createMutantOverlay({ vscode, context, normalizePath });
+  const fileBadges = createFileBadgeProvider({ vscode, context, normalizePath });
 
   const refreshAll = async () => {
     void vscode.commands.executeCommand(
@@ -710,7 +714,17 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       lastDrift.clear();
       try {
         const drift = await bbCall('blackbox_case_drift', { manifest: manifestPath });
-        for (const item of drift.entries || []) lastDrift.set(entryStateKey(item), item.status);
+        const driftedPaths = [];
+        for (const item of drift.entries || []) {
+          lastDrift.set(entryStateKey(item), item.status);
+          if (item.status === 'drifted') {
+            const hit = (status.entries || []).find((e) => e.name === item.name);
+            if (hit && hit.path) {
+              driftedPaths.push(path.isAbsolute(hit.path) ? hit.path : path.join(root, hit.path));
+            }
+          }
+        }
+        fileBadges.setDrifted(driftedPaths);
       } catch (driftError) {
         output.appendLine(`[WARN] drift check failed: ${errorText(driftError)}`);
       }
@@ -1900,8 +1914,6 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     });
   }
 
-  const mutantOverlay = createMutantOverlay({ vscode, context, normalizePath });
-  const fileBadges = createFileBadgeProvider({ vscode, context, normalizePath });
   registerV023Commands({
     vscode,
     context,

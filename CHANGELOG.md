@@ -3,6 +3,13 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.24.1] - 2026-12-07
+
+### Fixed
+- [JSON Schema 同步] 补齐 `schemas/workbench.schema.json` 中缺失的 `scrubbers`、`expect.return`（含 `ignore_fields` / `unordered` / `comparator` 与 `null` 清除继承）及 `expect.raises` 定义，消除 `jsonValidation` 接入后的假红线误报。
+- [角标与装饰器生命周期] 在 `ui/activate.js` 的漂移刷新回调中接入 `fileBadges.setDrifted()` 使 `⚠` 漂移角标生效，并在清空 Case / 切根 / 清单损坏路径调用 `mutantOverlay.clear()` 与 `fileBadges.clear()` 消除状态残留。
+- [快捷中枢入口与文档] 状态栏 tooltip 新增 `[打开快捷动作中枢](command:blackbox.quickMenu)` 直达链接，并补齐 `README.md` 中 v0.22–v0.24 核心能力说明。
+
 ## [0.24.0] - 2026-12-07
 
 ### Added

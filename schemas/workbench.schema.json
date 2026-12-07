@@ -98,6 +98,16 @@
         "allow_sha256_mismatch": {
           "type": "boolean",
           "description": "Persistently allow SHA256 mismatch; the extension never writes this key, overrides are passed as --allow-sha256-mismatch for a single run."
+        },
+        "scrubbers": {
+          "type": "array",
+          "items": {
+            "type": [
+              "string",
+              "object"
+            ]
+          },
+          "description": "Default noise scrubbers applied to snapshot/return comparisons across entries."
         }
       }
     },
@@ -170,7 +180,88 @@
         },
         "expect": {
           "type": "object",
-          "description": "Expectation declarations, e.g. return / raises / stdout_contains."
+          "description": "Expectation declarations, e.g. return / raises / stdout_contains / logs_any / logs_none.",
+          "properties": {
+            "return": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "description": "Return value assertion; set to null in an extends exception variant to clear inherited return checks.",
+              "properties": {
+                "equals": {
+                  "description": "Expected exact or semantic_json return value."
+                },
+                "contains": {
+                  "description": "Substring or element expected in the return value."
+                },
+                "type": {
+                  "type": "string",
+                  "description": "Expected Python type name."
+                },
+                "snapshot": {
+                  "type": [
+                    "string",
+                    "object"
+                  ],
+                  "description": "Golden-master snapshot baseline name or config."
+                },
+                "ignore_fields": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Dotted field paths (supports * wildcard) ignored in both expected and actual values (v0.18.0)."
+                },
+                "unordered": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Dotted paths to lists compared ignoring element order (v0.18.0)."
+                },
+                "comparator": {
+                  "type": "string",
+                  "enum": [
+                    "exact",
+                    "semantic_json"
+                  ],
+                  "description": "Comparison mode: exact (default) or semantic_json (v0.18.0)."
+                }
+              }
+            },
+            "raises": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Expected exception class name, or null to assert no exception."
+            },
+            "stdout_contains": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "logs_any": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "logs_none": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "deps_called": {
+              "type": "object"
+            },
+            "return_code": {
+              "type": "integer"
+            }
+          }
         },
         "network": {
           "type": "object",
@@ -201,6 +292,16 @@
           "type": "string",
           "minLength": 1,
           "description": "Name of the base entry this variant inherits from (v0.9.0 scenario inheritance). Dict fields deep-merge on top of the base; the variant declares only differences."
+        },
+        "scrubbers": {
+          "type": "array",
+          "items": {
+            "type": [
+              "string",
+              "object"
+            ]
+          },
+          "description": "Per-entry noise scrubbers (timestamps, UUIDs, custom regex) applied before snapshot comparison."
         }
       },
       "allOf": [

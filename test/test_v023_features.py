@@ -588,5 +588,26 @@ class AiCreateAndRefineTest(unittest.TestCase):
             self.assertEqual([e["name"] for e in saved["entries"]], ["disc_pos", "disc_zero"])
 
 
+
+
+class WorkbenchSchemaParityTest(unittest.TestCase):
+    def test_schema_covers_all_allowed_entry_and_option_keys(self) -> None:
+        schema = json.loads((REPO / "schemas" / "workbench.schema.json").read_text(encoding="utf-8"))
+        entry_props = set(schema["definitions"]["entry"]["properties"].keys())
+        opt_props = set(schema["definitions"]["options"]["properties"].keys())
+        self.assertTrue(
+            workbench.ALLOWED_ENTRY.issubset(entry_props),
+            f"schema 缺失 entry 字段: {sorted(workbench.ALLOWED_ENTRY - entry_props)}",
+        )
+        self.assertTrue(
+            workbench.ALLOWED_OPTIONS.issubset(opt_props),
+            f"schema 缺失 options 字段: {sorted(workbench.ALLOWED_OPTIONS - opt_props)}",
+        )
+        ret_props = set(schema["definitions"]["entry"]["properties"]["expect"]["properties"]["return"]["properties"].keys())
+        for field in ("ignore_fields", "unordered", "comparator"):
+            self.assertIn(field, ret_props)
+        self.assertIn("null", schema["definitions"]["entry"]["properties"]["expect"]["properties"]["return"]["type"])
+
+
 if __name__ == "__main__":
     unittest.main()

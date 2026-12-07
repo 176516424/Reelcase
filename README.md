@@ -9,6 +9,15 @@
 
 ---
 
+## What's New in v0.22 – v0.24 / 新版本核心能力
+
+- **单点断点调试（`workbench debug` / `blackbox.debugEntry`）**：零写盘、禁超时、主线程执行，直接复用 VS Code 已安装的 `ms-python.debugpy` / `ms-python.python` 命中断点（支持顶层函数、类方法、`async def` 与 `extends` 变体）。
+- **零依赖内存 AST 变异自检（`workbench mutate` / `blackbox.mutateCheck`）**：纯标准库内存变异验证断言判别力，存活变异体以行尾幽灵字标出并支持悬停一键触发 **AI 精修（`blackbox.refineCase`）**。
+- **Git Diff 增量定位与离线边界变体（`workbench diff-targets` / `workbench boundary`）**：聚焦 PR 变更函数识别覆盖缺口；无需 AI 也能按类型注解自动推导、实跑验证并写入 `extends` 边界变体。
+- **本地 SQLite 回放历史与 Flaky 监控（`workbench run --repeat N` / `workbench history` / `workbench flaky`）**：零第三方依赖记录回放历史，同源码 SHA 下自动检出偶发失败用例，配合 `workbench run --classify` 输出语义退出码。
+- **手动 AI 创建与零 AI 首跑增强（`blackbox.aiCreateCase`）**：支持带业务场景描述直接由 AI 创建并验证 Case；静态推导 `self.lock/retries/cfg` 属性与默认参数让常规类方法零 AI 首跑即绿。
+- **原生 VS Code 深度集成**：`workbench.json` / `refs.json` JSON Schema 自动补全与校验、失败 `TestMessage.diff` Peek 对比、原生 `TestCoverage` 行级绿/红覆盖率、资源管理器 `Flaky/存活变异/漂移` 文件角标、`viewsWelcome` 空状态引导、`walkthroughs` 入门卡与 `blackbox.quickMenu` 快捷中枢。
+
 ## English
 
 Reelcase brings two things into VS Code:
