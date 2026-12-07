@@ -3,6 +3,17 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.27.0] - 2026-12-07
+
+### Added
+- [可复现离线基准套件] 新增 `benchmarks/run_bench.py` 与三类业务目标套件（FastAPI+Pydantic+SQLAlchemy、CLI 解析器、异步缓存 Worker），实测输出 `benchmarks/REPORT.md` 与 `benchmarks/summary.json`（综合零 AI 首跑通过率 **83.3%**、FastAPI/ORM 套件 **100.0%**、边界变体后变异击杀率 **45.6% → 51.0%**；回放耗时随机器波动，以 REPORT.md 快照为准）。
+- [产品落地页与 60 秒演示分镜] 新增静态 GitHub Pages 落地页 `docs/index.html`（含竞品对比、实测数据与 Open-Core 分层）及 `docs/demo-script.md` 60 秒实机录制分镜脚本。
+
+### Fixed
+- [Pydantic/Dataclass 模型入参修复] 修复 `reelcase/bridge/case_gen.py` 中 `extract_class_fields_from_source` 读取源码变量名误用导致同文件模型入参未被自动填充的问题（使 FastAPI + Dataclass 服务零 AI 首跑率从 80% 提升至 100%）。
+- [基准边界变体静默失效] patch 中 `benchmarks/run_bench.py` 把 `case_name` 当位置参数传给 keyword-only 的 `generate_boundary_variants`，且对布尔 `applied` 做 `len()`；异常被 `except` 吞掉，导致三个套件边界变体恒为 0、变异击杀率毫无提升。已改为 `case_name=` 关键字调用并按 `variants` 计数；实测变体 19 个、击杀率 45.6% → 51.0%，并补判别力测试（断言变体数 > 0 且击杀率提升）。
+- [展示数据一致性] 落地页 Open-Core 分层原把已随 MIT 开源的仪表盘/变异自检/增量 PR 门禁/审计导出列为 Pro 规划，已更正为全部归入 Community；硬编码的机器相关回放耗时改为指向 REPORT.md 实测快照，演示脚本断点行号更正为第 46 行。
+
 ## [0.26.0] - 2026-12-07
 
 ### Added

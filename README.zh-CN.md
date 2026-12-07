@@ -10,7 +10,7 @@
 ---
 
 
-## 新版本核心能力（v0.22 – v0.26.0）
+## 新版本核心能力（v0.22 – v0.27.0）
 
 - **单点断点调试（`workbench debug` / `blackbox.debugEntry`）**：零写盘、禁超时、主线程执行，直接复用 VS Code 已安装的 `ms-python.debugpy` / `ms-python.python` 命中断点（支持顶层函数、类方法、`async def` 与 `extends` 变体）。调试入口默认带 `--stop-on-call`，会话会在目标函数前暂停，不再一闪而过（v0.24.3）；多根工作区路径按盘符大小写归一化匹配，`startDebugging` 失败会明确告警（v0.24.2）。
 - **零依赖内存 AST 变异自检（`workbench mutate` / `blackbox.mutateCheck`）**：纯标准库内存变异验证断言判别力，存活变异体以行尾幽灵字标出并支持悬停一键触发 **AI 精修（`blackbox.refineCase`）**。
@@ -142,6 +142,11 @@ bash scripts/test.sh
 该脚本一键运行 Python unittest、Node tests、compatibility verify、默认清单及外部模板校验、默认工作台回放和 VSIX 构建；检测到可用的 VS Code 直接 Electron 程序及显示环境（`DISPLAY`、`xvfb-run` 或 `Xvfb`）时，还会对刚构建的 VSIX（解压到隔离扩展目录）运行真实集成测试。集成测试使用临时工作区、`HOME`、VS Code profile 和结果目录，并启动仅监听 localhost 的本地 mock AI，不会访问外部 AI 服务，也不向真实 HOME 写配置。脚本使用 Electron 可执行文件而非 `code` CLI wrapper；可通过 `VS_CODE_BIN=/path/to/direct/electron-binary` 指定。缺少 VS Code/显示环境时会明确提示跳过；`REQUIRE_VSCODE_INTEGRATION=1` 可要求缺失时失败，`SKIP_VSCODE_INTEGRATION=1` 可显式跳过。集成结束后脚本会解析结果 JSON，任一 failed 都会令脚本失败。无需安装 npm 包。
 
 真实外部项目可从 `workbench.glb-project.template.json`（GLB 项目用例模板）开始：先将所有占位路径替换为项目中确实存在的路径，再重新登记所选外部源码，使项目自己的 `refs.json` 写入当前 SHA-256 指纹。使用 `examples/upgrader_exec_fakes.py` 的用例还需在启动 VS Code 前设置 `REELCASE_UPGRADER_PATH` 指向同一个 `upgrader.py`。该模板仅供起步，未替换的占位路径或未更新的 refs 会导致校验/回放失败。
+
+## 可复现基准与产品展示
+
+- **零 AI 离线实测基准**：运行 `PYTHONPATH=. python3 benchmarks/run_bench.py` 可一键复现——FastAPI/Pydantic/SQLAlchemy 服务首跑 **100.0%**，综合零 AI 首跑通过率 **83.3%**，边界变体使变异击杀率由 45.6% 提升至 51.0%；回放耗时随机器波动，实测快照见 [`benchmarks/REPORT.md`](benchmarks/REPORT.md)。
+- **产品落地页与 60 秒演示脚本**：[`docs/index.html`](docs/index.html)（可直接开启 GitHub Pages）与 [`docs/demo-script.md`](docs/demo-script.md)。
 
 ## 许可证
 

@@ -1,0 +1,58 @@
+{
+  "schema_version": "reelcase-bench-v1",
+  "summary": {
+    "total_candidates": 12,
+    "total_passed": 10,
+    "overall_first_pass_pct": 83.3,
+    "avg_kill_before_pct": 45.6,
+    "avg_kill_after_pct": 51.0,
+    "avg_case_ms": 29.04
+  },
+  "suites": [
+    {
+      "id": "fastapi_service",
+      "title": "FastAPI + Pydantic + SQLAlchemy Service",
+      "candidates_scanned": 5,
+      "zero_ai_passed": 5,
+      "zero_ai_first_pass_pct": 100.0,
+      "onboard_ms": 400.9,
+      "boundary_variants_added": 7,
+      "total_entries_after_boundary": 12,
+      "mutation_kill_before_pct": 45.0,
+      "mutation_kill_after_pct": 55.0,
+      "replay_exit_code": 0,
+      "replay_total_ms": 334.1,
+      "avg_case_ms": 27.84
+    },
+    {
+      "id": "cli_parser",
+      "title": "CLI / Data Parser & Config Normalizer",
+      "candidates_scanned": 4,
+      "zero_ai_passed": 3,
+      "zero_ai_first_pass_pct": 75.0,
+      "onboard_ms": 256.6,
+      "boundary_variants_added": 8,
+      "total_entries_after_boundary": 12,
+      "mutation_kill_before_pct": 25.0,
+      "mutation_kill_after_pct": 31.2,
+      "replay_exit_code": 1,
+      "replay_total_ms": 342.3,
+      "avg_case_ms": 28.53
+    },
+    {
+      "id": "async_worker",
+      "title": "Async Cache & Lock Worker",
+      "candidates_scanned": 3,
+      "zero_ai_passed": 2,
+      "zero_ai_first_pass_pct": 66.7,
+      "onboard_ms": 202.2,
+      "boundary_variants_added": 4,
+      "total_entries_after_boundary": 7,
+      "mutation_kill_before_pct": 66.7,
+      "mutation_kill_after_pct": 66.7,
+      "replay_exit_code": 1,
+      "replay_total_ms": 215.3,
+      "avg_case_ms": 30.76
+    }
+  ]
+}

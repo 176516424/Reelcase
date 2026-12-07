@@ -10,7 +10,7 @@
 ---
 
 
-## What's New in v0.22 – v0.26.0
+## What's New in v0.22 – v0.27.0
 
 - **Single-case breakpoint debugging (`workbench debug` / `blackbox.debugEntry`)**: zero-write, no timeout, main-thread execution; reuses the VS Code-installed `ms-python.debugpy` / `ms-python.python` to hit breakpoints (top-level functions, class methods, `async def`, and `extends` variants). Debug entries pass `--stop-on-call` by default so the session pauses at the target function instead of flashing by (v0.24.3); multi-root workspace paths are normalized by drive-letter case, and `startDebugging` failures produce an explicit alert (v0.24.2).
 - **Zero-dependency in-memory AST mutation testing (`workbench mutate` / `blackbox.mutateCheck`)**: stdlib-only mutation validates assertion discriminating power; surviving mutants are marked as ghost text at end-of-line, with a hover action to trigger **AI refinement (`blackbox.refineCase`)**.
@@ -198,6 +198,11 @@ This one-command script runs Python unittest, Node tests, compatibility verifica
 ## License
 
 [MIT](LICENSE)
+
+## Benchmarks & Showcase
+
+- **Reproducible Offline Benchmarks**: run `PYTHONPATH=. python3 benchmarks/run_bench.py` — **83.3% zero-AI first-pass rate** across FastAPI/ORM (`100.0%`), CLI parser, and async worker suites; mutation kill rises from 45.6% to 51.0% after boundary variants. Replay latency is machine-dependent; see [`benchmarks/REPORT.md`](benchmarks/REPORT.md) for the committed measurement snapshot.
+- **Product Landing Page & Demo Script**: [`docs/index.html`](docs/index.html) (GitHub Pages ready) and [`docs/demo-script.md`](docs/demo-script.md).
 
 ## Roadmap
 

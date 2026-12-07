@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Reelcase — 私有化 Python 黑盒回放与变异验证工作台</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #2f81f7;
+      --ok: #3fb950;
+      --warn: #d29922;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      line-height: 1.6;
+    }
+    .wrap { max-width: 1040px; margin: 0 auto; padding: 48px 24px 72px; }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      font-size: 12px;
+      color: var(--ok);
+      margin-bottom: 14px;
+    }
+    h1 { font-size: 40px; line-height: 1.2; margin: 0 0 16px; }
+    .lead { font-size: 18px; color: var(--muted); max-width: 760px; margin: 0 0 28px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 48px; }
+    .btn {
+      display: inline-block;
+      padding: 10px 20px;
+      border-radius: 6px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .btn.primary { background: var(--accent); color: #fff; }
+    .btn.ghost { border: 1px solid var(--border); color: var(--text); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 16px;
+      margin-bottom: 48px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 20px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 16px; }
+    .card p { margin: 0; color: var(--muted); font-size: 14px; }
+    h2 { font-size: 24px; margin: 40px 0 16px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      font-size: 14px;
+    }
+    th, td { padding: 12px 14px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-weight: 600; background: rgba(255,255,255,0.02); }
+    .num { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ok); }
+    .tiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; margin-top: 16px; }
+    .tier { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 24px; }
+    .tier.pro { border-color: var(--accent); }
+    .tier ul { padding-left: 18px; color: var(--muted); font-size: 14px; }
+    footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <span class="badge">v0.27.0 · 零 npm 依赖 · Python 纯标准库 · 支持内网本地模型</span>
+    <h1>别再让 AI 给你吐一堆跑不通的测试草稿</h1>
+    <p class="lead">
+      Reelcase 是面向 VS Code 的 Python 黑盒回放与 Agentic 单测工作台：所有用例必须先通过真实沙箱回放与内存 AST 变异击杀双门禁才落盘，代码与密钥全程不出你的内网端点。
+    </p>
+    <div class="cta-row">
+      <a class="btn primary" href="https://github.com/176516424/Reelcase/releases">下载最新 VSIX</a>
+      <a class="btn ghost" href="https://github.com/176516424/Reelcase">GitHub 源码与文档</a>
+      <a class="btn ghost" href="https://github.com/176516424/Reelcase/blob/main/benchmarks/REPORT.md">查看可复现基准报告</a>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h3>30 秒零配置体检</h3>
+        <p>内置 FastAPI / Pydantic / SQLAlchemy / Redis 语义桩，无需 AI Key 也能首跑出绿灯并打开总览仪表盘。</p>
+      </div>
+      <div class="card">
+        <h3>AST 变异 + 双门禁精修</h3>
+        <p>纯标准库内存 AST 变异标出存活变异体，悬停一键触发 AI 精修：必须全绿且击杀更多变异体才落盘。</p>
+      </div>
+      <div class="card">
+        <h3>失败行直达 debugpy</h3>
+        <p>Testing 视图与红波浪线灯泡 Quick Fix 一键单点调试，自动暂停在目标函数前命中本机断点。</p>
+      </div>
+      <div class="card">
+        <h3>增量回放与 PR 门禁</h3>
+        <p><code>--changed-since</code> 只跑变更受影响用例，<code>--classify</code> 输出语义退出码与 PR Comment 摘要。</p>
+      </div>
+    </div>
+
+    <h2>可复现离线实测基准（零 AI Key 模式）</h2>
+    <p class="lead" style="font-size:14px; margin-bottom:14px;">
+      在仓库根目录运行 <code>PYTHONPATH=. python3 benchmarks/run_bench.py</code> 可一键复现以下实测指标（总计 <strong>83.3%</strong> 零 AI 首跑通过率，边界变体使变异击杀率由 <strong>45.6%</strong> 升至 <strong>51.0%</strong>；回放耗时随机器波动，以 REPORT.md 快照为准）：
+    </p>
+    <table>
+      <thead>
+        <tr>
+          <th>测试套件</th>
+          <th>扫描函数</th>
+          <th>零 AI 首跑通过率</th>
+          <th>平均单条回放耗时</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>FastAPI + Pydantic + SQLAlchemy Service</td>
+          <td>5</td>
+          <td class="num">5/5 (100.0%)</td>
+          <td>27.84 ms（本机快照）</td>
+        </tr>
+        <tr>
+          <td>CLI / Data Parser &amp; Config Normalizer</td>
+          <td>4</td>
+          <td class="num">3/4 (75.0%)</td>
+          <td>28.53 ms（本机快照）</td>
+        </tr>
+        <tr>
+          <td>Async Cache &amp; Lock Worker</td>
+          <td>3</td>
+          <td class="num">2/3 (66.7%)</td>
+          <td>30.76 ms（本机快照）</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>为什么选择 Reelcase，而不是纯补全类 AI 测试工具？</h2>
+    <table>
+      <thead>
+        <tr><th>能力维度</th><th>纯代码补全类 AI 插件</th><th>Reelcase</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>源码与密钥隐私</td><td>强制上传厂商云端</td><td><strong>完全自选端点（Ollama / Strata / 内网网关）</strong></td></tr>
+        <tr><td>真实执行验证</td><td>只吐草稿，跑不跑得通不管</td><td><strong>回放全绿 + 变异击杀双门禁后才写盘</strong></td></tr>
+        <tr><td>业务框架兼容</td><td>缺依赖直接 ImportError</td><td><strong>内置 PEP 562 桩与 FastAPI/ORM/Redis 适配器</strong></td></tr>
+        <tr><td>失败定位与调试</td><td>纯文本日志</td><td><strong>TestMessage.diff + 灯泡直达 debugpy + 操作审计</strong></td></tr>
+      </tbody>
+    </table>
+
+    <h2>版本与授权</h2>
+    <div class="tiers">
+      <div class="tier">
+        <h3>Community · 开源免费（MIT）</h3>
+        <ul>
+          <li>黑盒清单回放引擎与 pytest 插件</li>
+          <li>30 秒零配置体检与基础框架语义桩</li>
+          <li>单点 debugpy 调试与原生 Testing 集成</li>
+          <li>可视化总览仪表盘与 Flaky 历史趋势分析</li>
+          <li>内存 AST 变异自检 + 双门禁 AI 精修</li>
+          <li>Git Diff 增量 PR 门禁摘要与语义归因</li>
+          <li>脱敏操作审计导出</li>
+        </ul>
+      </div>
+      <div class="tier pro">
+        <h3>Pro / Team · 尚未发布</h3>
+        <ul>
+          <li>商业支持与私有化交付的具体范围尚未公布</li>
+          <li>以上列出的全部功能当前均已在 MIT 开源仓库中可用</li>
+          <li>后续计划以 <a href="https://github.com/176516424/Reelcase/blob/main/ROADMAP.md" style="color:var(--accent)">ROADMAP.md</a> 为准</li>
+        </ul>
+      </div>
+    </div>
+
+    <footer>
+      Reelcase · MIT License · <a href="https://github.com/176516424/Reelcase" style="color:var(--accent)">github.com/176516424/Reelcase</a>
+    </footer>
+  </div>
+</body>
+</html>

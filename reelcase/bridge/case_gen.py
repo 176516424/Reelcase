@@ -119,7 +119,7 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
     _model_fields: dict[str, dict] = {}
     try:
         from reelcase.blackbox.framework_presets import extract_class_fields_from_source
-        _model_fields = extract_class_fields_from_source(ast.parse(target.read_text(encoding="utf-8")))
+        _model_fields = extract_class_fields_from_source(ast.parse(src.read_text(encoding="utf-8")))
     except Exception:
         _model_fields = {}
 

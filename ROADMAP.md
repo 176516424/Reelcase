@@ -266,6 +266,16 @@ Together with v0.11.0 triage the maintenance path is now closed: failure → AI 
 | 2 | Zero-dep Webview Dashboard | `ui/dashboard.js` + `media/dashboard.html` (`blackbox.openDashboard`) showing KPIs, SVG replay trend, Git Diff gaps, and audit events. | ✅ Shipped |
 | 3 | Framework semantic presets | `reelcase/blackbox/framework_presets.py` for Pydantic `BaseModel`, SQLAlchemy `ChainableQueryStub`, FastAPI `Request`/`Depends`, and `RedisStub`. | ✅ Shipped |
 
+## v0.27.0 — Shipped ✅ (2026-12-07)
+
+**Theme: Reproducible Benchmarks & Buyer-Ready Showcase / 可复现基准实测与商业展示基建**
+
+| # | Item / 条目 | Detail / 说明 | Status |
+|---|---|---|---|
+| 1 | Reproducible benchmark suite / 可复现基准 | `benchmarks/run_bench.py` + 3 representative suites (`benchmarks/REPORT.md`, `83.3%` zero-AI first-pass rate, 45.6% → 51.0% mutation kill). | ✅ Shipped |
+| 2 | Landing page & demo script / 落地页与演示脚本 | Static GitHub Pages `docs/index.html` + 60s recording storyboard `docs/demo-script.md`. | ✅ Shipped |
+| 3 | Local model field extraction fix | Fixed `case_gen.py` local `BaseModel`/`dataclass` field extraction (`src` variable). | ✅ Shipped |
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。
