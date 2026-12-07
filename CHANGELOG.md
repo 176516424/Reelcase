@@ -3,6 +3,11 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.24.2] - 2026-12-07
+
+### Fixed
+- [单点调试静默失败] `ui/activate.js` 的 `startDebugForEntry` 在多根工作区下用严格 `===` 匹配 `folder`，Windows 盘符大小写失配后硬塞 `folders[0]`，会让 `vscode.debug.startDebugging` 静默返回 false（日志只有「启动单点调试」、debugpy 无会话）。改为大小写/斜杠归一化匹配、失配时传 `undefined` 交给 VS Code 自动解析；检查 `startDebugging` 返回值并 try/catch，失败时明确告警；输出完整 launch config 便于定位。
+
 ## [0.24.1] - 2026-12-07
 
 ### Fixed

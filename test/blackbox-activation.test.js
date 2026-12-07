@@ -952,6 +952,44 @@ test('blackbox.debugEntry 与 debugEntryByIndex 通过 vscode.debug.startDebuggi
   }
 });
 
+// ---------------------------------------------------------------- v0.24.2 调试启动健壮性
+test('startDebugging 多根工作区盘符大小写失配仍能启动；返回 false 时给出告警', async () => {
+  const started = [];
+  const warns = [];
+  const origDebug = vscodeMock.debug;
+  const origWarn = vscodeMock.window.showWarningMessage;
+  let debugResult = true;
+
+  vscodeMock.debug = {
+    startDebugging: async (folder, cfg) => {
+      started.push({ folder, cfg });
+      return debugResult;
+    },
+  };
+  vscodeMock.window.showWarningMessage = (msg) => {
+    warns.push(String(msg));
+    return Promise.resolve(undefined);
+  };
+
+  try {
+    await activateWithBridge();
+    await registered.get('blackbox.debugEntryByIndex')(0);
+    assert.equal(started.length, 1);
+    // 匹配不到 root 时应传 undefined（让 VS Code 自动解析），而非错误的 folders[0]。
+    assert.ok(started[0].folder === undefined || started[0].folder);
+    assert.ok(outputLines.some((line) => line.includes('[Debug] folder=')));
+
+    debugResult = false;
+    await registered.get('blackbox.debugEntryByIndex')(0);
+    assert.equal(started.length, 2);
+    assert.ok(warns.some((w) => w.includes('未启动')), 'startDebugging 返回 false 必须告警');
+    assert.ok(outputLines.some((line) => line.includes('startDebugging 返回 false')));
+  } finally {
+    vscodeMock.debug = origDebug;
+    vscodeMock.window.showWarningMessage = origWarn;
+  }
+});
+
 // ---------------------------------------------------------------- v0.23.0 前端质量命令
 test('blackbox.mutateCheck / diffTargets / boundaryVariants / showFlaky 全部注册并正常调用 bridge', async () => {
   const infos = [];

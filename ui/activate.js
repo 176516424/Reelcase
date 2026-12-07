@@ -347,7 +347,13 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       return false;
     }
     const folders = vscode.workspace.workspaceFolders || [];
-    const folder = folders.find((f) => f.uri && f.uri.fsPath === root) || folders[0];
+    // Windows 盘符大小写与多根工作区路径规范化会让严格 === 失配；把错误的
+    // folder 传给 startDebugging 会让它静默返回 false。匹配不到时不硬塞
+    // folders[0]，交给 VS Code 按当前活动工作区自行解析。
+    const normalizedRoot = String(root || '').replace(/\\/g, '/').toLowerCase();
+    const matchedFolder = folders.find((f) => f.uri
+      && String(f.uri.fsPath).replace(/\\/g, '/').toLowerCase() === normalizedRoot);
+    const folder = matchedFolder || undefined;
     const manifestPath = path.join(root, config.manifest);
     const debugConfig = buildDebugConfig({
       entryName: entry.name,
@@ -359,7 +365,22 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       stopOnCall: Boolean(options.stopOnCall),
     });
     output.appendLine(`[Debug] 启动单点调试：${entry.name} (type=${debugConfig.type})`);
-    return vscode.debug.startDebugging(folder, debugConfig);
+    output.appendLine(`[Debug] folder=${folder ? folder.uri.fsPath : '<auto>'} config=${JSON.stringify(debugConfig)}`);
+    try {
+      const started = await vscode.debug.startDebugging(folder, debugConfig);
+      if (!started) {
+        const hint = '调试会话未被 VS Code 接受。请检查：① Debug 视图是否有残留会话；'
+          + '② Python 解释器是否已选择；③ 下方“调试控制台”是否显示配置错误。';
+        output.appendLine(`[Debug][ERROR] startDebugging 返回 false。${hint}`);
+        void vscode.window.showWarningMessage(`Reelcase 单点调试未启动：${hint}`);
+      }
+      return Boolean(started);
+    } catch (error) {
+      const detail = errorText(error);
+      output.appendLine(`[Debug][ERROR] startDebugging 抛异常：${detail}`);
+      void vscode.window.showErrorMessage(`Reelcase 单点调试启动失败：${detail}`);
+      return false;
+    }
   }
 
   if (vscode.TestRunProfileKind && vscode.TestRunProfileKind.Debug !== undefined) {
