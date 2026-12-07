@@ -596,13 +596,112 @@ def cmd_blackbox_boundary_variants(req: dict) -> dict:
 
 def cmd_blackbox_affected_entries(req: dict) -> dict:
     """基于 git diff 反查受影响的已有工作台 Case（v0.25.0 增量回放）。"""
-    from reelcase.blackbox import workbench
     from reelcase.blackbox.diff_targets import select_affected_entries
 
-    root = _apply_blackbox_root(req)
+    _, _, workbench = _resolve('_bb_context', _bb_context)(req)
+    root = req.get("root") or None
     manifest_arg = req.get("manifest") or None
     base = str(req.get("base") or "HEAD")
     with workbench._workspace_root(root):
         manifest = workbench.load_manifest(manifest_arg)
         info = select_affected_entries(manifest, workbench.ROOT, base=base)
     return {"ok": True, **info}
+
+
+def cmd_blackbox_quick_onboard(req: dict) -> dict:
+    """30 秒零配置体检：无需 AI Key，扫描公开函数并生成已回放验证的初始工作台清单（v0.26.0）。"""
+    from pathlib import Path
+    from reelcase import analyzer
+    from reelcase.blackbox.atomic_io import atomic_write_text
+    from reelcase.bridge.case_gen import cmd_blackbox_generate_case
+    _, _, workbench = _resolve('_bb_context', _bb_context)(req)
+    root = req.get('root') or str(Path.cwd())
+    ws_root = Path(root).resolve()
+    max_cases = max(1, min(10, int(req.get("maxCases") or 5)))
+
+    # 优先复用已有清单；无清单时默认写入隐藏目录 .reelcase/workbench.json，避免污染项目根目录
+    manifest_path = workbench.resolve_default_manifest(ws_root)
+    if not manifest_path.exists():
+        manifest_path = ws_root / ".reelcase" / "workbench.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            manifest_path,
+            json.dumps(
+                {
+                    "schema_version": workbench.SCHEMA_VERSION,
+                    "name": ws_root.name or "reelcase-project",
+                    "refs": [],
+                    "entries": [],
+                    "options": {"timeout": 10},
+                },
+                indent=2,
+                ensure_ascii=False,
+            ) + "\n",
+        )
+
+    skip_dirs = {
+        ".git", ".hg", ".svn", "__pycache__", ".pytest_cache", ".mypy_cache",
+        ".venv", "venv", "env", "node_modules", "site-packages", "dist",
+        "build", "runs", ".idea", ".vscode", ".reelcase",
+    }
+    candidates = []
+    for src in sorted(ws_root.rglob("*.py")):
+        rel = src.relative_to(ws_root)
+        if any(part in skip_dirs for part in rel.parts[:-1]):
+            continue
+        if rel.name.startswith("test_") or rel.name.endswith("_test.py") or rel.name == "conftest.py":
+            continue
+        try:
+            if src.stat().st_size > 200_000:
+                continue
+            info = analyzer.analyze_file(str(src)).to_dict()
+        except Exception:
+            continue
+        for fn in info.get("functions", []):
+            sym = fn.get("name") or ""
+            if not sym or sym.startswith("_"):
+                continue
+            params = [p for p in (fn.get("params") or []) if p.get("name") not in ("self", "cls")]
+            candidates.append({
+                "file": rel.as_posix(),
+                "symbol": sym,
+                "is_method": bool(fn.get("class_name")),
+                "params": params,
+            })
+    # 优先选参数少、无 self 的公开函数，确保零配置首跑命中率
+    candidates.sort(key=lambda c: (0 if not c.get("is_method") else 1, len(c.get("params") or [])))
+    picked = candidates[:max_cases]
+
+    generated = []
+    failed = []
+    for cand in picked:
+        file_path = str((ws_root / cand["file"]).resolve())
+        try:
+            res = cmd_blackbox_generate_case(
+                {
+                    "root": str(ws_root),
+                    "manifest": str(manifest_path),
+                    "path": file_path,
+                    "symbol": cand["symbol"],
+                    "onDuplicate": "skip",
+                    "verifyReplay": True,
+                }
+            )
+            replay_info = res.get("replay") or {}
+            if replay_info.get("passed"):
+                generated.append(res.get("name") or cand["symbol"])
+            elif res.get("duplicate"):
+                continue
+            else:
+                failed.append({"symbol": cand["symbol"], "error": replay_info.get("error") or res.get("warning") or "failed"})
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"symbol": cand["symbol"], "error": str(exc)})
+
+    return {
+        "ok": True,
+        "manifestPath": str(manifest_path),
+        "candidatesScanned": len(candidates),
+        "generated": generated,
+        "passed": len(generated),
+        "failed": failed,
+    }

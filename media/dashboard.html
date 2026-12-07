@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Reelcase Dashboard</title>
+  <style>
+    :root {
+      --bg: var(--vscode-editor-background, #1e1e1e);
+      --fg: var(--vscode-foreground, #cccccc);
+      --card: var(--vscode-editorWidget-background, #252526);
+      --border: var(--vscode-panel-border, #3c3c3c);
+      --accent: var(--vscode-button-background, #0e639c);
+      --accent-fg: var(--vscode-button-foreground, #ffffff);
+      --muted: var(--vscode-descriptionForeground, #9d9d9d);
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px 24px;
+      font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif);
+      color: var(--fg);
+      background: var(--bg);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .title h1 { margin: 0; font-size: 18px; font-weight: 600; }
+    .title .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    button {
+      background: var(--accent);
+      color: var(--accent-fg);
+      border: 0;
+      border-radius: 4px;
+      padding: 6px 12px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: transparent;
+      color: var(--fg);
+      border: 1px solid var(--border);
+    }
+    button:hover { opacity: 0.9; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .kpi {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px 14px;
+    }
+    .kpi .label { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+    .kpi .val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .kpi .val.ok { color: var(--ok); }
+    .kpi .val.warn { color: var(--warn); }
+    .kpi .val.err { color: var(--err); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 14px 16px;
+    }
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 14px;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    .pill {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 10px;
+      font-size: 11px;
+      border: 1px solid var(--border);
+    }
+    .pill.ok { color: var(--ok); border-color: var(--ok); }
+    .pill.err { color: var(--err); border-color: var(--err); }
+    .pill.warn { color: var(--warn); border-color: var(--warn); }
+    .empty { color: var(--muted); font-size: 12px; padding: 8px 0; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">
+      <h1>Reelcase 总览仪表盘</h1>
+      <div class="sub">{{SUBTITLE}}</div>
+    </div>
+    <div class="actions">
+      <button onclick="send('quickOnboard')">⚡ 30秒体检当前项目</button>
+      <button onclick="send('runAll')">▶ 全量回放</button>
+      <button class="secondary" onclick="send('runChanged')">🔀 增量回放</button>
+      <button class="secondary" onclick="send('mutateCheck')">🧬 变异自检</button>
+      <button class="secondary" onclick="send('exportDiagnostics')">📋 导出诊断包</button>
+    </div>
+  </div>
+
+  <div class="kpis">{{KPI_CARDS}}</div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>最近回放趋势 <span>{{HISTORY_META}}</span></h2>
+      {{SPARKLINE_SVG}}
+    </div>
+    <div class="card">
+      <h2>Git Diff 变更覆盖缺口 <span>{{DIFF_META}}</span></h2>
+      {{DIFF_GAPS_HTML}}
+    </div>
+    <div class="card">
+      <h2>近期操作审计 (.reelcase/audit.jsonl) <span>{{AUDIT_META}}</span></h2>
+      {{AUDIT_HTML}}
+    </div>
+  </div>
+
+  <script>
+    const vscode = acquireVsCodeApi();
+    function send(action, payload) {
+      vscode.postMessage({ action, payload: payload || {} });
+    }
+  </script>
+</body>
+</html>

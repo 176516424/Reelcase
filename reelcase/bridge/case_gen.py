@@ -116,6 +116,13 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
         names = ", ".join(f.get("name", "?") for f in analysis.get("functions", []))
         raise ValueError(f"源码中未找到方法 {symbol}；可用方法：{names or '无'}")
 
+    _model_fields: dict[str, dict] = {}
+    try:
+        from reelcase.blackbox.framework_presets import extract_class_fields_from_source
+        _model_fields = extract_class_fields_from_source(ast.parse(target.read_text(encoding="utf-8")))
+    except Exception:
+        _model_fields = {}
+
     def sample_value(param: dict) -> object:
         # 优先使用函数声明的字面量默认值（JSON 安全），避免 0 / "fixture-value" 触发无谓校验失败
         default_raw = param.get("default")
@@ -126,8 +133,18 @@ def cmd_blackbox_generate_case(req: dict) -> dict:
                     return lit
             except (ValueError, SyntaxError):
                 pass
-        annotation = (param.get("annotation") or "").lower()
+        raw_ann = (param.get("annotation") or "").strip()
+        base_ann = raw_ann.split("[", 1)[0].split("|", 1)[0].strip()
+        if base_ann in _model_fields:
+            return dict(_model_fields[base_ann])
+        annotation = raw_ann.lower()
         pname = (param.get("name") or "").lower()
+        if "session" in annotation or pname in ("db", "session", "db_session"):
+            return {"rows": []}
+        if "request" in annotation or pname in ("request", "req"):
+            return {"method": "GET", "query_params": {}, "headers": {}, "json": {}}
+        if "redis" in annotation or pname in ("redis", "redis_client", "cache"):
+            return {}
         if "bool" in annotation or pname.startswith(("is_", "has_", "enable", "allow", "dry_run")):
             return False
         if "int" in annotation:

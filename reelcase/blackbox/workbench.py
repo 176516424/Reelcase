@@ -502,8 +502,19 @@ def validate_manifest(data):
     return out
 
 
+def resolve_default_manifest(root=None):
+    base = Path(root).resolve() if root else ROOT
+    root_manifest = base / "workbench.json"
+    if root_manifest.is_file():
+        return root_manifest
+    hidden_manifest = base / ".reelcase" / "workbench.json"
+    if hidden_manifest.is_file():
+        return hidden_manifest
+    return root_manifest
+
+
 def load_manifest(path=None):
-    target = _resolve(path) if path else DEFAULT_MANIFEST
+    target = _resolve(path) if path else resolve_default_manifest()
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
     except OSError as exc:

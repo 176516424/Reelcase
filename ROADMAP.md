@@ -256,6 +256,16 @@ Together with v0.11.0 triage the maintenance path is now closed: failure → AI 
 | 3 | Audit rotation & IDE observability / 审计轮转与可观测命令 | 2 MB × 3 rotation in `ui/audit.js`, full `reelcase.*` audit coverage, `blackbox.viewAuditLog`, `blackbox.showHistory`, and `blackbox.exportDiagnostics`. | ✅ Shipped |
 | 4 | Debug Quick Fix / 失败行一键进调试 | Added `blackbox.debugEntry` Quick Fix directly on Reelcase failure diagnostics. | ✅ Shipped |
 
+## v0.26.0 — Shipped ✅ (2026-12-07)
+
+**Theme: Zero-Friction Onboarding, Webview Dashboard & Business Framework Presets / 零门槛体检、可视化总览与主流业务框架支持**
+
+| # | Item / 条目 | Detail / 说明 | Status |
+|---|---|---|---|
+| 1 | 30s Quick Onboard & `.reelcase/` discovery | Zero-AI `blackbox.quickOnboard` + `.reelcase/workbench.json` auto-discovery keeping project roots clean. | ✅ Shipped |
+| 2 | Zero-dep Webview Dashboard | `ui/dashboard.js` + `media/dashboard.html` (`blackbox.openDashboard`) showing KPIs, SVG replay trend, Git Diff gaps, and audit events. | ✅ Shipped |
+| 3 | Framework semantic presets | `reelcase/blackbox/framework_presets.py` for Pydantic `BaseModel`, SQLAlchemy `ChainableQueryStub`, FastAPI `Request`/`Depends`, and `RedisStub`. | ✅ Shipped |
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。

@@ -52,7 +52,7 @@ CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
 # 扩展运行时必需文件（相对 ROOT）
 FILES = [
     "package.json", "extension.js", "blackbox-ui.js", "bridge.py",
-    "media/panel.html", "media/blackbox.svg", "media/blackbox-icon.png",
+    "media/panel.html", "media/dashboard.html", "media/blackbox.svg", "media/blackbox-icon.png",
     "schemas/workbench.schema.json", "schemas/refs.schema.json",
     "framework_config.json", "workbench.json", "refs.json",
     "workbench.glb-project.template.json",

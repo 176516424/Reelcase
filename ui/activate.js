@@ -27,7 +27,8 @@ const {
 } = require('./editor-ux');
 const { createProgressTracker, formatAiUsageSummary } = require('./progress');
 const { buildDebugConfig, resolvePythonDebugType } = require('./debug');
-const { createAuditLogger } = require('./audit');
+const { createAuditLogger, readAuditEvents } = require('./audit');
+const { createDashboardController } = require('./dashboard');
 const { setupDiagnosticsAndSnapshot } = require('./diagnostics');
 const { registerV023Commands } = require('./v023-commands');
 const {
@@ -52,7 +53,8 @@ function findRoot() {
     const base = folder.uri.fsPath;
     const loaded = loadConfig(base);
     if (fs.existsSync(path.join(base, loaded.config.manifest))
-      || fs.existsSync(path.join(base, DEFAULT_CONFIG.manifest))) {
+      || fs.existsSync(path.join(base, DEFAULT_CONFIG.manifest))
+      || fs.existsSync(path.join(base, '.reelcase', 'workbench.json'))) {
       return { root: base, loaded };
     }
   }
@@ -153,7 +155,15 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   const audited = (op, handler) => audit.wrap(op, handler);
   const reg = (name, fn) => vscode.commands.registerCommand(name, audited(name, fn));
 
-  let manifestPath = root ? path.join(root, config.manifest) : '';
+  const resolveEffectiveManifest = (base, cfg) => {
+    if (!base) return '';
+    const primary = path.join(base, cfg.manifest);
+    if (fs.existsSync(primary)) return primary;
+    const hidden = path.join(base, '.reelcase', 'workbench.json');
+    if (fs.existsSync(hidden)) return hidden;
+    return primary;
+  };
+  let manifestPath = resolveEffectiveManifest(root, config);
   let running = false;
   let lastStatus;
   const lastReports = new Map();
@@ -1969,6 +1979,46 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     },
     registerCommand: reg,
   });
+  const dashboard = createDashboardController({
+    vscode,
+    getRoot: () => root,
+    getManifestPath: () => manifestPath,
+    bbCall,
+    getLastStatus: () => lastStatus,
+    getDriftStatus: () => lastDrift,
+    readAuditEvents,
+    output,
+  });
+
+  context.subscriptions.push(
+    reg('blackbox.openDashboard', async () => {
+      await dashboard.open();
+    }),
+    reg('blackbox.quickOnboard', async () => {
+      if (!guardNotRunning('30 秒项目体检')) return;
+      const folders = vscode.workspace.workspaceFolders || [];
+      if (!root && folders.length) {
+        root = folders[0].uri.fsPath;
+      }
+      if (!requireRoot()) return;
+      try {
+        const res = await bbCall('blackbox_quick_onboard', { root, maxCases: 5 });
+        if (res && res.manifestPath) {
+          manifestPath = res.manifestPath;
+        }
+        await refreshAll();
+        await dashboard.open();
+        const passed = Number(res && res.passed || 0);
+        const scanned = Number(res && res.candidatesScanned || 0);
+        void vscode.window.showInformationMessage(
+          `Reelcase 30秒体检完成：扫描 ${scanned} 个函数，已生成并验证通过 ${passed} 个黑盒用例。`,
+        );
+      } catch (err) {
+        void vscode.window.showErrorMessage(`30 秒项目体检失败：${errorText(err)}`);
+      }
+    }),
+  );
+
   registerQuickHub({
     vscode,
     context,

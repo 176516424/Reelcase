@@ -1245,11 +1245,57 @@ test('v0.25.0: runChanged / viewAuditLog / showHistory / exportDiagnostics 均�
     assert.ok(historyPickItems.some((i) => String(i.description).includes('50%') && String(i.description).includes('100ms')),
       `历史统计应为 c1 通过率 50%/均值 100ms，实际：${JSON.stringify(historyPickItems)}`);
     assert.ok(copiedText.includes('"reelcase_version"'));
-    assert.equal(bundle.reelcase_version, '0.25.0');
+    assert.equal(bundle.reelcase_version, require('../package.json').version);
   } finally {
     vscodeMock.workspace.workspaceFolders = oldFolders;
     vscodeMock.window.showQuickPick = oldQuickPick;
     vscodeMock.env = oldEnv;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v0.26.0: 支持 .reelcase/workbench.json 隐藏清单探测、quickOnboard 与 openDashboard', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-v026-'));
+  const hiddenDir = path.join(tmp, '.reelcase');
+  fs.mkdirSync(hiddenDir, { recursive: true });
+  fs.writeFileSync(path.join(hiddenDir, 'workbench.json'), JSON.stringify({
+    schema_version: 'workbench-v1',
+    name: 'hidden-demo',
+    refs: [],
+    entries: [{ name: 'c1', path: 'a.py', kind: 'ast_function', symbol: 'f' }],
+  }));
+  const oldFolders = vscodeMock.workspace.workspaceFolders;
+  const oldCreateWebview = vscodeMock.window.createWebviewPanel;
+  let webviewHtml = '';
+  vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: tmp } }];
+  vscodeMock.window.createWebviewPanel = () => ({
+    webview: {
+      set html(val) { webviewHtml = val; },
+      get html() { return webviewHtml; },
+      onDidReceiveMessage() { return { dispose() {} }; },
+    },
+    onDidDispose() { return { dispose() {} }; },
+    reveal() {},
+    dispose() {},
+  });
+  try {
+    const { calls } = await activateWithBridge((req) => {
+      if (req.cmd === 'blackbox_quick_onboard') {
+        return { ok: true, manifestPath: path.join(hiddenDir, 'workbench.json'), candidatesScanned: 3, passed: 2, failed: [] };
+      }
+      if (req.cmd === 'blackbox_history') return { ok: true, history: [] };
+      if (req.cmd === 'blackbox_flaky') return { ok: true, flaky: [] };
+      if (req.cmd === 'blackbox_diff_targets') return { ok: true, uncovered_targets: [] };
+      return undefined;
+    });
+    assert.ok(registered.has('blackbox.openDashboard'));
+    assert.ok(registered.has('blackbox.quickOnboard'));
+    await registered.get('blackbox.quickOnboard')();
+    assert.ok(calls.some((c) => c.cmd === 'blackbox_quick_onboard'));
+    assert.ok(webviewHtml.includes('Reelcase 总览仪表盘'), 'openDashboard 必须渲染仪表盘 HTML');
+  } finally {
+    vscodeMock.workspace.workspaceFolders = oldFolders;
+    vscodeMock.window.createWebviewPanel = oldCreateWebview;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

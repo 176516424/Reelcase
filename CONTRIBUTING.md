@@ -27,7 +27,7 @@ Requirements: Python 3.10+, Node.js 18+, VS Code (for the integration suite).
 PYTHONPATH=. python -m unittest discover -s test -p "test_*.py"
 
 # Node tests
-node --test test/audit.test.js test/blackbox-activation.test.js test/blackbox-ui.test.js test/contracts.test.js
+node --test test/audit.test.js test/dashboard.test.js test/blackbox-activation.test.js test/blackbox-ui.test.js test/contracts.test.js
 
 # Everything: Python + Node + compat verify + manifest validation + replay + VSIX build
 bash scripts/test.sh

@@ -10,7 +10,7 @@
 ---
 
 
-## 新版本核心能力（v0.22 – v0.25.0）
+## 新版本核心能力（v0.22 – v0.26.0）
 
 - **单点断点调试（`workbench debug` / `blackbox.debugEntry`）**：零写盘、禁超时、主线程执行，直接复用 VS Code 已安装的 `ms-python.debugpy` / `ms-python.python` 命中断点（支持顶层函数、类方法、`async def` 与 `extends` 变体）。调试入口默认带 `--stop-on-call`，会话会在目标函数前暂停，不再一闪而过（v0.24.3）；多根工作区路径按盘符大小写归一化匹配，`startDebugging` 失败会明确告警（v0.24.2）。
 - **零依赖内存 AST 变异自检（`workbench mutate` / `blackbox.mutateCheck`）**：纯标准库内存变异验证断言判别力，存活变异体以行尾幽灵字标出并支持悬停一键触发 **AI 精修（`blackbox.refineCase`）**。
@@ -19,6 +19,9 @@
 - **手动 AI 创建与零 AI 首跑增强（`blackbox.aiCreateCase`）**：支持带业务场景描述直接由 AI 创建并验证 Case；静态推导 `self.lock/retries/cfg` 属性与默认参数让常规类方法零 AI 首跑即绿。
 - **原生 VS Code 深度集成**：`workbench.json` / `refs.json` JSON Schema 自动补全与校验、失败 `TestMessage.diff` Peek 对比、原生 `TestCoverage` 行级绿/红覆盖率、资源管理器 `Flaky/存活变异/漂移` 文件角标、`viewsWelcome` 空状态引导、`walkthroughs` 入门卡与 `blackbox.quickMenu` 快捷中枢。
 - **逐步操作审计日志（v0.24.4）**：每次命令操作记一行结构化 JSON 到工作区 `.reelcase/audit.jsonl`（含 ISO 时间戳、操作名、脱敏参数摘要、耗时、结果），并同步到 `Blackbox Workbench` 输出通道。用于按真实时序复盘「点了没反应」这类问题，无需手工插桩。
+- **零门槛体检（v0.26.0）**：`blackbox.quickOnboard` 无需 AI Key 即可扫描公开 Python 函数、补齐示例入参并回放验证，清单默认写入 `.reelcase/workbench.json`，不污染项目根目录；同时自动发现已有的隐藏清单。
+- **原生可视化总览（v0.26.0）**：`blackbox.openDashboard` 一屏展示 5 项健康度 KPI、纯 SVG 回放趋势、Git Diff 覆盖缺口（带一键生成按钮）与近期脱敏审计记录，零 npm 依赖。
+- **主流业务框架兼容（v0.26.0）**：纯标准库语义桩与入参适配，覆盖 FastAPI `Request`/`Depends`、Pydantic `BaseModel`/`dataclass`、SQLAlchemy/Django 链式查询与 Redis，显著提升复杂 Service 首跑绿率。
 
 
 Reelcase 在 VS Code 里做两件事：

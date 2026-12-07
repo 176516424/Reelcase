@@ -201,6 +201,8 @@ function registerQuickHub({
   context.subscriptions.push(
     reg('blackbox.quickMenu', async () => {
       const items = [
+        { label: '$(dashboard) 打开可视化总览面板', description: 'blackbox.openDashboard', command: 'blackbox.openDashboard' },
+        { label: '$(zap) 30 秒体检当前项目（无需 AI）', description: 'blackbox.quickOnboard', command: 'blackbox.quickOnboard' },
         { label: '$(play) 全量回放清单', description: 'blackbox.runAll', command: 'blackbox.runAll' },
         { label: '$(git-pull-request) 增量回放变更相关 Case (Git Diff)', description: 'blackbox.runChanged', command: 'blackbox.runChanged' },
         { label: '$(debug-alt) 单点调试 Case', description: 'blackbox.debugEntry', command: 'blackbox.debugEntry' },

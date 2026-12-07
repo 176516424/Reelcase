@@ -10,7 +10,7 @@
 ---
 
 
-## What's New in v0.22 – v0.25.0
+## What's New in v0.22 – v0.26.0
 
 - **Single-case breakpoint debugging (`workbench debug` / `blackbox.debugEntry`)**: zero-write, no timeout, main-thread execution; reuses the VS Code-installed `ms-python.debugpy` / `ms-python.python` to hit breakpoints (top-level functions, class methods, `async def`, and `extends` variants). Debug entries pass `--stop-on-call` by default so the session pauses at the target function instead of flashing by (v0.24.3); multi-root workspace paths are normalized by drive-letter case, and `startDebugging` failures produce an explicit alert (v0.24.2).
 - **Zero-dependency in-memory AST mutation testing (`workbench mutate` / `blackbox.mutateCheck`)**: stdlib-only mutation validates assertion discriminating power; surviving mutants are marked as ghost text at end-of-line, with a hover action to trigger **AI refinement (`blackbox.refineCase`)**.
@@ -18,6 +18,9 @@
 - **Local SQLite replay history and flaky monitoring (`workbench run --repeat N` / `workbench history` / `workbench flaky`)**: zero third-party dependencies, automatic detection of flaky cases under the same source SHA, plus semantic exit codes via `workbench run --classify`.
 - **Manual AI case creation and zero-AI first-run enhancements (`blackbox.aiCreateCase`)**: describe a business scenario and let AI create and verify a Case; static inference of `self.lock/retries/cfg` attributes and default parameters makes ordinary class methods pass on the first run without AI.
 - **Native VS Code integration**: JSON Schema completion/validation for `workbench.json` / `refs.json`, failure `TestMessage.diff` Peek comparison, native `TestCoverage` line-level green/red coverage, Explorer badges for Flaky / surviving-mutant / drift, `viewsWelcome` empty-state guidance, `walkthroughs` onboarding, and the `blackbox.quickMenu` quick-action hub.
+- **Zero-friction onboarding (v0.26.0)**: `blackbox.quickOnboard` scans public Python functions without an AI key, generates sample inputs, verifies replay, and writes the manifest to `.reelcase/workbench.json` so the project root stays clean; auto-discovery also accepts an existing hidden manifest.
+- **Native Webview dashboard (v0.26.0)**: `blackbox.openDashboard` shows 5 health KPIs, an inline SVG replay trend, Git Diff coverage gaps with one-click case generation, and recent redacted audit events — zero npm dependencies.
+- **Business framework presets (v0.26.0)**: stdlib-only semantic stubs and input coercion for FastAPI `Request`/`Depends`, Pydantic `BaseModel`/`dataclass`, SQLAlchemy/Django chainable queries, and Redis, lifting first-run green rate for complex services.
 - **Per-action audit log (v0.24.4)**: every command writes a structured JSON line to `<workspace>/.reelcase/audit.jsonl` (ISO timestamp, op, redacted parameter summary, duration, result) and mirrors it to the `Blackbox Workbench` output channel. Use it to reconstruct "clicked but nothing happened" reports from real timelines, with no manual instrumentation.
 
 

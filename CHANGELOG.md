@@ -3,6 +3,19 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.26.0] - 2026-12-07
+
+### Added
+- [零门槛冷启动与隐藏配置] 支持 `.reelcase/workbench.json` 自动探测与默认写入（避免污染项目根目录）；新增 `blackbox_quick_onboard` / `blackbox.quickOnboard`（「⚡ 30 秒体检当前项目」），无需 AI Key 即可扫描公开函数、自动补齐示例入参并回放验证生成首批用例。
+- [可视化总览仪表盘] 新增零 npm 依赖原生 Webview 面板 `ui/dashboard.js` + `media/dashboard.html`（命令 `blackbox.openDashboard`），一屏展示 5 项健康度 KPI、纯 SVG 回放趋势图、Git Diff 变更覆盖缺口（带一键生成按钮）与近期操作审计记录。
+- [主流 Python 业务框架开箱支持] 新增 `reelcase/blackbox/framework_presets.py`，内置 FastAPI（`Request` / `Depends` 剥离）、Pydantic `BaseModel` / `dataclass` 自动实例化或 `SimpleNamespace` 回退、SQLAlchemy/ORM `ChainableQueryStub` 链式查询替身与 `RedisStub`；接入 `executors._call_function` 与 `case_gen.sample_value`，大幅提升复杂 Service 首跑绿率。
+
+### Fixed
+- [仪表盘历史数据链路] `ui/dashboard.js` 原读取 `res.history`/`res.records`，但 bridge 的 `blackbox_history` 只返回 `res.items`；且不传 `caseName` 时返回的是 runs 批次汇总，导致趋势图与通过率永远为空。已改为请求 `caseName:'*'` 并读取 `res.items`，补 Node 判别力测试（断言通过率 50%、明细条数 2）。
+- [漂移 KPI 恒零] 仪表盘原从 `lastStatus.entries[].drift` 取漂移数，但 `refs_status` 并不返回该字段；已改为读取 `lastDrift` Map，按 `drifted`/`no-baseline` 计数，与 `resyncCases` 口径一致。
+- [生成按钮属性转义] Git Diff 缺口表的一键生成按钮把路径直接拼进单引号 `onclick` 属性，路径含 `'` 时会截断属性；已对 payload 做 `&#39;` 转义并补判别力测试。
+- [无注解入参过度转换回归] `framework_presets.coerce_single_input` 把 `inspect.Parameter.empty`（本身是类）当成自定义模型，导致无注解的 `data`/`value`/`exception` 等 dict 入参被转成 `SimpleNamespace`，跨项目矩阵 6 个 Case 回归（28/34）。已仅在「模型适配」分支排除空注解，保留按参数名的 `db`/`request`/`redis` 桩适配；补无注解 dict 判别力测试，矩阵恢复 34/34。
+
 ## [0.25.0] - 2026-12-07
 
 ### Added

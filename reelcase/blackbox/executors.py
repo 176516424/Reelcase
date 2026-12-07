@@ -244,9 +244,12 @@ def _resolve_input(value, dep_objects):
 
 
 def _call_function(fn, scenario, dep_objects=None):
+    from . import framework_presets  # noqa: PLC0415
+
     inputs = scenario.get("inputs") or {}
     order = scenario.get("input_order") or []
     resolved = {key: _resolve_input(value, dep_objects) for key, value in inputs.items()}
+    resolved = framework_presets.coerce_call_inputs(fn, resolved)
     args = [resolved[key] for key in order]
     kwargs = {key: value for key, value in resolved.items() if key not in order}
     ret = fn(*args, **kwargs)

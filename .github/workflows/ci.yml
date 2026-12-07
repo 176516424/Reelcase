@@ -77,7 +77,7 @@ jobs:
           PY
 
       - name: Node tests
-        run: node --test test/audit.test.js test/blackbox-activation.test.js test/blackbox-ui.test.js test/contracts.test.js
+        run: node --test test/audit.test.js test/dashboard.test.js test/blackbox-activation.test.js test/blackbox-ui.test.js test/contracts.test.js
 
       - name: Compatibility verification
         env:
