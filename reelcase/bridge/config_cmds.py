@@ -164,3 +164,27 @@ def cmd_demo(_req: dict) -> dict:
     finally:
         sys.stdout = real_stdout
     return {"returncode": code, "log": buf.getvalue()}
+
+
+def cmd_license_status(req: dict) -> dict:  # noqa: ARG001
+    """返回当前离线授权状态与特性分层（v0.28.0）。"""
+    from reelcase import licensing
+    status = licensing.load_active_license()
+    return {"ok": True, **status}
+
+
+def cmd_license_activate(req: dict) -> dict:
+    """校验并激活离线授权码到本地 ~/.reelcase/license.json（v0.28.0）。"""
+    from reelcase import licensing
+    token = str(req.get("token") or "").strip()
+    if not token:
+        raise ValueError("请输入授权码")
+    info = licensing.save_license(token)
+    return {"ok": True, **info}
+
+
+def cmd_license_deactivate(req: dict) -> dict:  # noqa: ARG001
+    """移除本机离线授权文件（退回 Community 版）。"""
+    from reelcase import licensing
+    removed = licensing.clear_license()
+    return {"ok": True, "removed": removed, **licensing.load_active_license()}

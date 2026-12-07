@@ -29,6 +29,7 @@ const { createProgressTracker, formatAiUsageSummary } = require('./progress');
 const { buildDebugConfig, resolvePythonDebugType } = require('./debug');
 const { createAuditLogger, readAuditEvents } = require('./audit');
 const { createDashboardController } = require('./dashboard');
+const { formatLicenseBadge } = require('./license');
 const { setupDiagnosticsAndSnapshot } = require('./diagnostics');
 const { registerV023Commands } = require('./v023-commands');
 const {
@@ -1993,6 +1994,38 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   context.subscriptions.push(
     reg('blackbox.openDashboard', async () => {
       await dashboard.open();
+    }),
+    reg('blackbox.licenseStatus', async () => {
+      const res = await bbCall('license_status', {});
+      const badge = formatLicenseBadge(res);
+      output.appendLine(`[License] ${badge.label}`);
+      const choice = await vscode.window.showInformationMessage(
+        `Reelcase 当前授权：${badge.label}`,
+        badge.isPro ? '更换授权码' : '激活 Pro / Team 授权',
+      );
+      if (choice) {
+        await vscode.commands.executeCommand('blackbox.activateLicense');
+      }
+      return res;
+    }),
+    reg('blackbox.activateLicense', async () => {
+      const token = await vscode.window.showInputBox({
+        prompt: '粘贴 Reelcase 离线授权码（REELCASE1....，留空取消）',
+        placeHolder: 'REELCASE1.<payload>.<signature>',
+        ignoreFocusOut: true,
+      });
+      if (!token || !token.trim()) return { cancelled: true };
+      try {
+        const res = await bbCall('license_activate', { token: token.trim() });
+        const badge = formatLicenseBadge(res);
+        output.appendLine(`[License] 已激活：${badge.label}`);
+        await dashboard.refresh();
+        void vscode.window.showInformationMessage(`Reelcase 授权激活成功：${badge.label}`);
+        return res;
+      } catch (err) {
+        void vscode.window.showErrorMessage(`授权激活失败：${errorText(err)}`);
+        throw err;
+      }
     }),
     reg('blackbox.quickOnboard', async () => {
       if (!guardNotRunning('30 秒项目体检')) return;

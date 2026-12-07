@@ -94,3 +94,19 @@ test('v0.26.0: collectData 必须按 caseName:* 读取 bridge 的 items，且用
   assert.ok(html.includes('2'), '漂移计数应来自 lastDrift');
   controller.dispose();
 });
+
+test('v0.28.0: formatLicenseBadge 与 Dashboard 授权徽章渲染', () => {
+  const { formatLicenseBadge } = require('../ui/license');
+  assert.equal(formatLicenseBadge({ valid: false }).isPro, false);
+  const team = formatLicenseBadge({ valid: true, tier: 'team', holder: 'Acme', seats: 8, days_remaining: 300 });
+  assert.equal(team.isPro, true);
+  assert.ok(team.label.includes('TEAM'));
+  assert.ok(team.label.includes('8 席位'));
+
+  const html = buildDashboardHtml({
+    license: { valid: true, tier: 'pro', holder: 'Alice', days_remaining: 100 },
+    kpi: { totalCases: 1 },
+  });
+  assert.ok(html.includes('PRO · Alice'));
+  assert.ok(html.includes('激活授权'));
+});

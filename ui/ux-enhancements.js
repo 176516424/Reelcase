@@ -215,6 +215,7 @@ function registerQuickHub({
         { label: '$(history) 查看回放历史趋势', description: 'blackbox.showHistory', command: 'blackbox.showHistory' },
         { label: '$(output) 查看操作审计日志 (audit.jsonl)', description: 'blackbox.viewAuditLog', command: 'blackbox.viewAuditLog' },
         { label: '$(clippy) 导出脱敏诊断包到剪贴板', description: 'blackbox.exportDiagnostics', command: 'blackbox.exportDiagnostics' },
+        { label: '$(key) 查看 / 激活离线授权', description: 'blackbox.licenseStatus', command: 'blackbox.licenseStatus' },
         { label: '$(file-code) 打开最近 HTML 报告', description: 'blackbox.openReport', command: 'blackbox.openReport' },
       ];
       const pick = await vscode.window.showQuickPick(items, {

@@ -110,7 +110,7 @@
 <body>
   <div class="header">
     <div class="title">
-      <h1>Reelcase 总览仪表盘</h1>
+      <h1>Reelcase 总览仪表盘 {{LICENSE_BADGE}}</h1>
       <div class="sub">{{SUBTITLE}}</div>
     </div>
     <div class="actions">
@@ -119,6 +119,7 @@
       <button class="secondary" onclick="send('runChanged')">🔀 增量回放</button>
       <button class="secondary" onclick="send('mutateCheck')">🧬 变异自检</button>
       <button class="secondary" onclick="send('exportDiagnostics')">📋 导出诊断包</button>
+      <button class="secondary" onclick="send('activateLicense')">🔑 激活授权</button>
     </div>
   </div>
 

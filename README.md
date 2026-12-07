@@ -10,7 +10,7 @@
 ---
 
 
-## What's New in v0.22 – v0.27.0
+## What's New in v0.22 – v0.28.0
 
 - **Single-case breakpoint debugging (`workbench debug` / `blackbox.debugEntry`)**: zero-write, no timeout, main-thread execution; reuses the VS Code-installed `ms-python.debugpy` / `ms-python.python` to hit breakpoints (top-level functions, class methods, `async def`, and `extends` variants). Debug entries pass `--stop-on-call` by default so the session pauses at the target function instead of flashing by (v0.24.3); multi-root workspace paths are normalized by drive-letter case, and `startDebugging` failures produce an explicit alert (v0.24.2).
 - **Zero-dependency in-memory AST mutation testing (`workbench mutate` / `blackbox.mutateCheck`)**: stdlib-only mutation validates assertion discriminating power; surviving mutants are marked as ghost text at end-of-line, with a hover action to trigger **AI refinement (`blackbox.refineCase`)**.
@@ -21,6 +21,7 @@
 - **Zero-friction onboarding (v0.26.0)**: `blackbox.quickOnboard` scans public Python functions without an AI key, generates sample inputs, verifies replay, and writes the manifest to `.reelcase/workbench.json` so the project root stays clean; auto-discovery also accepts an existing hidden manifest.
 - **Native Webview dashboard (v0.26.0)**: `blackbox.openDashboard` shows 5 health KPIs, an inline SVG replay trend, Git Diff coverage gaps with one-click case generation, and recent redacted audit events — zero npm dependencies.
 - **Business framework presets (v0.26.0)**: stdlib-only semantic stubs and input coercion for FastAPI `Request`/`Depends`, Pydantic `BaseModel`/`dataclass`, SQLAlchemy/Django chainable queries, and Redis, lifting first-run green rate for complex services.
+- **Offline licensing & Open-Core tiers (v0.28.0)**: stdlib-only HMAC-SHA256 `REELCASE1.*` tokens, `python -m reelcase.licensing issue / verify`, `REELCASE_LICENSE_KEY` / `~/.reelcase/license.json`, `blackbox.licenseStatus` / `blackbox.activateLicense`, and a live Dashboard tier badge. The built-in signing secret is for development only; set `REELCASE_LICENSE_SECRET` for real offline issuance.
 - **Per-action audit log (v0.24.4)**: every command writes a structured JSON line to `<workspace>/.reelcase/audit.jsonl` (ISO timestamp, op, redacted parameter summary, duration, result) and mirrors it to the `Blackbox Workbench` output channel. Use it to reconstruct "clicked but nothing happened" reports from real timelines, with no manual instrumentation.
 
 

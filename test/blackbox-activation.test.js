@@ -1299,3 +1299,30 @@ test('v0.26.0: 支持 .reelcase/workbench.json 隐藏清单探测、quickOnboard
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('v0.28.0: licenseStatus 与 activateLicense 已注册并接入审计', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-v028-'));
+  fs.writeFileSync(path.join(tmp, 'workbench.json'), JSON.stringify({ schema_version: 'workbench-v1', entries: [] }));
+  const oldFolders = vscodeMock.workspace.workspaceFolders;
+  const oldInputBox = vscodeMock.window.showInputBox;
+  vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: tmp } }];
+  vscodeMock.window.showInputBox = async () => 'REELCASE1.demo.sig';
+  try {
+    const { calls } = await activateWithBridge((req) => {
+      if (req.cmd === 'license_status') return { ok: true, valid: false, tier: 'community' };
+      if (req.cmd === 'license_activate') return { ok: true, valid: true, tier: 'pro', holder: 'Demo', days_remaining: 365 };
+      return undefined;
+    });
+    assert.ok(registered.has('blackbox.licenseStatus'));
+    assert.ok(registered.has('blackbox.activateLicense'));
+    const st = await registered.get('blackbox.licenseStatus')();
+    assert.equal(st.tier, 'community');
+    const actRes = await registered.get('blackbox.activateLicense')();
+    assert.equal(actRes.tier, 'pro');
+    assert.ok(calls.some((c) => c.cmd === 'license_activate'));
+  } finally {
+    vscodeMock.workspace.workspaceFolders = oldFolders;
+    vscodeMock.window.showInputBox = oldInputBox;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

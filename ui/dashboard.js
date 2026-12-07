@@ -4,6 +4,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { formatLicenseBadge } = require('./license');
 
 function escapeHtml(text) {
   return String(text ?? '')
@@ -70,7 +71,11 @@ function buildDashboardHtml(data, templateText) {
     }).join('')}</tbody></table>`
     : '<div class="empty">暂无操作审计记录。</div>';
 
+  const licBadge = formatLicenseBadge(data.license);
+  const licHtml = `<span class="pill ${escapeHtml(licBadge.pillClass)}">${escapeHtml(licBadge.label)}</span>`;
+
   return tpl
+    .replace('{{LICENSE_BADGE}}', licHtml)
     .replace('{{SUBTITLE}}', escapeHtml(data.subtitle || '工作区概览'))
     .replace('{{KPI_CARDS}}', kpiCards)
     .replace('{{HISTORY_META}}', escapeHtml(`${history.length} 条记录`))
@@ -100,6 +105,12 @@ function createDashboardController({
     let history = [];
     let flaky = [];
     let uncoveredTargets = [];
+    let license = { valid: false, tier: 'community' };
+    if (typeof bbCall === 'function') {
+      try {
+        license = await bbCall('license_status', {});
+      } catch { /* ignore */ }
+    }
     if (root && typeof bbCall === 'function') {
       try {
         // bridge 的 blackbox_history 只返回 items；不带 caseName 时是批次汇总，
@@ -133,6 +144,7 @@ function createDashboardController({
         flakyCount: flaky.length,
         driftedCount,
       },
+      license,
       history,
       uncoveredTargets,
       auditEvents,
@@ -161,6 +173,7 @@ function createDashboardController({
         else if (action === 'runChanged') await vscode.commands.executeCommand('blackbox.runChanged');
         else if (action === 'mutateCheck') await vscode.commands.executeCommand('blackbox.mutateCheck');
         else if (action === 'exportDiagnostics') await vscode.commands.executeCommand('blackbox.exportDiagnostics');
+        else if (action === 'activateLicense') await vscode.commands.executeCommand('blackbox.activateLicense');
         else if (action === 'generateCase' && msg.payload) {
           const root = typeof getRoot === 'function' ? getRoot() : '';
           const uri = root && msg.payload.file ? vscode.Uri.file(path.join(root, msg.payload.file)) : undefined;

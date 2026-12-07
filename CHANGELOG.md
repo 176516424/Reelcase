@@ -3,6 +3,16 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.28.0] - 2026-12-07
+
+### Added
+- [零依赖离线授权与 Open-Core 分层] 新增 `reelcase/licensing.py`（纯标准库 HMAC-SHA256 离线签名校验 `REELCASE1.*`，支持 `python -m reelcase.licensing issue / verify`、`REELCASE_LICENSE_KEY` 环境变量与 `~/.reelcase/license.json` 原子持久化）。
+- [IDE 授权状态与激活闭环] 新增 `ui/license.js`、bridge 命令 `license_status` / `license_activate` / `license_deactivate`、VS Code 命令 `blackbox.licenseStatus` / `blackbox.activateLicense`，Dashboard 顶栏展示授权徽章与一键激活入口，QuickHub 增加授权入口。
+
+### Fixed
+- [畸形授权码崩溃] 非 ASCII 字符的授权码在 `payload_b64.encode("ascii")` 处抛 `UnicodeEncodeError`，与「永不抛异常」承诺相反，会让 IDE 授权状态查询直接失败；已把编码纳入签名校验的异常兜底，并修复签名有效但 `seats` 损坏时的 `ValueError`，补判别力测试。
+- [展示口径] 默认内置签名密钥仅用于开发演示；正式离线发卡必须设置 `REELCASE_LICENSE_SECRET`（否则任何人都可用公开密钥自行签发 Pro/Team 令牌）。
+
 ## [0.27.0] - 2026-12-07
 
 ### Added

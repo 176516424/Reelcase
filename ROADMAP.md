@@ -276,6 +276,16 @@ Together with v0.11.0 triage the maintenance path is now closed: failure → AI 
 | 2 | Landing page & demo script / 落地页与演示脚本 | Static GitHub Pages `docs/index.html` + 60s recording storyboard `docs/demo-script.md`. | ✅ Shipped |
 | 3 | Local model field extraction fix | Fixed `case_gen.py` local `BaseModel`/`dataclass` field extraction (`src` variable). | ✅ Shipped |
 
+## v0.28.0 — Shipped ✅ (2026-12-07)
+
+**Theme: Offline Licensing & Commercial Readiness / 离线授权基建与商业化闭环**
+
+| # | Item / 条目 | Detail / 说明 | Status |
+|---|---|---|---|
+| 1 | Offline license engine / 离线授权引擎 | Zero-dep `reelcase/licensing.py` (`REELCASE1.*` HMAC-SHA256 `issue`/`verify`, `~/.reelcase/license.json`, `REELCASE_LICENSE_KEY`). | ✅ Shipped |
+| 2 | IDE license UX / 编辑器内激活与徽章 | `ui/license.js`, `blackbox.licenseStatus` / `blackbox.activateLicense`, Dashboard tier badge and QuickHub entry. | ✅ Shipped |
+| 3 | Malformed key hardening / 畸形授权码加固 | Non-ASCII tokens and corrupted `seats` fields no longer raise; regression tests added. | ✅ Shipped |
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。

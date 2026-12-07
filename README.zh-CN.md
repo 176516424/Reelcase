@@ -10,7 +10,7 @@
 ---
 
 
-## 新版本核心能力（v0.22 – v0.27.0）
+## 新版本核心能力（v0.22 – v0.28.0）
 
 - **单点断点调试（`workbench debug` / `blackbox.debugEntry`）**：零写盘、禁超时、主线程执行，直接复用 VS Code 已安装的 `ms-python.debugpy` / `ms-python.python` 命中断点（支持顶层函数、类方法、`async def` 与 `extends` 变体）。调试入口默认带 `--stop-on-call`，会话会在目标函数前暂停，不再一闪而过（v0.24.3）；多根工作区路径按盘符大小写归一化匹配，`startDebugging` 失败会明确告警（v0.24.2）。
 - **零依赖内存 AST 变异自检（`workbench mutate` / `blackbox.mutateCheck`）**：纯标准库内存变异验证断言判别力，存活变异体以行尾幽灵字标出并支持悬停一键触发 **AI 精修（`blackbox.refineCase`）**。
@@ -22,6 +22,7 @@
 - **零门槛体检（v0.26.0）**：`blackbox.quickOnboard` 无需 AI Key 即可扫描公开 Python 函数、补齐示例入参并回放验证，清单默认写入 `.reelcase/workbench.json`，不污染项目根目录；同时自动发现已有的隐藏清单。
 - **原生可视化总览（v0.26.0）**：`blackbox.openDashboard` 一屏展示 5 项健康度 KPI、纯 SVG 回放趋势、Git Diff 覆盖缺口（带一键生成按钮）与近期脱敏审计记录，零 npm 依赖。
 - **主流业务框架兼容（v0.26.0）**：纯标准库语义桩与入参适配，覆盖 FastAPI `Request`/`Depends`、Pydantic `BaseModel`/`dataclass`、SQLAlchemy/Django 链式查询与 Redis，显著提升复杂 Service 首跑绿率。
+- **离线授权与 Open-Core 分层（v0.28.0）**：纯标准库 HMAC-SHA256 `REELCASE1.*` 令牌，支持 `python -m reelcase.licensing issue / verify`、`REELCASE_LICENSE_KEY` / `~/.reelcase/license.json`、`blackbox.licenseStatus` / `blackbox.activateLicense` 与 Dashboard 实时授权徽章。内置签名密钥仅供开发演示，正式离线发卡必须设置 `REELCASE_LICENSE_SECRET`。
 
 
 Reelcase 在 VS Code 里做两件事：
