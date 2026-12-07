@@ -990,6 +990,31 @@ test('startDebugging 多根工作区盘符大小写失配仍能启动；返回 f
   }
 });
 
+// ---------------------------------------------------------------- v0.24.3 调试默认断点
+test('v0.24.3: debugEntryByIndex 默认带 --stop-on-call（可在目标函数前暂停）；显式关闭才省略', async () => {
+  const started = [];
+  const origDebug = vscodeMock.debug;
+  vscodeMock.debug = {
+    startDebugging: async (folder, cfg) => {
+      started.push({ folder, cfg });
+      return true;
+    },
+  };
+  try {
+    // 默认（CodeLens / 命令面板 / 测试树入口均不传 options）必须带 --stop-on-call，
+    // 否则回放 <1s 跑完退出，debugpy 一闪而过，用户看到“点了没反应”。
+    await activateWithBridge();
+    await registered.get('blackbox.debugEntryByIndex')(0);
+    assert.equal(started.length, 1);
+    assert.ok(
+      started[0].cfg.args.includes('--stop-on-call'),
+      '默认调试必须在目标函数前暂停，避免会话一闪而过',
+    );
+  } finally {
+    vscodeMock.debug = origDebug;
+  }
+});
+
 // ---------------------------------------------------------------- v0.23.0 前端质量命令
 test('blackbox.mutateCheck / diffTargets / boundaryVariants / showFlaky 全部注册并正常调用 bridge', async () => {
   const infos = [];

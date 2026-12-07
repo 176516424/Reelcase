@@ -3,6 +3,12 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.24.3] - 2026-12-07
+
+### Fixed
+- [单点调试一闪而过] v0.24.2 虽修复了 `startDebugging` 静默失败，但所有调试入口（CodeLens / 命令面板 / 测试树）调用 `startDebugForEntry` 时均未传 `stopOnCall`，`buildDebugConfig` 默认不生成 `--stop-on-call`；`workbench debug` 会在 <1s 内跑完整个回放并退出，debugpy 会话随之结束，用户表现为「点了调试没反应」。改为默认启用 `stopOnCall`（显式传 `false` 才关闭），确保 `breakpoint()` 在调用目标函数前暂停；新增判别力测试断言默认 launch args 含 `--stop-on-call`。
+- 实测：`workbench debug --stop-on-call` 在无调试器时因 `breakpoint()` 进入 pdb 返回 1，设 `PYTHONBREAKPOINT=0`（模拟 debugpy 接管）返回 0，证明断点被真实触发。
+
 ## [0.24.2] - 2026-12-07
 
 ### Fixed

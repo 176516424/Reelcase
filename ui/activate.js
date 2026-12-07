@@ -362,7 +362,10 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       extRoot: path.resolve(__dirname, '..'),
       pythonCommand: effectivePython(),
       debugType: probe.type,
-      stopOnCall: Boolean(options.stopOnCall),
+      // 单点调试必须在调用目标函数前暂停：否则回放会在 <1s 内跑完退出，
+      // debugpy 会话一闪而过，用户看到的就是“点了没反应”。显式传 false
+      // 才关闭（例如只想让源码里手打的断点生效）。
+      stopOnCall: options.stopOnCall !== false,
     });
     output.appendLine(`[Debug] 启动单点调试：${entry.name} (type=${debugConfig.type})`);
     output.appendLine(`[Debug] folder=${folder ? folder.uri.fsPath : '<auto>'} config=${JSON.stringify(debugConfig)}`);
