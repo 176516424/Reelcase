@@ -27,6 +27,7 @@ const {
 } = require('./editor-ux');
 const { createProgressTracker, formatAiUsageSummary } = require('./progress');
 const { buildDebugConfig, resolvePythonDebugType } = require('./debug');
+const { createAuditLogger } = require('./audit');
 const { setupDiagnosticsAndSnapshot } = require('./diagnostics');
 const { registerV023Commands } = require('./v023-commands');
 const {
@@ -145,6 +146,12 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
   context.subscriptions.push(output);
   if (configSource) output.appendLine(`Configuration loaded: ${configSource}`);
   for (const warning of warnings) output.appendLine(`[WARN] ${warning}`);
+
+  // v0.24.4：统一操作审计。getRoot 用闭包读实时 root，relocate 切根后自动写到新项目。
+  const audit = createAuditLogger({ getRoot: () => root, output });
+  output.appendLine(`[AUDIT] 操作审计已启用 → ${root ? path.join(root, audit.AUDIT_DIR, audit.AUDIT_FILE) : '<无工作区，仅输出通道>'}`);
+  const audited = (op, handler) => audit.wrap(op, handler);
+  const reg = (name, fn) => vscode.commands.registerCommand(name, audited(name, fn));
 
   let manifestPath = root ? path.join(root, config.manifest) : '';
   let running = false;
@@ -1124,7 +1131,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
   // ------------------------------------------------------------------- commands
   context.subscriptions.push(
-    vscode.commands.registerCommand('blackbox.validateManifest', async () => {
+    reg('blackbox.validateManifest', async () => {
       const base = requireRoot();
       if (!base) return;
       try {
@@ -1146,16 +1153,16 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       await refreshAll();
     }),
 
-    vscode.commands.registerCommand('blackbox.runAll', async () => {
+    reg('blackbox.runAll', async () => {
       const base = requireRoot();
       if (base) await execute();
     }),
 
-    vscode.commands.registerCommand('blackbox.generateCaseForSymbol', async (uriArg, symbol) => {
+    reg('blackbox.generateCaseForSymbol', async (uriArg, symbol) => {
       await generateCaseForSymbol(uriArg, symbol);
     }),
 
-    vscode.commands.registerCommand('blackbox.runEntry', async (node) => {
+    reg('blackbox.runEntry', async (node) => {
       const base = requireRoot();
       if (!base) return;
       const resolved = resolveEntryNode(node);
@@ -1185,7 +1192,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       await execute([target]);
     }),
 
-    vscode.commands.registerCommand('blackbox.debugEntry', async (node) => {
+    reg('blackbox.debugEntry', async (node) => {
       if (!guardNotRunning('单点调试')) return;
       if (!requireRoot()) return;
       const entries = (lastStatus && Array.isArray(lastStatus.entries)) ? lastStatus.entries : [];
@@ -1209,7 +1216,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
       await startDebugForEntry(entry);
     }),
-    vscode.commands.registerCommand('blackbox.debugEntryByIndex', async (index) => {
+    reg('blackbox.debugEntryByIndex', async (index) => {
       if (!guardNotRunning('单点调试')) return;
       if (!requireRoot()) return;
       const entries = (lastStatus && Array.isArray(lastStatus.entries)) ? lastStatus.entries : [];
@@ -1220,7 +1227,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
       await startDebugForEntry(entry);
     }),
-    vscode.commands.registerCommand('blackbox.runEntryByIndex', async (index) => {
+    reg('blackbox.runEntryByIndex', async (index) => {
       const base = requireRoot();
       if (!base || typeof index !== 'number') return;
       const allItems = [];
@@ -1233,7 +1240,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       await execute([target]);
     }),
 
-    vscode.commands.registerCommand('blackbox.registerRef', async (node) => {
+    reg('blackbox.registerRef', async (node) => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1267,7 +1274,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       await refreshAll();
     }),
 
-    vscode.commands.registerCommand('blackbox.openReport', async (node) => {
+    reg('blackbox.openReport', async (node) => {
       const base = requireRoot();
       if (!base) return;
       const entry = resolveEntryNode(node);
@@ -1280,7 +1287,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       await openReport(runDir);
     }),
 
-    vscode.commands.registerCommand('blackbox.generateWorkbench', async () => {
+    reg('blackbox.generateWorkbench', async () => {
       if (!guardNotRunning()) return;
       const folders = vscode.workspace.workspaceFolders || [];
       if (!folders.length) {
@@ -1348,7 +1355,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
     }),
 
-    vscode.commands.registerCommand('blackbox.runCoverage', async (node) => {
+    reg('blackbox.runCoverage', async (node) => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1390,7 +1397,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
     }),
 
-    vscode.commands.registerCommand('blackbox.resyncCases', async () => {
+    reg('blackbox.resyncCases', async () => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1422,7 +1429,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     // v0.11.0：Mock 层自愈——把回放真实报错回喂 AI 重写 self 替身桩后重放。
-    vscode.commands.registerCommand('blackbox.healStub', async (node) => {
+    reg('blackbox.healStub', async (node) => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1477,7 +1484,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     // v0.11.0：漂移智能分析——AI 判断源码变更是否影响回放行为并给建议动作。
-    vscode.commands.registerCommand('blackbox.driftAnalyze', async () => {
+    reg('blackbox.driftAnalyze', async () => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1507,7 +1514,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     // v0.11.0：失败一键分诊——最近一次回放的失败明细交 AI 归类根因并给建议。
-    vscode.commands.registerCommand('blackbox.triageFailures', async () => {
+    reg('blackbox.triageFailures', async () => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1546,7 +1553,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     // v0.12.0：Re-bless——把本次回放的实际输出采纳为新期望（断言过期场景）。
-    vscode.commands.registerCommand('blackbox.blessCase', async (node) => {
+    reg('blackbox.blessCase', async (node) => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1593,7 +1600,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
     // v0.12.0：自然语言改 Case——中文指令 → AI 修改入口或生成 extends 变体，
     // 写盘（自动备份）后回放验证，失败自动回滚。
-    vscode.commands.registerCommand('blackbox.editCase', async (node) => {
+    reg('blackbox.editCase', async (node) => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1659,7 +1666,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
 
     // v0.17.0：按真实报错让 AI 重新生成 Case（右键 / Report 横幅均可触发）。
     // 复用 editCase 的备份→回放验证→回滚链路，报错上下文由后端自动构造。
-    vscode.commands.registerCommand('blackbox.regenerateCase', async (arg) => {
+    reg('blackbox.regenerateCase', async (arg) => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1736,7 +1743,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     // v0.17.1：报告横幅「查看完整分析」——复用已缓存的分诊结果，不重复调 AI。
-    vscode.commands.registerCommand('blackbox.showTriagePanel', async (runDirArg) => {
+    reg('blackbox.showTriagePanel', async (runDirArg) => {
       const runDir = typeof runDirArg === 'string' ? runDirArg : '';
       const result = runDir ? aiAnalysisCache.get(runDir) : undefined;
       if (!result) {
@@ -1747,7 +1754,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
 
     // v0.13.0：快照基线 vs 实际输出——原生 vscode.diff 左右分栏对比。
-    vscode.commands.registerCommand('blackbox.showSnapshotDiff', async (node) => {
+    reg('blackbox.showSnapshotDiff', async (node) => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1810,7 +1817,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
     }),
 
-    vscode.commands.registerCommand('blackbox.recordFromRecordings', async () => {
+    reg('blackbox.recordFromRecordings', async () => {
       if (!guardNotRunning()) return;
       if (!root) {
         void vscode.window.showWarningMessage('No workspace folder found; cannot convert recordings.');
@@ -1848,13 +1855,13 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
     }),
 
-    vscode.commands.registerCommand('blackbox.refresh', async () => {
+    reg('blackbox.refresh', async () => {
       await refreshAll();
     }),
 
     // v0.15.0：一键清空所有 Case——只清清单 entries，清空前整份备份（可逆）。
     // 必须二次确认（modal），并显式告知不会删除场景/快照/运行记录。
-    vscode.commands.registerCommand('blackbox.clearAllCases', async () => {
+    reg('blackbox.clearAllCases', async () => {
       if (!guardNotRunning()) return;
       const base = requireRoot();
       if (!base) return;
@@ -1908,7 +1915,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       }
     }),
 
-    vscode.commands.registerCommand('blackbox.openSource', async (fsPath, line) => {
+    reg('blackbox.openSource', async (fsPath, line) => {
       if (typeof fsPath !== 'string' || !fs.existsSync(fsPath)) {
         void vscode.window.showWarningMessage(`Source not found: ${fsPath}`);
         return;

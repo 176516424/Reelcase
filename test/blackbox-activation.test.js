@@ -1142,3 +1142,28 @@ test('blackbox.quickMenu 聚合高频命令并派发选中命令', async () => {
     vscodeMock.commands.executeCommand = origExec;
   }
 });
+
+// ---------------------------------------------------------------- v0.24.4 操作审计端到端
+test('v0.24.4: 真实命令触发后在工作区落盘 audit.jsonl（ts/op/result 完整）', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-audit-'));
+  fs.writeFileSync(path.join(tmp, 'workbench.json'), JSON.stringify({ schema_version: 'workbench-v1', entries: [] }));
+  const oldFolders = vscodeMock.workspace.workspaceFolders;
+  vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: tmp } }];
+  try {
+    await activateWithBridge();
+    // refresh 走 bridge 更新状态，是稳定的用户操作，适合验证真实写盘链路。
+    await registered.get('blackbox.refresh')();
+    const auditFile = path.join(tmp, '.reelcase', 'audit.jsonl');
+    assert.ok(fs.existsSync(auditFile), '命令触发后必须生成 audit.jsonl');
+    const events = fs.readFileSync(auditFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(events.length >= 1);
+    const refreshEvent = events.find((e) => e.op === 'blackbox.refresh');
+    assert.ok(refreshEvent, '必须记录 blackbox.refresh');
+    assert.ok(!Number.isNaN(Date.parse(refreshEvent.ts)), 'ts 必须是 ISO 时间');
+    assert.ok(['success', 'error', 'cancelled'].includes(refreshEvent.result));
+    assert.ok(Number.isFinite(refreshEvent.duration_ms));
+  } finally {
+    vscodeMock.workspace.workspaceFolders = oldFolders;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

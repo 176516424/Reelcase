@@ -3,6 +3,13 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.24.4] - 2026-12-07
+
+### Added
+- [操作审计日志] 新增 `ui/audit.js`：把用户在 VS Code 的每一步命令操作记录为结构化 JSONL，落盘到工作区 `.reelcase/audit.jsonl`（已在 .gitignore），并同步到 `Blackbox Workbench` 输出通道。每条含 `ts`（ISO 8601）、`op`、`params`（脱敏摘要）、`duration_ms`、`result`（success/error/cancelled）、`detail`。24 个 `blackbox.*` 命令全部经统一包装器接入；切工作区后自动写到新项目。
+- 审计具备故障隔离：参数摘要截断、复用 `redactOutput` 脱敏；无工作区或落盘失败时降级为仅输出通道并打 `[AUDIT][WARN]`，任何审计异常都不影响业务命令。
+- 新增 `test/audit.test.js` 6 项判别力测试 + activation 端到端测试（真实命令触发后校验 `audit.jsonl` 字段完整）。
+
 ## [0.24.3] - 2026-12-07
 
 ### Fixed
