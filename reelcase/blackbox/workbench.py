@@ -34,11 +34,18 @@ TEMPLATE = ROOT / "templates" / "workbench_template.json"
 DEFAULT_MANIFEST = ROOT / "workbench.json"
 
 SCHEMA_VERSION = "workbench-v1"
-ALLOWED_TOP = {"schema_version", "name", "refs", "entries", "options"}
+ALLOWED_TOP = {"schema_version", "name", "refs", "entries", "options", "presets"}
 ALLOWED_ENTRY = {
     "name", "scenario", "path", "kind", "symbol", "argv", "cwd", "inputs",
     "input_order", "env", "deps", "expect", "network", "include_refs", "timeout",
-    "scrubbers", "source_sha256", "stub_imports", "extends",
+    "scrubbers", "source_sha256", "stub_imports", "extends", "preset", "matrix",
+}
+ALLOWED_PRESET_KEYS = {
+    "deps", "env", "scrubbers", "stub_imports", "timeout",
+    "include_refs", "cwd", "kind", "path", "network",
+}
+ALLOWED_MATRIX_KEYS = {
+    "id", "inputs", "expect", "deps", "env", "scrubbers", "timeout", "preset", "argv",
 }
 ALLOWED_OPTIONS = {"timeout", "allow_sha256_mismatch", "scrubbers"}
 TARGET_KINDS = {"ast_function", "import_call", "subprocess"}
@@ -157,6 +164,60 @@ def resolve_extends(entries):
         effective["extends"] = item.get("extends")
         resolved.append(effective)
     return resolved
+
+
+def resolve_presets_and_matrix(entries, presets=None):
+    """解析顶层 presets 继承、extends 链及条目级 matrix 参数化矩阵（v0.25.0）。"""
+    preset_map = presets if isinstance(presets, dict) else {}
+
+    def _apply_preset(item, label):
+        if not isinstance(item, dict):
+            return item
+        pname = item.get("preset")
+        if not pname:
+            return item
+        if pname not in preset_map:
+            raise ManifestError(f"{label}.preset 引用的预设不存在: {pname}")
+        return _deep_merge(dict(preset_map[pname]), {k: v for k, v in item.items() if k != "preset"})
+
+    with_presets = [
+        _apply_preset(item, f"entries[{idx}]")
+        for idx, item in enumerate(entries)
+    ]
+    extended = resolve_extends(with_presets)
+
+    expanded = []
+    for idx, item in enumerate(extended):
+        if not isinstance(item, dict) or "matrix" not in item or item.get("matrix") is None:
+            expanded.append(item)
+            continue
+        rows = item.get("matrix")
+        if not isinstance(rows, list) or not rows:
+            raise ManifestError(f"entries[{idx}].matrix 必须是非空数组")
+        base_name = item.get("name") or item.get("scenario") or item.get("path") or f"entry_{idx}"
+        base_body = {k: v for k, v in item.items() if k != "matrix"}
+        for r_idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise ManifestError(f"entries[{idx}].matrix[{r_idx}] 必须是 object")
+            extra_keys = sorted(set(row) - ALLOWED_MATRIX_KEYS)
+            if extra_keys:
+                raise ManifestError(
+                    f"entries[{idx}].matrix[{r_idx}] 未知字段: " + ", ".join(extra_keys)
+                )
+            row_id = row.get("id")
+            if row_id is not None and (not isinstance(row_id, str) or not row_id.strip()):
+                raise ManifestError(f"entries[{idx}].matrix[{r_idx}].id 必须是非空字符串")
+            suffix = row_id.strip() if isinstance(row_id, str) else str(r_idx)
+            child = dict(base_body)
+            if row.get("preset"):
+                child = _apply_preset({**child, "preset": row["preset"]}, f"entries[{idx}].matrix[{r_idx}]")
+            override = {k: v for k, v in row.items() if k not in ("id", "preset")}
+            child = _deep_merge(child, override)
+            if isinstance(child.get("expect"), dict) and child["expect"].get("return") is None and "return" in child["expect"]:
+                child["expect"] = {k: v for k, v in child["expect"].items() if k != "return"}
+            child["name"] = f"{base_name}[{suffix}]"
+            expanded.append(child)
+    return expanded
 
 
 def _validate_entry(entry, where, errors):
@@ -353,18 +414,36 @@ def validate_manifest(data):
     else:
         errors.append("refs(引用数组或指向 refs.json 的路径字符串)")
 
+    presets = data.get("presets")
+    if presets is not None:
+        if not isinstance(presets, dict):
+            errors.append("presets(object，映射预设名到共享字段)")
+        else:
+            for pname, pval in presets.items():
+                if not isinstance(pname, str) or not pname.strip():
+                    errors.append("presets 键必须是非空字符串")
+                    continue
+                if not isinstance(pval, dict):
+                    errors.append(f"presets.{pname}(object)")
+                    continue
+                extra_p = sorted(set(pval) - ALLOWED_PRESET_KEYS)
+                if extra_p:
+                    errors.append(f"presets.{pname} 未知字段: " + ", ".join(extra_p))
+                if "scrubbers" in pval:
+                    _validate_scrubbers(pval["scrubbers"], f"presets.{pname}.scrubbers", errors)
+
     entries = data.get("entries")
     if not isinstance(entries, list) or not entries:
         errors.append("entries(必填非空数组)")
     else:
-        variant_indices = []
+        needs_resolve = False
         for index, entry in enumerate(entries):
             where = f"entries[{index}]"
             if not isinstance(entry, dict):
                 errors.append(f"{where}(object)")
                 continue
-            # v0.9.0：extends 变体——只写差异，target 字段继承自基条目，
-            # 全量校验在解析合并后的有效条目上执行。
+            if "preset" in entry and (not isinstance(entry["preset"], str) or not entry["preset"].strip()):
+                errors.append(f"{where}.preset(非空字符串)")
             if "extends" in entry:
                 if not isinstance(entry["extends"], str) or not entry["extends"].strip():
                     errors.append(f"{where}.extends(非空字符串，指向基条目 name)")
@@ -373,14 +452,20 @@ def validate_manifest(data):
                 extra = sorted(set(entry) - ALLOWED_ENTRY)
                 if extra:
                     errors.append(f"{where} 未知字段: " + ", ".join(extra))
-                variant_indices.append(index)
+                needs_resolve = True
+                continue
+            if "preset" in entry or "matrix" in entry:
+                extra = sorted(set(entry) - ALLOWED_ENTRY)
+                if extra:
+                    errors.append(f"{where} 未知字段: " + ", ".join(extra))
+                needs_resolve = True
                 continue
             _validate_entry(entry, where, errors)
-        if variant_indices:
+        if needs_resolve and not errors:
             try:
-                entries = resolve_extends(entries)
-                for index in variant_indices:
-                    _validate_entry(entries[index], f"entries[{index}]", errors)
+                entries = resolve_presets_and_matrix(entries, presets=presets)
+                for index, resolved_entry in enumerate(entries):
+                    _validate_entry(resolved_entry, f"entries[{index}]", errors)
             except ManifestError as exc:
                 errors.append(str(exc))
     options = data.get("options", {})
@@ -405,13 +490,16 @@ def validate_manifest(data):
 
     if errors:
         raise ManifestError("工作台清单校验失败: " + "; ".join(errors))
-    return {
+    out = {
         "schema_version": SCHEMA_VERSION,
         "name": name,
         "refs": refs,
         "entries": [dict(entry) for entry in entries],
         "options": dict(options),
     }
+    if presets is not None:
+        out["presets"] = dict(presets)
+    return out
 
 
 def load_manifest(path=None):
@@ -706,6 +794,8 @@ def cmd_run(
     repeat=1,
     no_history=False,
     classify=False,
+    changed_since=None,
+    pr_summary=None,
 ):
     from . import harness
 
@@ -723,6 +813,20 @@ def cmd_run(
             ).resolve()
             if report_target == manifest_target:
                 raise ManifestError("报告输出文件不能覆盖工作台清单")
+
+        diff_info = None
+        if changed_since:
+            from .diff_targets import select_affected_entries
+            diff_info = select_affected_entries(manifest, ROOT, base=changed_since)
+            affected_set = set(diff_info["affected_names"])
+            filtered = []
+            for idx, entry in enumerate(manifest["entries"], start=1):
+                cname = entry.get("name") or entry.get("scenario") or entry.get("path") or f"entry_{idx}"
+                if cname in affected_set:
+                    filtered.append(entry)
+            manifest = {**manifest, "entries": filtered}
+            if not filtered and report_format == "text":
+                print(f"[增量回放] 相对 {changed_since} 无受影响的已有 Case（跳过回放）。")
 
         rounds = max(1, int(repeat or 1))
         refs = effective_refs(manifest)
@@ -845,6 +949,13 @@ def cmd_run(
                 print(f"报告已写入: {target}", file=sys.stderr)
             else:
                 print(serialized, end="")
+
+        if pr_summary:
+            from .diff_targets import format_pr_summary_markdown
+            pr_target = _resolve(pr_summary, ROOT)
+            atomic_write_text(pr_target, format_pr_summary_markdown(payload, diff_info=diff_info))
+            if report_format == "text":
+                print(f"PR 摘要已写入: {pr_target}")
 
         if attribution is not None:
             return int(attribution["exit_code"])
@@ -1223,6 +1334,14 @@ def main(argv=None):
         "--classify", action="store_true",
         help="启用 CI 失败归因（environment/tool/case_diff）并使用语义退出码",
     )
+    run_parser.add_argument(
+        "--changed-since", dest="changed_since", default=None,
+        help="仅回放相对指定 git ref 受影响的 Case（如 HEAD~1 / origin/main）",
+    )
+    run_parser.add_argument(
+        "--pr-summary", dest="pr_summary", default=None,
+        help="原子写出可直接贴入 PR Comment 的 Markdown 质量摘要文件",
+    )
     diff_parser = sub.add_parser(
         "diff", help="同一清单分别对 old/new 根回放，报告行为差异"
     )
@@ -1290,6 +1409,8 @@ def main(argv=None):
                 repeat=args.repeat,
                 no_history=args.no_history,
                 classify=args.classify,
+                changed_since=args.changed_since,
+                pr_summary=args.pr_summary,
             )
         if args.command == "diff":
             from .diff_replay import cmd_diff

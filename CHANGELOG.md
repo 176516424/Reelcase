@@ -3,6 +3,17 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.25.0] - 2026-12-07
+
+### Added
+- [Git Diff 增量回放与 PR 质量摘要] `workbench run` 新增 `--changed-since <git-ref>`（只跑受变更影响的已有 Case）与 `--pr-summary <md>`（原子写出可直接贴入 GitHub PR Comment 的 Markdown 摘要）；新增 bridge 命令 `blackbox_affected_entries` 与 VS Code 命令 `blackbox.runChanged`。
+- [共享预设 `presets` 与参数化矩阵 `matrix`] `workbench.json` 顶层新增 `presets` 复用共享 `deps`/`env`/`scrubbers`/`timeout`，条目支持 `preset` 继承与 `matrix` 参数化数组（自动展开为 `<name>[<id|index>]` 虚拟子项，兼容回放、调试、pytest 与 Testing 视图）；同步更新 `schemas/workbench.schema.json`。
+- [审计日志轮转与 IDE 可观测入口] `ui/audit.js` 新增按体积自动轮转（默认 2 MB × 3 份）与 `readAuditEvents` 筛选器；`extension.js` 全部 6 个 `reelcase.*` 命令同步接入审计；新增 `blackbox.viewAuditLog`（按 error/cancelled/slow 筛选）、`blackbox.showHistory`（单 Case 通过率与均值耗时）及 `blackbox.exportDiagnostics`（一键复制脱敏诊断包到剪贴板），全部聚合进 `blackbox.quickMenu`。
+- [失败行一键进调试] `ui/diagnostics.js` 灯泡 Quick Fix 新增第 5 项「单点调试此失败 Case」，直接从红波浪线拉起 `blackbox.debugEntry`。
+
+### Fixed
+- [showHistory 数据链路修复] patch 中 `blackbox.showHistory` 读取 `res.history`/`res.records`，但 bridge 实际返回 `res.items`；且不带 caseName 时 `query_history` 返回 runs 批次汇总（无 case_name），导致该命令永远显示「暂无历史」。已改为请求 `caseName: '*'` 并读取 `res.items`；`query_history` 新增向后兼容的 `"*"` 通配（跨 Case 最近逐条明细，普通调用语义不变）；原假绿测试改为用真实返回结构并断言聚合结果（50% 通过率 / 100ms 均值），另加 Python 判别力测试。
+
 ## [0.24.5] - 2026-12-07
 
 ### Fixed

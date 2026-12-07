@@ -17,6 +17,7 @@ function registerV023Commands({
   errorText,
   mutantOverlay,
   fileBadges,
+  executeByNames,
   registerCommand,
 }) {
   const reg = registerCommand || ((name, fn) => vscode.commands.registerCommand(name, fn));
@@ -245,6 +246,35 @@ function registerV023Commands({
         }
       } catch (err) {
         vscode.window.showErrorMessage(`AI 精修失败：${errorText(err)}`);
+      }
+    }),
+
+    reg('blackbox.runChanged', async () => {
+      if (!guardNotRunning('增量回放')) return;
+      if (!requireRoot()) return;
+      try {
+        const res = await bbCall('blackbox_affected_entries', {
+          manifest: getManifestPath(),
+          root: getRoot(),
+          base: 'HEAD',
+        });
+        const affected = Array.isArray(res.affected_names) ? res.affected_names : [];
+        const uncovered = Array.isArray(res.uncovered_targets) ? res.uncovered_targets : [];
+        output.appendLine(
+          `[Git Diff 增量回放] 变更文件=${(res.changed_files || []).length} 受影响 Case=${affected.length} 未覆盖函数=${uncovered.length}`,
+        );
+        if (!affected.length) {
+          const msg = uncovered.length
+            ? `当前变更未命中已有 Case，但发现 ${uncovered.length} 个未覆盖的变更函数。`
+            : '当前工作区相对 HEAD 无受影响的已有 Case。';
+          void vscode.window.showInformationMessage(msg);
+          return;
+        }
+        if (typeof executeByNames === 'function') {
+          await executeByNames(affected);
+        }
+      } catch (err) {
+        void vscode.window.showErrorMessage(`增量回放失败：${errorText(err)}`);
       }
     }),
 

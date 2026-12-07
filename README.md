@@ -10,7 +10,7 @@
 ---
 
 
-## What's New in v0.22 – v0.24.5
+## What's New in v0.22 – v0.25.0
 
 - **Single-case breakpoint debugging (`workbench debug` / `blackbox.debugEntry`)**: zero-write, no timeout, main-thread execution; reuses the VS Code-installed `ms-python.debugpy` / `ms-python.python` to hit breakpoints (top-level functions, class methods, `async def`, and `extends` variants). Debug entries pass `--stop-on-call` by default so the session pauses at the target function instead of flashing by (v0.24.3); multi-root workspace paths are normalized by drive-letter case, and `startDebugging` failures produce an explicit alert (v0.24.2).
 - **Zero-dependency in-memory AST mutation testing (`workbench mutate` / `blackbox.mutateCheck`)**: stdlib-only mutation validates assertion discriminating power; surviving mutants are marked as ghost text at end-of-line, with a hover action to trigger **AI refinement (`blackbox.refineCase`)**.

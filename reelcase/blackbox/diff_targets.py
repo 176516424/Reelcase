@@ -187,3 +187,118 @@ def discover_diff_targets(
                 "uncovered": len(uncovered),
             },
         }
+
+
+def select_affected_entries(
+    manifest: dict[str, Any],
+    ws_root: Path,
+    *,
+    base: str = "HEAD",
+    diff_text: str | None = None,
+    include_private: bool = True,
+) -> dict[str, Any]:
+    """根据 git diff 反查受变更影响的已有工作台条目（v0.25.0 增量回放）。"""
+    from . import workbench
+
+    if diff_text is None:
+        proc = subprocess.run(
+            ["git", "diff", "--unified=0", base],
+            cwd=str(ws_root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"git diff 失败（exit {proc.returncode}）: {proc.stderr.strip()}")
+        diff_text = proc.stdout
+
+    changed_ranges = parse_unified_diff(diff_text)
+    changed_files = sorted(k.replace("\\", "/") for k in changed_ranges)
+    changed_file_set = set(changed_files)
+
+    targets = map_changed_functions(
+        ws_root,
+        changed_ranges,
+        include_private=include_private,
+        include_tests=False,
+    )
+    changed_symbols_by_file: dict[str, set[str]] = {}
+    for t in targets:
+        changed_symbols_by_file.setdefault(t["path"], set()).add(t["symbol"])
+
+    affected_names: list[str] = []
+    covered_keys: set[tuple[str, str]] = set()
+    for idx, entry in enumerate(manifest.get("entries", []), start=1):
+        name = entry.get("name") or entry.get("scenario") or entry.get("path") or f"entry_{idx}"
+        raw_path = entry.get("path")
+        if not raw_path:
+            continue
+        try:
+            rel = workbench._resolve(raw_path, ws_root).resolve().relative_to(ws_root.resolve()).as_posix()
+        except ValueError:
+            rel = str(raw_path).replace("\\", "/")
+        sym = entry.get("symbol")
+        if sym:
+            covered_keys.add((rel, sym))
+        if rel not in changed_file_set:
+            continue
+        file_syms = changed_symbols_by_file.get(rel, set())
+        if not sym or not file_syms or sym in file_syms:
+            affected_names.append(name)
+
+    uncovered_targets = [
+        t for t in targets
+        if not t["symbol"].startswith("_") and (t["path"], t["symbol"]) not in covered_keys
+    ]
+    return {
+        "base": base,
+        "changed_files": changed_files,
+        "affected_names": affected_names,
+        "uncovered_targets": uncovered_targets,
+    }
+
+
+def format_pr_summary_markdown(
+    report_payload: dict[str, Any],
+    diff_info: dict[str, Any] | None = None,
+) -> str:
+    """生成可直接贴入 GitHub PR Comment 的 Markdown 质量门禁摘要（v0.25.0）。"""
+    summary = report_payload.get("summary") or {}
+    total = int(summary.get("total", 0))
+    passed = int(summary.get("passed", 0))
+    failed = int(summary.get("failed", 0))
+    badge = "✅ PASS" if failed == 0 else "❌ FAIL"
+    lines = [
+        f"## Reelcase Blackbox Replay Summary — {badge}",
+        "",
+        f"- **Manifest**: `{report_payload.get('manifest', '')}`",
+        f"- **Results**: **{passed}/{total}** passed, **{failed}** failed ({report_payload.get('duration_seconds', 0)}s)",
+    ]
+    if diff_info:
+        lines.append(
+            f"- **Incremental Scope (`--changed-since {diff_info.get('base', 'HEAD')}`)**: "
+            f"{len(diff_info.get('changed_files', []))} changed file(s), "
+            f"{len(diff_info.get('affected_names', []))} affected case(s)"
+        )
+    results = report_payload.get("results") or []
+    if results:
+        lines.extend(["", "| Case | Status | Duration | Detail |", "|---|---|---|---|"])
+        for rec in results:
+            st = "✅ PASS" if rec.get("passed") else "❌ FAIL"
+            dur = f"{rec.get('duration_seconds', 0)}s"
+            detail = rec.get("error") or ""
+            if not detail and not rec.get("passed"):
+                failed_checks = [c.get("name", "") for c in (rec.get("checks") or []) if not c.get("passed")]
+                detail = ", ".join(failed_checks)
+            detail = str(detail).replace("|", "\\|").replace("\n", " ")[:120]
+            lines.append(f"| `{rec.get('name', '')}` | {st} | {dur} | {detail} |")
+    uncovered = (diff_info or {}).get("uncovered_targets") or []
+    if uncovered:
+        lines.extend(["", "### Uncovered Changed Functions", ""])
+        for item in uncovered[:20]:
+            qual = f"{item['class_name']}.{item['symbol']}" if item.get("class_name") else item["symbol"]
+            lines.append(f"- `{item['path']}:{item['start_line']}` — `{qual}`")
+    lines.append("")
+    return "\n".join(lines)

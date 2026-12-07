@@ -566,7 +566,7 @@ test('面板四个命令用 TreeItem._entry 定位 Case，不再退化成 QuickP
   }
 });
 
-test('CodeAction 灯泡为一个 Reelcase 诊断提供四个 QuickFix 动作', async () => {
+test('CodeAction 灯泡为一个 Reelcase 诊断提供五个 QuickFix 动作（含单点调试）', async () => {
   await activateWithBridge();
   assert.ok(codeActionsProvider, '未注册 CodeAction Provider');
   const actions = codeActionsProvider.provideCodeActions({}, {}, {
@@ -575,14 +575,15 @@ test('CodeAction 灯泡为一个 Reelcase 诊断提供四个 QuickFix 动作', a
       { source: 'other-extension', code: 'ignored', message: '忽略', range: {} },
     ],
   });
-  assert.equal(actions.length, 4);
+  assert.equal(actions.length, 5);
   assert.deepEqual(actions.map((a) => a.command.command), [
-    'blackbox.blessCase', 'blackbox.healStub', 'blackbox.editCase', 'blackbox.triageFailures',
+    'blackbox.blessCase', 'blackbox.healStub', 'blackbox.editCase', 'blackbox.triageFailures', 'blackbox.debugEntry',
   ]);
   assert.deepEqual(actions.slice(0, 3).map((a) => a.command.arguments[0]), [
     { name: 'case_alpha' }, { name: 'case_alpha' }, { name: 'case_alpha' },
   ]);
   assert.equal(actions[3].command.arguments[0], undefined);
+  assert.deepEqual(actions[4].command.arguments[0], { name: 'case_alpha' });
 });
 
 test('回放结果按 result.name 匹配条目，并按 runDir 分别关联报告信息', async () => {
@@ -1191,6 +1192,64 @@ test('v0.24.5: v023 命令与 quickMenu 也统一接入 audit.jsonl 审计', asy
   } finally {
     vscodeMock.workspace.workspaceFolders = oldFolders;
     vscodeMock.window.showQuickPick = oldQuickPick;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v0.25.0: runChanged / viewAuditLog / showHistory / exportDiagnostics 均已注册并接入审计', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-v025-'));
+  fs.writeFileSync(path.join(tmp, 'workbench.json'), JSON.stringify({ schema_version: 'workbench-v1', entries: [] }));
+  const oldFolders = vscodeMock.workspace.workspaceFolders;
+  const oldQuickPick = vscodeMock.window.showQuickPick;
+  const oldEnv = vscodeMock.env;
+  let copiedText = '';
+  let historyPickItems = null;
+  vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: tmp } }];
+  vscodeMock.window.showQuickPick = async (items) => {
+    // showHistory 的第二个 QuickPick 是历史统计项，捕获它验证聚合结果（判别力）。
+    if (Array.isArray(items) && items.some((i) => String(i.description || '').includes('通过率'))) {
+      historyPickItems = items;
+    }
+    return undefined;
+  };
+  vscodeMock.env = { clipboard: { writeText: async (t) => { copiedText = t; } } };
+  try {
+    const { calls } = await activateWithBridge((req) => {
+      if (req.cmd === 'blackbox_affected_entries') {
+        return { ok: true, changed_files: [], affected_names: [], uncovered_targets: [] };
+      }
+      if (req.cmd === 'blackbox_history') {
+        // 用 bridge 的真实返回结构 { items }，并给两条 c1（1 通过 1 失败）验证聚合。
+        return { ok: true, dbPath: 'x', items: [
+          { case_name: 'c1', passed: true, duration_ms: 50, source_sha256: 'abc123' },
+          { case_name: 'c1', passed: false, duration_ms: 150 },
+        ] };
+      }
+      return undefined;
+    });
+    assert.ok(registered.has('blackbox.runChanged'));
+    assert.ok(registered.has('blackbox.viewAuditLog'));
+    assert.ok(registered.has('blackbox.showHistory'));
+    assert.ok(registered.has('blackbox.exportDiagnostics'));
+    await registered.get('blackbox.runChanged')();
+    await registered.get('blackbox.showHistory')();
+    await registered.get('blackbox.viewAuditLog')();
+    const bundle = await registered.get('blackbox.exportDiagnostics')();
+    const calledCmds = calls.map((c) => c.cmd);
+    assert.ok(calledCmds.includes('blackbox_affected_entries'), `应调用 blackbox_affected_entries，实际：${calledCmds}`);
+    assert.ok(calledCmds.includes('blackbox_history'), `应调用 blackbox_history，实际：${calledCmds}`);
+    // 判别力：必须用 caseName='*' 取逐条明细，且桥返回 items 被正确聚合成 50%/均值 100ms。
+    const histCall = calls.find((c) => c.cmd === 'blackbox_history');
+    assert.equal(histCall.caseName, '*', `showHistory 必须请求 caseName='*'，实际：${JSON.stringify(histCall)}`);
+    assert.ok(historyPickItems, '应弹出历史统计 QuickPick（证明 items 被读取而非当成空）');
+    assert.ok(historyPickItems.some((i) => String(i.description).includes('50%') && String(i.description).includes('100ms')),
+      `历史统计应为 c1 通过率 50%/均值 100ms，实际：${JSON.stringify(historyPickItems)}`);
+    assert.ok(copiedText.includes('"reelcase_version"'));
+    assert.equal(bundle.reelcase_version, '0.25.0');
+  } finally {
+    vscodeMock.workspace.workspaceFolders = oldFolders;
+    vscodeMock.window.showQuickPick = oldQuickPick;
+    vscodeMock.env = oldEnv;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

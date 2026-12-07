@@ -7,6 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const { spawn, spawnSync } = require('child_process');
 const blackboxUI = require('./blackbox-ui');
+const { createAuditLogger } = require('./ui/audit');
 
 let outputChannel;
 let statusBarItem;
@@ -477,13 +478,22 @@ async function activate(context) {
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   context.subscriptions.push(outputChannel, statusBarItem);
 
+  const extAudit = createAuditLogger({
+    getRoot: () => {
+      const f = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+      return f && f.uri ? f.uri.fsPath : '';
+    },
+    output: outputChannel,
+  });
+  const regExt = (name, fn) => vscode.commands.registerCommand(name, extAudit.wrap(name, fn));
+
   const commands = [
-    vscode.commands.registerCommand('reelcase.generateTests', (uri) => generateTests(uri)),
-    vscode.commands.registerCommand('reelcase.analyze', () => analyze()),
-    vscode.commands.registerCommand('reelcase.demo', () => runDemo()),
-    vscode.commands.registerCommand('reelcase.configureAI', () => configureAI()),
-    vscode.commands.registerCommand('reelcase.showOutput', () => outputChannel.show(true)),
-    vscode.commands.registerCommand('reelcase.generateCaseForSelection', async () => {
+    regExt('reelcase.generateTests', (uri) => generateTests(uri)),
+    regExt('reelcase.analyze', () => analyze()),
+    regExt('reelcase.demo', () => runDemo()),
+    regExt('reelcase.configureAI', () => configureAI()),
+    regExt('reelcase.showOutput', () => outputChannel.show(true)),
+    regExt('reelcase.generateCaseForSelection', async () => {
       const found = pythonFunctionAtSelection(vscode.window.activeTextEditor);
       if (!found) {
         vscode.window.showWarningMessage('Reelcase：请先把光标或选区放到一个 Python 方法定义上。');

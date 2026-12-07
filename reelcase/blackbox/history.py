@@ -140,6 +140,31 @@ def query_history(
     lim = max(1, min(int(limit), 500))
     conn = _connect(target)
     try:
+        # v0.25.0: case_name="*" 表示跨所有 Case 的最近逐条明细（供 UI 聚合通过率/均值耗时）。
+        # 普通调用（case_name 为空）仍返回批次汇总，保持既有语义不变。
+        if case_name == "*":
+            rows = conn.execute(
+                """
+                SELECT id, run_id, case_name, passed, duration_ms, source_sha256, error_summary, created_at
+                FROM case_results
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "run_id": r["run_id"],
+                    "case_name": r["case_name"],
+                    "passed": bool(r["passed"]),
+                    "duration_ms": r["duration_ms"],
+                    "source_sha256": r["source_sha256"],
+                    "error_summary": r["error_summary"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
         if case_name:
             rows = conn.execute(
                 """

@@ -592,3 +592,17 @@ def cmd_blackbox_boundary_variants(req: dict) -> dict:
         root=root,
         apply_changes=bool(req.get("apply", False)),
     )
+
+
+def cmd_blackbox_affected_entries(req: dict) -> dict:
+    """基于 git diff 反查受影响的已有工作台 Case（v0.25.0 增量回放）。"""
+    from reelcase.blackbox import workbench
+    from reelcase.blackbox.diff_targets import select_affected_entries
+
+    root = _apply_blackbox_root(req)
+    manifest_arg = req.get("manifest") or None
+    base = str(req.get("base") or "HEAD")
+    with workbench._workspace_root(root):
+        manifest = workbench.load_manifest(manifest_arg)
+        info = select_affected_entries(manifest, workbench.ROOT, base=base)
+    return {"ok": True, **info}

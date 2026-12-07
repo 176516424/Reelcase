@@ -20,6 +20,8 @@ const AUDIT_DIR = '.reelcase';
 const AUDIT_FILE = 'audit.jsonl';
 const MAX_PARAMS_CHARS = 1200;
 const MAX_DETAIL_CHARS = 600;
+const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_FILES = 3;
 
 function nowIso() {
   return new Date().toISOString();
@@ -88,7 +90,70 @@ function summarizeParams(args, redact) {
   }
 }
 
-function createAuditLogger({ getRoot, output, redact = redactOutput, now = nowIso, fileSystem = fs }) {
+function rotateAuditIfNeeded(filePath, { maxBytes = DEFAULT_MAX_BYTES, maxFiles = DEFAULT_MAX_FILES, fileSystem = fs } = {}) {
+  if (!maxBytes || maxBytes <= 0 || !maxFiles || maxFiles < 1) return;
+  if (typeof fileSystem.statSync !== 'function' || typeof fileSystem.renameSync !== 'function') return;
+  let size = 0;
+  try {
+    size = fileSystem.statSync(filePath).size || 0;
+  } catch {
+    return;
+  }
+  if (size < maxBytes) return;
+  for (let i = maxFiles - 1; i >= 1; i -= 1) {
+    const src = `${filePath}.${i}`;
+    const dst = `${filePath}.${i + 1}`;
+    try {
+      if (typeof fileSystem.existsSync !== 'function' || fileSystem.existsSync(src)) {
+        fileSystem.renameSync(src, dst);
+      }
+    } catch {
+      // ignore missing/busy rotation slots
+    }
+  }
+  try {
+    fileSystem.renameSync(filePath, `${filePath}.1`);
+  } catch {
+    // ignore rotation failure so append still proceeds
+  }
+}
+
+function readAuditEvents(root, { limit = 50, filter = 'all', fileSystem = fs } = {}) {
+  if (typeof root !== 'string' || !root) return [];
+  const filePath = path.join(root, AUDIT_DIR, AUDIT_FILE);
+  let raw = '';
+  try {
+    raw = fileSystem.readFileSync(filePath, 'utf8');
+  } catch {
+    return [];
+  }
+  const parsed = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const ev = JSON.parse(trimmed);
+      if (filter === 'error' && ev.result !== 'error') continue;
+      if (filter === 'cancelled' && ev.result !== 'cancelled') continue;
+      if (filter === 'slow' && !(Number(ev.duration_ms) >= 1000)) continue;
+      parsed.push(ev);
+    } catch {
+      // skip corrupted line
+    }
+  }
+  parsed.reverse();
+  return parsed.slice(0, Math.max(1, Number(limit) || 50));
+}
+
+function createAuditLogger({
+  getRoot,
+  output,
+  redact = redactOutput,
+  now = nowIso,
+  fileSystem = fs,
+  maxBytes = DEFAULT_MAX_BYTES,
+  maxFiles = DEFAULT_MAX_FILES,
+}) {
   const enabled = () => {
     const root = typeof getRoot === 'function' ? getRoot() : getRoot;
     return typeof root === 'string' && root.length > 0;
@@ -100,8 +165,10 @@ function createAuditLogger({ getRoot, output, redact = redactOutput, now = nowIs
     if (typeof root === 'string' && root.length > 0) {
       try {
         const dir = path.join(root, AUDIT_DIR);
+        const filePath = path.join(dir, AUDIT_FILE);
         fileSystem.mkdirSync(dir, { recursive: true });
-        fileSystem.appendFileSync(path.join(dir, AUDIT_FILE), `${line}\n`, 'utf8');
+        rotateAuditIfNeeded(filePath, { maxBytes, maxFiles, fileSystem });
+        fileSystem.appendFileSync(filePath, `${line}\n`, 'utf8');
       } catch (error) {
         if (output && typeof output.appendLine === 'function') {
           output.appendLine(`[AUDIT][WARN] 审计落盘失败：${redact(String(error && error.message || error))}`);
@@ -180,6 +247,10 @@ function createAuditLogger({ getRoot, output, redact = redactOutput, now = nowIs
 module.exports = {
   createAuditLogger,
   summarizeParams,
+  readAuditEvents,
+  rotateAuditIfNeeded,
   AUDIT_DIR,
   AUDIT_FILE,
+  DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_FILES,
 };

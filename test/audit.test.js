@@ -129,3 +129,28 @@ test('v0.24.5: summarizeParams 正确提取原型 getter 形式的 Uri.fsPath �
   assert.ok(out.includes('C:/proj/<redacted>_mod.py'), `应提取原型 getter fsPath，实际：${out}`);
   assert.ok(!out.includes('SECRET'));
 });
+
+test('v0.25.0: audit.jsonl 超过 maxBytes 自动轮转，且 readAuditEvents 支持按 error/slow 筛选', async () => {
+  const { readAuditEvents, AUDIT_DIR, AUDIT_FILE } = require('../ui/audit');
+  const fs = require('fs');
+  const os = require('os');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-audit-rot-'));
+  try {
+    const audit = createAuditLogger({ getRoot: () => tmp, maxBytes: 180, maxFiles: 2, now: () => '2026-12-07T12:00:00Z' });
+    await audit.wrap('blackbox.op1', async () => 'ok')();
+    await audit.wrap('blackbox.op2', async () => 'ok')();
+    await assert.rejects(() => audit.wrap('blackbox.failOp', async () => { throw new Error('boom'); })(), /boom/);
+    const rotated = path.join(tmp, AUDIT_DIR, `${AUDIT_FILE}.1`);
+    assert.ok(fs.existsSync(rotated), '超出 maxBytes 后应生成 audit.jsonl.1 轮转文件');
+
+    audit.record('blackbox.slowOp', { duration_ms: 1500, result: 'success', detail: 'slow' });
+    const allEvents = readAuditEvents(tmp, { limit: 10, filter: 'all' });
+    assert.ok(allEvents.length >= 1);
+    const slowEvents = readAuditEvents(tmp, { limit: 10, filter: 'slow' });
+    assert.ok(slowEvents.some((e) => e.op === 'blackbox.slowOp'));
+    const errEvents = readAuditEvents(tmp, { limit: 10, filter: 'error' });
+    assert.ok(errEvents.every((e) => e.result === 'error'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

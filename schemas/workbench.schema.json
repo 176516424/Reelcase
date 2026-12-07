@@ -51,6 +51,58 @@
     },
     "options": {
       "$ref": "#/definitions/options"
+    },
+    "presets": {
+      "type": "object",
+      "description": "Reusable top-level presets (shared deps/env/scrubbers/stub_imports/timeout) referenced by entry.preset (v0.25.0).",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "deps": {
+            "type": "object"
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "scrubbers": {
+            "type": "array"
+          },
+          "stub_imports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "timeout": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "include_refs": {
+            "type": "boolean"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "ast_function",
+              "import_call",
+              "subprocess"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "network": {
+            "type": "object"
+          }
+        }
+      }
     }
   },
   "definitions": {
@@ -302,6 +354,140 @@
             ]
           },
           "description": "Per-entry noise scrubbers (timestamps, UUIDs, custom regex) applied before snapshot comparison."
+        },
+        "preset": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of a top-level preset to inherit shared deps/env/scrubbers from (v0.25.0)."
+        },
+        "matrix": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Parameterized case matrix expanded into <name>[<id|index>] virtual entries (v0.25.0).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "inputs": {
+                "type": "object"
+              },
+              "expect": {
+                "type": "object",
+                "description": "Expectation declarations, e.g. return / raises / stdout_contains / logs_any / logs_none.",
+                "properties": {
+                  "return": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "description": "Return value assertion; set to null in an extends exception variant to clear inherited return checks.",
+                    "properties": {
+                      "equals": {
+                        "description": "Expected exact or semantic_json return value."
+                      },
+                      "contains": {
+                        "description": "Substring or element expected in the return value."
+                      },
+                      "type": {
+                        "type": "string",
+                        "description": "Expected Python type name."
+                      },
+                      "snapshot": {
+                        "type": [
+                          "string",
+                          "object"
+                        ],
+                        "description": "Golden-master snapshot baseline name or config."
+                      },
+                      "ignore_fields": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Dotted field paths (supports * wildcard) ignored in both expected and actual values (v0.18.0)."
+                      },
+                      "unordered": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "description": "Dotted paths to lists compared ignoring element order (v0.18.0)."
+                      },
+                      "comparator": {
+                        "type": "string",
+                        "enum": [
+                          "exact",
+                          "semantic_json"
+                        ],
+                        "description": "Comparison mode: exact (default) or semantic_json (v0.18.0)."
+                      }
+                    }
+                  },
+                  "raises": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Expected exception class name, or null to assert no exception."
+                  },
+                  "stdout_contains": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "logs_any": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "logs_none": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "deps_called": {
+                    "type": "object"
+                  },
+                  "return_code": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "deps": {
+                "type": "object"
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "scrubbers": {
+                "type": "array"
+              },
+              "timeout": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "preset": {
+                "type": "string",
+                "minLength": 1
+              },
+              "argv": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
         }
       },
       "allOf": [

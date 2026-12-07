@@ -10,7 +10,7 @@
 ---
 
 
-## 新版本核心能力（v0.22 – v0.24.5）
+## 新版本核心能力（v0.22 – v0.25.0）
 
 - **单点断点调试（`workbench debug` / `blackbox.debugEntry`）**：零写盘、禁超时、主线程执行，直接复用 VS Code 已安装的 `ms-python.debugpy` / `ms-python.python` 命中断点（支持顶层函数、类方法、`async def` 与 `extends` 变体）。调试入口默认带 `--stop-on-call`，会话会在目标函数前暂停，不再一闪而过（v0.24.3）；多根工作区路径按盘符大小写归一化匹配，`startDebugging` 失败会明确告警（v0.24.2）。
 - **零依赖内存 AST 变异自检（`workbench mutate` / `blackbox.mutateCheck`）**：纯标准库内存变异验证断言判别力，存活变异体以行尾幽灵字标出并支持悬停一键触发 **AI 精修（`blackbox.refineCase`）**。

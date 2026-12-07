@@ -6,6 +6,8 @@
  *   4. registerQuickHub — 状态栏/命令面板快捷动作中枢。
  */
 const path = require('path');
+const os = require('os');
+const { readAuditEvents, AUDIT_DIR, AUDIT_FILE } = require('./audit');
 
 /**
  * 尝试从失败明细中解析「期望 vs 实际」文本，构造原生 vscode.TestMessage.diff；
@@ -181,12 +183,26 @@ function buildDetailedLineCoverage(vscode, covEntry) {
 /**
  * 快捷动作中枢（QuickPick）：聚合最常用回放、调试、变异自检、Git Diff、Flaky 与 AI 入口。
  */
-function registerQuickHub({ vscode, context, registerCommand }) {
+function registerQuickHub({
+  vscode,
+  context,
+  registerCommand,
+  getRoot,
+  bbCall,
+  output,
+  getEntries,
+  errorText,
+}) {
   const reg = registerCommand || ((name, fn) => vscode.commands.registerCommand(name, fn));
+  const resolveRoot = () => (typeof getRoot === 'function' ? getRoot() : '');
+  const logLine = (s) => { if (output && typeof output.appendLine === 'function') output.appendLine(s); };
+  const errMsg = (e) => (typeof errorText === 'function' ? errorText(e) : String(e && e.message || e));
+
   context.subscriptions.push(
     reg('blackbox.quickMenu', async () => {
       const items = [
         { label: '$(play) 全量回放清单', description: 'blackbox.runAll', command: 'blackbox.runAll' },
+        { label: '$(git-pull-request) 增量回放变更相关 Case (Git Diff)', description: 'blackbox.runChanged', command: 'blackbox.runChanged' },
         { label: '$(debug-alt) 单点调试 Case', description: 'blackbox.debugEntry', command: 'blackbox.debugEntry' },
         { label: '$(git-compare) 检查 Git Diff 覆盖缺口', description: 'blackbox.diffTargets', command: 'blackbox.diffTargets' },
         { label: '$(beaker) 内存 AST 变异自检', description: 'blackbox.mutateCheck', command: 'blackbox.mutateCheck' },
@@ -194,6 +210,9 @@ function registerQuickHub({ vscode, context, registerCommand }) {
         { label: '$(wand) AI 精修已有 Case', description: 'blackbox.refineCase', command: 'blackbox.refineCase' },
         { label: '$(list-tree) 生成离线边界变体', description: 'blackbox.boundaryVariants', command: 'blackbox.boundaryVariants' },
         { label: '$(warning) 检测 Flaky Case', description: 'blackbox.showFlaky', command: 'blackbox.showFlaky' },
+        { label: '$(history) 查看回放历史趋势', description: 'blackbox.showHistory', command: 'blackbox.showHistory' },
+        { label: '$(output) 查看操作审计日志 (audit.jsonl)', description: 'blackbox.viewAuditLog', command: 'blackbox.viewAuditLog' },
+        { label: '$(clippy) 导出脱敏诊断包到剪贴板', description: 'blackbox.exportDiagnostics', command: 'blackbox.exportDiagnostics' },
         { label: '$(file-code) 打开最近 HTML 报告', description: 'blackbox.openReport', command: 'blackbox.openReport' },
       ];
       const pick = await vscode.window.showQuickPick(items, {
@@ -202,6 +221,113 @@ function registerQuickHub({ vscode, context, registerCommand }) {
       if (pick && pick.command) {
         await vscode.commands.executeCommand(pick.command);
       }
+    }),
+
+    reg('blackbox.viewAuditLog', async () => {
+      const root = resolveRoot();
+      if (!root) {
+        void vscode.window.showInformationMessage('当前无活动工作区，审计记录仅输出在 Blackbox Workbench 通道。');
+        return;
+      }
+      const filterPick = await vscode.window.showQuickPick(
+        [
+          { label: '全部最近 50 条', value: 'all' },
+          { label: '仅失败 (result=error)', value: 'error' },
+          { label: '仅已取消 (result=cancelled)', value: 'cancelled' },
+          { label: '慢操作 (duration >= 1000ms)', value: 'slow' },
+        ],
+        { placeHolder: '选择要查看的审计日志筛选条件' },
+      );
+      if (!filterPick) return;
+      const events = readAuditEvents(root, { limit: 50, filter: filterPick.value });
+      if (!events.length) {
+        void vscode.window.showInformationMessage(`未找到符合条件（${filterPick.label}）的审计记录。`);
+        return;
+      }
+      const eventPick = await vscode.window.showQuickPick(
+        events.map((ev) => ({
+          label: `[${ev.result || 'info'}] ${ev.op}`,
+          description: `${ev.duration_ms ?? 0}ms · ${ev.ts || ''}`,
+          detail: ev.detail || ev.params || '',
+          event: ev,
+        })),
+        { placeHolder: `共 ${events.length} 条审计记录（按时间倒序），选中查看完整脱敏明细` },
+      );
+      if (eventPick && eventPick.event) {
+        logLine(`[AUDIT][VIEW] ${JSON.stringify(eventPick.event)}`);
+        if (output && typeof output.show === 'function') output.show(true);
+      }
+    }),
+
+    reg('blackbox.showHistory', async () => {
+      const root = resolveRoot();
+      if (!root || typeof bbCall !== 'function') {
+        void vscode.window.showInformationMessage('当前无活动工作区或回放历史不可用。');
+        return;
+      }
+      try {
+        // bridge 的 cmd_blackbox_history 返回 { dbPath, items }；不带 caseName 时 items 是
+        // runs 批次汇总（无 case_name），故显式传 caseName='*' 取跨 Case 的最近逐条明细。
+        const res = await bbCall('blackbox_history', { root, limit: 30, caseName: '*' });
+        const rows = Array.isArray(res.items) ? res.items
+          : (Array.isArray(res.history) ? res.history : (Array.isArray(res.records) ? res.records : []));
+        if (!rows.length) {
+          void vscode.window.showInformationMessage('暂无本地回放历史记录，先运行一次回放即可积累数据。');
+          return;
+        }
+        const byCase = new Map();
+        for (const r of rows) {
+          const name = r.case_name || r.name || 'unknown';
+          if (!byCase.has(name)) byCase.set(name, { name, total: 0, passed: 0, durSum: 0, latest: r });
+          const st = byCase.get(name);
+          st.total += 1;
+          if (r.passed) st.passed += 1;
+          st.durSum += Number(r.duration_ms || (Number(r.duration_seconds || 0) * 1000)) || 0;
+        }
+        const items = Array.from(byCase.values()).map((st) => {
+          const rate = Math.round((st.passed / st.total) * 100);
+          const avgMs = Math.round(st.durSum / st.total);
+          return {
+            label: `${st.latest.passed ? '$(pass)' : '$(error)'} ${st.name}`,
+            description: `通过率 ${rate}% (${st.passed}/${st.total}) · 均值 ${avgMs}ms`,
+            detail: st.latest.source_sha256 ? `最近 SHA: ${String(st.latest.source_sha256).slice(0, 12)}` : '',
+          };
+        });
+        logLine(`[History] 最近 ${rows.length} 条历史覆盖 ${items.length} 个 Case`);
+        await vscode.window.showQuickPick(items, {
+          placeHolder: `回放历史统计（最近 ${rows.length} 条记录）`,
+        });
+      } catch (err) {
+        void vscode.window.showErrorMessage(`读取回放历史失败：${errMsg(err)}`);
+      }
+    }),
+
+    reg('blackbox.exportDiagnostics', async () => {
+      const root = resolveRoot();
+      const events = root ? readAuditEvents(root, { limit: 20, filter: 'all' }) : [];
+      const entriesCount = typeof getEntries === 'function' ? (getEntries() || []).length : 0;
+      const pkgVersion = (() => {
+        try { return require('../package.json').version; } catch { return 'unknown'; }
+      })();
+      const bundle = {
+        reelcase_version: pkgVersion,
+        vscode_version: (vscode.version || 'unknown'),
+        platform: `${process.platform}-${process.arch}`,
+        node_version: process.version,
+        os_release: os.release(),
+        manifest_entries: entriesCount,
+        audit_file: root ? path.join(AUDIT_DIR, AUDIT_FILE) : null,
+        recent_audit_events: events,
+      };
+      const text = JSON.stringify(bundle, null, 2);
+      if (vscode.env && vscode.env.clipboard && typeof vscode.env.clipboard.writeText === 'function') {
+        await vscode.env.clipboard.writeText(text);
+        void vscode.window.showInformationMessage(`Reelcase 脱敏诊断包已复制到剪贴板（含最近 ${events.length} 条审计记录）。`);
+      } else {
+        logLine(`[Diagnostics]
+${text}`);
+      }
+      return bundle;
     }),
   );
 }

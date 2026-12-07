@@ -1959,9 +1959,26 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     errorText,
     mutantOverlay,
     fileBadges,
+    executeByNames: async (names) => {
+      const wanted = new Set(names || []);
+      const targets = [];
+      controller.items.forEach((item) => {
+        if (wanted.has(item.label) || wanted.has(item.id)) targets.push(item);
+      });
+      if (targets.length) await execute(targets);
+    },
     registerCommand: reg,
   });
-  registerQuickHub({ vscode, context, registerCommand: reg });
+  registerQuickHub({
+    vscode,
+    context,
+    registerCommand: reg,
+    getRoot: () => root,
+    bbCall,
+    output,
+    getEntries: () => (lastStatus && Array.isArray(lastStatus.entries)) ? lastStatus.entries : [],
+    errorText,
+  });
 
   return {
     entryCount: () => controller.items.size,

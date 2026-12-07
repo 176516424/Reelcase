@@ -63,6 +63,7 @@ function setupDiagnosticsAndSnapshot({
             actions.push(mk(`Reelcase: AI 修桩「${name}」`, 'blackbox.healStub', { name }));
             actions.push(mk(`Reelcase: AI 编辑 Case「${name}」`, 'blackbox.editCase', { name }));
             actions.push(mk('Reelcase: AI 分诊全部失败项', 'blackbox.triageFailures', undefined));
+            actions.push(mk(`Reelcase: 单点调试此失败 Case「${name}」`, 'blackbox.debugEntry', { name }));
           }
           return actions;
         },

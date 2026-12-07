@@ -245,6 +245,17 @@ Together with v0.11.0 triage the maintenance path is now closed: failure → AI 
 | 3 | Per-action audit log (v0.24.4 – v0.24.5) | Structured redacted `.reelcase/audit.jsonl` across all 31 `blackbox.*` commands (including `v023-commands` & `quickMenu`) with prototype-getter `Uri.fsPath` support. | ✅ Shipped |
 | 4 | CI, VSIX & docs sync (v0.24.5) | Wired `test/audit.test.js` & `test/contracts.test.js` into CI/`scripts/test.sh`, bundled `README.zh-CN.md` in VSIX, and synced `CONTRIBUTING.md`/`ROADMAP.md`. | ✅ Shipped |
 
+## v0.25.0 — Shipped ✅ (2026-12-07)
+
+**Theme: Incremental Diff Replay, Parameterized Manifests & IDE Observability / 增量回放、参数化清单与可观测性产品化**
+
+| # | Item / 条目 | Detail / 说明 | Status |
+|---|---|---|---|
+| 1 | Incremental diff replay & PR summary / 增量回放与 PR 摘要 | `workbench run --changed-since <ref> --pr-summary <md>`, `blackbox_affected_entries`, and `blackbox.runChanged`. | ✅ Shipped |
+| 2 | Shared `presets` & `matrix` / 共享预设与参数化矩阵 | Top-level `presets` + entry `preset`/`matrix` expanding into `<name>[<id|index>]` with full JSON Schema parity. | ✅ Shipped |
+| 3 | Audit rotation & IDE observability / 审计轮转与可观测命令 | 2 MB × 3 rotation in `ui/audit.js`, full `reelcase.*` audit coverage, `blackbox.viewAuditLog`, `blackbox.showHistory`, and `blackbox.exportDiagnostics`. | ✅ Shipped |
+| 4 | Debug Quick Fix / 失败行一键进调试 | Added `blackbox.debugEntry` Quick Fix directly on Reelcase failure diagnostics. | ✅ Shipped |
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。
