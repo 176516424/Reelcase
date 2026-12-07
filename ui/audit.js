@@ -55,6 +55,8 @@ function summarizeParams(args, redact) {
       return v.slice(0, 20).map(clean);
     }
     if (typeof v === 'object') {
+      // Uri 的 fsPath 常为原型 getter（不在 Object.keys 中），需先于通用浅拷贝处理。
+      if (typeof v.fsPath === 'string') return redact(v.fsPath);
       const out = {};
       for (const key of Object.keys(v).slice(0, 20)) {
         const val = v[key];
@@ -66,11 +68,11 @@ function summarizeParams(args, redact) {
           out[key] = { name: redact(String(val.name || '')), index: val.index };
         }
       }
+      if (!Object.keys(out).length && typeof v.label === 'string') {
+        return { label: redact(v.label) };
+      }
       return out;
     }
-    // Uri / TreeItem 等复杂对象只留可识别的只读字段。
-    if (v && typeof v.fsPath === 'string') return redact(v.fsPath);
-    if (v && typeof v.label === 'string') return { label: redact(v.label) };
     return redact(safeStringify(v) || String(v));
   };
 

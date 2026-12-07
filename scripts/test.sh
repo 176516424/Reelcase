@@ -11,7 +11,7 @@ say "Python unittest"
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT" python3 -m unittest discover -s test -p 'test_*.py'
 
 say "Node tests"
-node --test test/blackbox-activation.test.js test/blackbox-ui.test.js
+node --test test/audit.test.js test/blackbox-activation.test.js test/blackbox-ui.test.js test/contracts.test.js
 
 say "Blackbox compatibility verification"
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT" python3 -m reelcase.blackbox.verify_compat

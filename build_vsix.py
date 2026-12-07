@@ -91,6 +91,9 @@ def main() -> None:
         readme = ROOT / "README.md"
         if readme.exists():
             z.write(readme, "extension/README.md")
+        readme_zh = ROOT / "README.zh-CN.md"
+        if readme_zh.exists():
+            z.write(readme_zh, "extension/README.zh-CN.md")
         migration = ROOT / "BLACKBOX_MIGRATION.md"
         if migration.exists():
             z.write(migration, "extension/BLACKBOX_MIGRATION.md")

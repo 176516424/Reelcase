@@ -1959,8 +1959,9 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     errorText,
     mutantOverlay,
     fileBadges,
+    registerCommand: reg,
   });
-  registerQuickHub({ vscode, context });
+  registerQuickHub({ vscode, context, registerCommand: reg });
 
   return {
     entryCount: () => controller.items.size,

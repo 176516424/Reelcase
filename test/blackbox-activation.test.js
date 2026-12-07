@@ -1167,3 +1167,30 @@ test('v0.24.4: 真实命令触发后在工作区落盘 audit.jsonl（ts/op/resul
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('v0.24.5: v023 命令与 quickMenu 也统一接入 audit.jsonl 审计', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-audit-v0245-'));
+  fs.writeFileSync(path.join(tmp, 'workbench.json'), JSON.stringify({ schema_version: 'workbench-v1', entries: [] }));
+  const oldFolders = vscodeMock.workspace.workspaceFolders;
+  const oldQuickPick = vscodeMock.window.showQuickPick;
+  vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: tmp } }];
+  vscodeMock.window.showQuickPick = async () => undefined;
+  try {
+    await activateWithBridge(async (cmd) => {
+      if (cmd === 'blackbox_refs_status') return { ok: true, entries: [], refs: [] };
+      if (cmd === 'blackbox_flaky') return { ok: true, flaky: [], total_cases: 0 };
+      return { ok: true };
+    });
+    await registered.get('blackbox.quickMenu')();
+    await registered.get('blackbox.showFlaky')();
+    const auditFile = path.join(tmp, '.reelcase', 'audit.jsonl');
+    assert.ok(fs.existsSync(auditFile), '应生成 .reelcase/audit.jsonl');
+    const ops = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l).op);
+    assert.ok(ops.includes('blackbox.quickMenu'), `应审计 blackbox.quickMenu，实际：${ops}`);
+    assert.ok(ops.includes('blackbox.showFlaky'), `应审计 blackbox.showFlaky，实际：${ops}`);
+  } finally {
+    vscodeMock.workspace.workspaceFolders = oldFolders;
+    vscodeMock.window.showQuickPick = oldQuickPick;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

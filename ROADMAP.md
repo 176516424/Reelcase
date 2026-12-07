@@ -207,8 +207,8 @@ Together with v0.11.0 triage the maintenance path is now closed: failure → AI 
 | 1 | Modularization / 模块化重构 | Split monolithic `bridge.py` into `reelcase/bridge/` subpackage and `blackbox-ui.js` into `ui/` modules with 100% backward-compatible facades and VSIX packaging. | ✅ Shipped |
 | 2 | Replay history & flaky detection / 回放历史与 Flaky 检测 | Zero-dep stdlib `sqlite3` history (`reelcase/blackbox/history.py`), `workbench run --repeat N / --no-history`, `workbench history / flaky`, and `blackbox_history / blackbox_flaky` bridge commands. | ✅ Shipped |
 | 3 | Core CI attribution / CI 归因核心沉淀 | Promoted `reelcase/blackbox/classify.py` into the core package and added `workbench run --classify` with semantic exit codes (`0/2/3/4`). | ✅ Shipped |
-| 5 | Single-case debugging / 单点调试 | `workbench debug --case <name>` (zero-write, no-timeout, loopback-safe) + VS Code `TestRunProfileKind.Debug`, `blackbox.debugEntry` & `$(debug-alt)` CodeLens via `ms-python.debugpy`. | ✅ Shipped |
 | 4 | Frontend progress & usage / 前端进度与用量闭环 | Enabled `REELCASE_STRUCTURED_PROGRESS=1` by default in `extension.js` and added `ui/progress.js` for incremental progress reporting and AI usage/fallback formatting. | ✅ Shipped |
+| 5 | Single-case debugging / 单点调试 | `workbench debug --case <name>` (zero-write, no-timeout, loopback-safe) + VS Code `TestRunProfileKind.Debug`, `blackbox.debugEntry` & `$(debug-alt)` CodeLens via `ms-python.debugpy`. | ✅ Shipped |
 
 ## v0.23.0 — Shipped ✅ (2026-12-06)
 
@@ -234,12 +234,23 @@ Together with v0.11.0 triage the maintenance path is now closed: failure → AI 
 | 5 | Native line coverage / 原生行级覆盖率 | `TestRunProfileKind.Coverage` + `FileCoverage` / `StatementCoverage` gutter highlighting. | ✅ Shipped |
 | 6 | Quick Actions Hub / 快捷动作中枢 | `blackbox.quickMenu` QuickPick aggregating replay, debug, diff-targets, mutate, flaky, and AI commands. | ✅ Shipped |
 
+## v0.24.1 – v0.24.5 — Shipped ✅ (2026-12-07)
+
+**Theme: Schema Parity, Debug Reliability, Full-Command Audit & Packaging Hardening / Schema 对齐、调试加固、全量审计与打包完善**
+
+| # | Item / 条目 | Detail / 说明 | Status |
+|---|---|---|---|
+| 1 | JSON Schema parity & badge lifecycle (v0.24.1) | Synced `schemas/workbench.schema.json` (`scrubbers`, structured `expect.return`, `expect.raises`) with `WorkbenchSchemaParityTest`; wired `fileBadges.setDrifted()` & session reset cleanup. | ✅ Shipped |
+| 2 | Debugpy reliability (v0.24.2 – v0.24.3) | Normalized workspace folder matching across Windows drive case, surfaced `startDebugging` failures, and defaulted `debug` to `--stop-on-call`. | ✅ Shipped |
+| 3 | Per-action audit log (v0.24.4 – v0.24.5) | Structured redacted `.reelcase/audit.jsonl` across all 31 `blackbox.*` commands (including `v023-commands` & `quickMenu`) with prototype-getter `Uri.fsPath` support. | ✅ Shipped |
+| 4 | CI, VSIX & docs sync (v0.24.5) | Wired `test/audit.test.js` & `test/contracts.test.js` into CI/`scripts/test.sh`, bundled `README.zh-CN.md` in VSIX, and synced `CONTRIBUTING.md`/`ROADMAP.md`. | ✅ Shipped |
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。
 - Configurable isolation backends beyond subprocess/net-guard. / 除子进程与 net_guard 外的更多隔离后端。
-- Property-based boundary input generation (hypothesis-style) on top of AI inference. / 在 AI 推断之上叠加 hypothesis 式属性化边界输入生成。
-- Assertion discriminative-power check: sample `mutmut` mutation testing to prove generated snapshot/equals assertions actually kill mutants. / 断言判别力自检：抽样 mutmut 变异测试，验证生成的快照/equals 断言真的能杀死变异体。
+- Property-based boundary input generation (hypothesis-style) on top of AST boundary variants & AI inference. / 在 AST 边界变体与 AI 推断之上叠加 hypothesis 式属性化输入生成。
+- ~~Assertion discriminative-power check (`mutmut`)~~ — superseded & shipped in v0.23.0 via zero-dep in-memory AST mutation (`reelcase/blackbox/mutate.py` + `blackbox.refineCase`). / 断言判别力自检已于 v0.23.0 通过零依赖内存 AST 变异实现。
 
 ## Known limitations / 已知限制
 

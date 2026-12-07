@@ -17,7 +17,9 @@ function registerV023Commands({
   errorText,
   mutantOverlay,
   fileBadges,
+  registerCommand,
 }) {
+  const reg = registerCommand || ((name, fn) => vscode.commands.registerCommand(name, fn));
   const resolveEntryFromNode = async (node, placeHolder) => {
     const entries = getEntries();
     if (node && node._entry) return node._entry;
@@ -41,7 +43,7 @@ function registerV023Commands({
   };
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('blackbox.mutateCheck', async (node) => {
+    reg('blackbox.mutateCheck', async (node) => {
       if (!guardNotRunning('变异自检')) return;
       if (!requireRoot()) return;
       try {
@@ -78,7 +80,7 @@ function registerV023Commands({
       }
     }),
 
-    vscode.commands.registerCommand('blackbox.diffTargets', async () => {
+    reg('blackbox.diffTargets', async () => {
       if (!guardNotRunning('检查 Git 变更覆盖')) return;
       if (!requireRoot()) return;
       try {
@@ -115,7 +117,7 @@ function registerV023Commands({
       }
     }),
 
-    vscode.commands.registerCommand('blackbox.boundaryVariants', async (node) => {
+    reg('blackbox.boundaryVariants', async (node) => {
       if (!guardNotRunning('生成边界变体')) return;
       if (!requireRoot()) return;
       try {
@@ -158,7 +160,7 @@ function registerV023Commands({
     }),
 
 
-    vscode.commands.registerCommand('blackbox.aiCreateCase', async (uriArg, symbolArg) => {
+    reg('blackbox.aiCreateCase', async (uriArg, symbolArg) => {
       if (!guardNotRunning('AI 创建 Case')) return;
       if (!requireRoot()) return;
       try {
@@ -211,7 +213,7 @@ function registerV023Commands({
       }
     }),
 
-    vscode.commands.registerCommand('blackbox.refineCase', async (node) => {
+    reg('blackbox.refineCase', async (node) => {
       if (!guardNotRunning('AI 精修 Case')) return;
       if (!requireRoot()) return;
       try {
@@ -246,7 +248,7 @@ function registerV023Commands({
       }
     }),
 
-    vscode.commands.registerCommand('blackbox.showFlaky', async () => {
+    reg('blackbox.showFlaky', async () => {
       if (!guardNotRunning('Flaky 检测')) return;
       if (!requireRoot()) return;
       try {

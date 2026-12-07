@@ -181,9 +181,10 @@ function buildDetailedLineCoverage(vscode, covEntry) {
 /**
  * 快捷动作中枢（QuickPick）：聚合最常用回放、调试、变异自检、Git Diff、Flaky 与 AI 入口。
  */
-function registerQuickHub({ vscode, context }) {
+function registerQuickHub({ vscode, context, registerCommand }) {
+  const reg = registerCommand || ((name, fn) => vscode.commands.registerCommand(name, fn));
   context.subscriptions.push(
-    vscode.commands.registerCommand('blackbox.quickMenu', async () => {
+    reg('blackbox.quickMenu', async () => {
       const items = [
         { label: '$(play) 全量回放清单', description: 'blackbox.runAll', command: 'blackbox.runAll' },
         { label: '$(debug-alt) 单点调试 Case', description: 'blackbox.debugEntry', command: 'blackbox.debugEntry' },

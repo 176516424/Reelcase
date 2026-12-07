@@ -118,3 +118,14 @@ test('v0.24.4: summarizeParams 对 Uri / TreeItem / 大对象只取浅层字段�
   assert.ok(out.includes('<redacted>'));
   assert.ok(out.length <= 1300, '大对象必须截断');
 });
+
+test('v0.24.5: summarizeParams 正确提取原型 getter 形式的 Uri.fsPath 并脱敏', () => {
+  class FakeUri {
+    constructor(p) { this._p = p; }
+    get fsPath() { return this._p; }
+  }
+  const redact = (s) => String(s).replace(/SECRET/g, '<redacted>');
+  const out = summarizeParams([new FakeUri('C:/proj/SECRET_mod.py')], redact);
+  assert.ok(out.includes('C:/proj/<redacted>_mod.py'), `应提取原型 getter fsPath，实际：${out}`);
+  assert.ok(!out.includes('SECRET'));
+});

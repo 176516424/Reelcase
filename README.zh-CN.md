@@ -10,7 +10,7 @@
 ---
 
 
-## 新版本核心能力（v0.22 – v0.24.4）
+## 新版本核心能力（v0.22 – v0.24.5）
 
 - **单点断点调试（`workbench debug` / `blackbox.debugEntry`）**：零写盘、禁超时、主线程执行，直接复用 VS Code 已安装的 `ms-python.debugpy` / `ms-python.python` 命中断点（支持顶层函数、类方法、`async def` 与 `extends` 变体）。调试入口默认带 `--stop-on-call`，会话会在目标函数前暂停，不再一闪而过（v0.24.3）；多根工作区路径按盘符大小写归一化匹配，`startDebugging` 失败会明确告警（v0.24.2）。
 - **零依赖内存 AST 变异自检（`workbench mutate` / `blackbox.mutateCheck`）**：纯标准库内存变异验证断言判别力，存活变异体以行尾幽灵字标出并支持悬停一键触发 **AI 精修（`blackbox.refineCase`）**。
@@ -37,7 +37,7 @@ AI 后端完全自配：任何 OpenAI 兼容端点（DeepSeek / 通义 / Kimi / 
 code --install-extension reelcase-<version>.vsix
 ```
 
-要求：VS Code ≥ 1.85，Python 3.8+（或用 `reelcase.pythonPath` 指定），解释器内已装 pytest。
+要求：VS Code ≥ 1.85，Python 3.10+（或用 `reelcase.pythonPath` 指定），解释器内已装 pytest。
 
 ## 快速上手
 
@@ -92,9 +92,22 @@ record_once("src/main.py", "_env_int", args=("TEST_PORT",), kwargs={"default": 8
 
 **稳定性说明（v0.14.0）：** 只读回放（含快照预览/对比）不改金母版基线，只有显式 refresh 才重建；超时会先拆掉隔离上下文再出结果；在 Testing 视图取消回放会把测试项标为错误、丢弃迟到结果并复位 `blackbox.running`（bridge 子进程 kill 由 bridge 侧配合）。
 
-## CI 稳定回放（v0.18.0）
+## 常用 CLI 子命令（v0.22 – v0.24）
 
-CI 从 Reelcase 仓库加载 CLI 时，使用 `--root` 将 `workbench.json`、`refs.json`、目标源码、配置与相对报告路径锚定到**被测项目**。默认文本输出保持兼容；`--format json` 输出稳定的 `workbench-run-v1` JSON 契约，`--format junit` 输出每条入口对应一个 testcase 的 JUnit XML；`--output` 原子写入报告。全部入口通过才返回 0；断言失败或单条入口执行异常均返回 1。
+```bash
+python -m reelcase.blackbox.workbench validate workbench.json
+python -m reelcase.blackbox.workbench run workbench.json --repeat 3 --classify
+python -m reelcase.blackbox.workbench debug workbench.json --case <case_name>
+python -m reelcase.blackbox.workbench mutate workbench.json --case <case_name>
+python -m reelcase.blackbox.workbench diff-targets workbench.json --base HEAD~1
+python -m reelcase.blackbox.workbench boundary workbench.json --case <case_name> --apply
+python -m reelcase.blackbox.workbench history --limit 20
+python -m reelcase.blackbox.workbench flaky
+```
+
+## CI 稳定回放与归因（v0.18 – v0.22）
+
+CI 从 Reelcase 仓库加载 CLI 时，使用 `--root` 将 `workbench.json`、`refs.json`、目标源码、配置与相对报告路径锚定到**被测项目**。默认文本输出保持兼容；`--format json` 输出稳定的 `workbench-run-v1` JSON 契约，`--format junit` 输出每条入口对应一个 testcase 的 JUnit XML；`--output` 原子写入报告。全部入口通过才返回 0；断言失败或单条入口执行异常均返回 1。附加 `--classify` 可输出结构化归因与语义退出码（`0` 通过、`2` 环境错误、`3` 工具错误、`4` 用例差异）。
 
 CI 推荐加 `--no-snapshot-write`：缺失的金母版或 manifest 中显式 `refresh` 都会失败并说明原因，但不会新建或覆盖 snapshot。回放无需 AI 密钥；如果目标代码依赖项目包，请在 workflow 中先安装项目自身依赖。可直接复制 [`examples/ci/reelcase-replay.yml`](examples/ci/reelcase-replay.yml)，正式使用时建议把 Reelcase checkout 固定到发布 tag。
 

@@ -3,6 +3,14 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.24.5] - 2026-12-07
+
+### Fixed
+- [全量命令审计覆盖] `ui/activate.js` 将审计包装器透传至 `registerV023Commands` 与 `registerQuickHub`，补齐 `blackbox.mutateCheck`、`diffTargets`、`boundaryVariants`、`aiCreateCase`、`refineCase`、`showFlaky` 及 `blackbox.quickMenu` 共 7 个高频命令的 `.reelcase/audit.jsonl` 记录（现已覆盖全部 31 个 `blackbox.*` 命令）。
+- [审计 Uri 提取修复] 修复 `ui/audit.js` 中 `summarizeParams` 因通用 `typeof v === 'object'` 分支前置导致 `vscode.Uri` 原型 getter `fsPath` 无法被提取的死代码问题。
+- [CI 与打包补齐] `.github/workflows/ci.yml` 与 `scripts/test.sh` 的 Node 测试纳入 `test/audit.test.js` 和 `test/contracts.test.js`；`build_vsix.py` 打包新增 `README.zh-CN.md`，确保扩展包内中英文 README 跳转完整。
+- [文档同步] 更新 `CONTRIBUTING.md`、`ROADMAP.md`、`README.md` 与 `README.zh-CN.md` 至 `v0.24.5`。
+
 ## [0.24.4] - 2026-12-07
 
 ### Added
