@@ -2,7 +2,7 @@
   "name": "reelcase",
   "displayName": "Reelcase — 可配置 AI 的单元测试生成器 + 黑盒回放工作台",
   "description": "净室复刻 KeelTest 的 agentic 验证闭环（AST 分析 → AI 规划 → 生成 → 静态校验 → 真实跑 pytest → 失败分诊 → 自愈重试），并内置通用 Python 黑盒回放工作台（场景清单、引用指纹、离线报告）。AI 后端完全由你配置。",
-  "version": "0.21.1",
+  "version": "0.24.0",
   "publisher": "reelcase",
   "license": "MIT",
   "engines": {
@@ -52,7 +52,16 @@
     "workspaceContains:workbench.json",
     "workspaceContains:.blackboxrc",
     "onCommand:blackbox.showSnapshotDiff",
-    "onCommand:blackbox.clearAllCases"
+    "onCommand:blackbox.clearAllCases",
+    "onCommand:blackbox.debugEntry",
+    "onCommand:blackbox.debugEntryByIndex",
+    "onCommand:blackbox.mutateCheck",
+    "onCommand:blackbox.diffTargets",
+    "onCommand:blackbox.boundaryVariants",
+    "onCommand:blackbox.showFlaky",
+    "onCommand:blackbox.aiCreateCase",
+    "onCommand:blackbox.refineCase",
+    "onCommand:blackbox.quickMenu"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -222,6 +231,43 @@
         "category": "Blackbox",
         "icon": "$(trash)",
         "enablement": "!blackbox.running"
+      },
+      {
+        "command": "blackbox.debugEntry",
+        "title": "Blackbox: Debug Entry",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "blackbox.debugEntryByIndex",
+        "title": "Blackbox: Debug Entry by Index"
+      },
+      {
+        "command": "blackbox.mutateCheck",
+        "title": "Blackbox: Mutation Check (Assertion Quality)"
+      },
+      {
+        "command": "blackbox.diffTargets",
+        "title": "Blackbox: Check Git Diff Coverage Gaps"
+      },
+      {
+        "command": "blackbox.boundaryVariants",
+        "title": "Blackbox: Generate Boundary Variants"
+      },
+      {
+        "command": "blackbox.showFlaky",
+        "title": "Blackbox: Detect Flaky Cases"
+      },
+      {
+        "command": "blackbox.aiCreateCase",
+        "title": "Blackbox: AI Create Case (with Scenario)"
+      },
+      {
+        "command": "blackbox.refineCase",
+        "title": "Blackbox: AI Refine Case (Kill Mutants)"
+      },
+      {
+        "command": "blackbox.quickMenu",
+        "title": "Blackbox: Quick Actions Menu"
       }
     ],
     "menus": {
@@ -240,6 +286,11 @@
           "command": "reelcase.generateCaseForSelection",
           "when": "editorLangId == python",
           "group": "1_modification"
+        },
+        {
+          "command": "blackbox.aiCreateCase",
+          "when": "editorLangId == python && !blackbox.running",
+          "group": "reelcase@3"
         }
       ],
       "explorer/context": [
@@ -340,6 +391,10 @@
         },
         {
           "command": "blackbox.clearAllCases"
+        },
+        {
+          "command": "blackbox.debugEntryByIndex",
+          "when": "false"
         }
       ],
       "editor/title": [
@@ -431,6 +486,26 @@
           "command": "blackbox.showSnapshotDiff",
           "when": "view == blackboxEntries && viewItem =~ /^blackboxEntry\\.runnable/",
           "group": "navigation"
+        },
+        {
+          "command": "blackbox.debugEntry",
+          "when": "view == blackboxEntries && viewItem == runnableEntry && !blackbox.running",
+          "group": "inline@2"
+        },
+        {
+          "command": "blackbox.mutateCheck",
+          "when": "view == blackboxEntries && viewItem == runnableEntry && !blackbox.running",
+          "group": "blackbox_quality@1"
+        },
+        {
+          "command": "blackbox.boundaryVariants",
+          "when": "view == blackboxEntries && viewItem == runnableEntry && !blackbox.running",
+          "group": "blackbox_quality@1"
+        },
+        {
+          "command": "blackbox.refineCase",
+          "when": "view == blackboxEntries && viewItem == runnableEntry && !blackbox.running",
+          "group": "blackbox_quality@2"
         }
       ],
       "testing/item/context": [
@@ -453,6 +528,11 @@
           "command": "blackbox.triageFailures",
           "when": "controllerId == blackboxWorkbench && !blackbox.running",
           "group": "navigation"
+        },
+        {
+          "command": "blackbox.debugEntry",
+          "when": "controllerId == blackboxWorkbench && !blackbox.running",
+          "group": "inline@1"
         }
       ]
     },
@@ -482,11 +562,8 @@
     "viewsWelcome": [
       {
         "view": "blackboxEntries",
-        "contents": "No workbench manifest found (workbench.json, or the name set in .blackboxrc): open the framework root folder that contains it.\nThe manifest exists but has no entries: add entries to the manifest's entries array, then click Refresh.\n[Run All](command:blackbox.runAll) [Validate Manifest](command:blackbox.validateManifest)"
-      },
-      {
-        "view": "blackboxRefs",
-        "contents": "No workbench manifest found (workbench.json, or the name set in .blackboxrc): open the framework root folder that contains it.\nNo references registered: click \"Register Reference\" to select out-of-framework source files, or validate the manifest first.\nThe manifest has no entries: entries added to workbench.json refresh automatically (the manifest file name can be changed via the manifest field in .blackboxrc).\n[Validate Manifest](command:blackbox.validateManifest) [Run All](command:blackbox.runAll) [Register Reference](command:blackbox.registerRef)"
+        "when": "!blackbox.hasManifest",
+        "contents": "当前工作区尚未配置 `workbench.json` 黑盒清单。\n[AI 扫描项目生成工作台](command:blackbox.generateWorkbench)\n[检查 Git 变更覆盖缺口](command:blackbox.diffTargets)\n[配置 AI 后端](command:reelcase.configureAI)"
       }
     ],
     "json.schemas": [
@@ -507,14 +584,15 @@
       {
         "fileMatch": [
           "workbench.json",
-          "**/workbench.json"
+          "*.workbench.json",
+          "workbench.*.json"
         ],
         "url": "./schemas/workbench.schema.json"
       },
       {
         "fileMatch": [
           "refs.json",
-          "**/refs.json"
+          "*.refs.json"
         ],
         "url": "./schemas/refs.schema.json"
       }
@@ -555,6 +633,51 @@
           "description": "API Key（以 Bearer 方式发送）。本地端点（Strata / Ollama）可留空或填占位值。密钥仅存本机 VS Code 用户设置；多配置档管理请用「Reelcase: 配置 AI 后端」面板。"
         }
       }
-    }
+    },
+    "walkthroughs": [
+      {
+        "id": "reelcase.gettingStarted",
+        "title": "快速上手 Reelcase 黑盒测试工作台",
+        "description": "从零 AI 首跑生成、单点断点调试到变异自检与 AI 精修的完整闭环。",
+        "steps": [
+          {
+            "id": "reelcase.step.generate",
+            "title": "1. 生成或扫描黑盒清单",
+            "description": "打开任意 Python 文件，点击函数上方的「生成 Case」或扫描项目生成 `workbench.json`。\n[AI 扫描项目生成工作台](command:blackbox.generateWorkbench)",
+            "media": {
+              "image": "media/blackbox-icon.png",
+              "altText": "Reelcase Workbench"
+            }
+          },
+          {
+            "id": "reelcase.step.debug",
+            "title": "2. 回放、单点调试与行级覆盖率",
+            "description": "在源码行打上断点，点击函数上方的「调试」CodeLens 或在 Testing 视图使用 Run / Debug / Coverage 模式。\n[打开快捷动作中枢](command:blackbox.quickMenu)",
+            "media": {
+              "image": "media/blackbox-icon.png",
+              "altText": "Debug and Coverage"
+            }
+          },
+          {
+            "id": "reelcase.step.mutate",
+            "title": "3. 变异自检与 AI 精修",
+            "description": "运行零依赖内存 AST 变异自检，直接在行尾查看存活变异体并一键触发 AI 精修或离线边界变体。\n[运行内存 AST 变异自检](command:blackbox.mutateCheck)",
+            "media": {
+              "image": "media/blackbox-icon.png",
+              "altText": "Mutation Check and AI Refine"
+            }
+          },
+          {
+            "id": "reelcase.step.diff",
+            "title": "4. Git Diff 增量覆盖与 Flaky 监控",
+            "description": "聚焦当前 Git 变更涉及的函数，补齐未覆盖缺口并排查不稳定用例。\n[检查 Git 变更覆盖缺口](command:blackbox.diffTargets)",
+            "media": {
+              "image": "media/blackbox-icon.png",
+              "altText": "Git Diff and Flaky"
+            }
+          }
+        ]
+      }
+    ]
   }
 }

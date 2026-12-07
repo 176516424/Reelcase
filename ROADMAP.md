@@ -188,13 +188,58 @@ Together with v0.11.0 triage the maintenance path is now closed: failure → AI 
 | 4 | VS Code UI async/state / 前端异步与状态 ✅ | Cancellation resets `running` and suppresses late results; watcher refreshes during replay are queued and results use a local entry snapshot; write commands guarded; stable name-based state keys; stale state cleared on broken manifest; CodeLens single-pass, report panel reuse, focused coverage. / 取消复位并丢弃迟到结果；回放期间 watcher 入队+局部快照；写命令守卫；稳定 name 状态键；坏清单清旧状态；CodeLens 单次扫描、报告面板复用、单点覆盖率不清全量。 |
 | 5 | Stability test infra / 稳定性测试基建 ✅ | Watcher mock fires during an in-flight replay; cancellation case asserts no late writes; independent TestItem children; noisy `callBridge` stdout parsing. / watcher 在回放 await 期间触发；取消用例断言无迟到写入；独立 children；噪音 stdout 解析。 |
 
+## v0.15.0 – v0.21.1 — Shipped ✅ (2026-12-05 ~ 2026-12-06)
+
+- **v0.15.0**: Clear All Cases with modal confirmation, atomic backup & `_FileGuard` conflict protection.
+- **v0.16.0**: Custom-type `make_*` stub factory auto-matching (`$dep`), exception location frame table, on-demand AI report triage.
+- **v0.17.0 – v0.17.7**: One-click regenerate Case from real traceback, Testing view context menu actions, vacuous `null` expect rejection, overwrite backup + replay validation, full UI state reset on clear.
+- **v0.18.0**: Field-level return comparison (`ignore_fields`, `unordered`, `semantic_json`) + CI-ready replay (`workbench-run-v1` JSON / JUnit XML / `--root` / `--no-snapshot-write`).
+- **v0.19.0**: Structured CI failure attribution (`environment` / `tool` / `case_diff`) with semantic exit codes.
+- **v0.20.0**: Cross-profile AI fallback (`fallback_profiles`) and per-run / per-session token budget gates (`BudgetExceededError`).
+- **v0.21.0 – v0.21.1**: Structured NDJSON progress stream (`emit_progress`) and full four-way review P0/P1 hardening.
+
+## v0.22.0 — Shipped ✅ (2026-12-06)
+
+**Theme: Architecture Consolidation & Replay Observability / 架构收敛与回放可观测性**
+
+| # | Item / 条目 | Detail / 说明 | Status |
+|---|---|---|---|
+| 1 | Modularization / 模块化重构 | Split monolithic `bridge.py` into `reelcase/bridge/` subpackage and `blackbox-ui.js` into `ui/` modules with 100% backward-compatible facades and VSIX packaging. | ✅ Shipped |
+| 2 | Replay history & flaky detection / 回放历史与 Flaky 检测 | Zero-dep stdlib `sqlite3` history (`reelcase/blackbox/history.py`), `workbench run --repeat N / --no-history`, `workbench history / flaky`, and `blackbox_history / blackbox_flaky` bridge commands. | ✅ Shipped |
+| 3 | Core CI attribution / CI 归因核心沉淀 | Promoted `reelcase/blackbox/classify.py` into the core package and added `workbench run --classify` with semantic exit codes (`0/2/3/4`). | ✅ Shipped |
+| 5 | Single-case debugging / 单点调试 | `workbench debug --case <name>` (zero-write, no-timeout, loopback-safe) + VS Code `TestRunProfileKind.Debug`, `blackbox.debugEntry` & `$(debug-alt)` CodeLens via `ms-python.debugpy`. | ✅ Shipped |
+| 4 | Frontend progress & usage / 前端进度与用量闭环 | Enabled `REELCASE_STRUCTURED_PROGRESS=1` by default in `extension.js` and added `ui/progress.js` for incremental progress reporting and AI usage/fallback formatting. | ✅ Shipped |
+
+## v0.23.0 — Shipped ✅ (2026-12-06)
+
+**Theme: Assertion Quality & Diff-Driven Loop / 断言判别力与增量闭环**
+
+| # | Item / 条目 | Detail / 说明 | Status |
+|---|---|---|---|
+| 1 | In-memory AST mutation check / 内存 AST 变异自检 | Zero-dep stdlib AST mutator (`reelcase/blackbox/mutate.py`) + `workbench mutate` + `blackbox_mutate` to verify assertions kill real bugs without touching disk. | ✅ Shipped |
+| 2 | Git diff target discovery / Git Diff 增量定位 | `reelcase/blackbox/diff_targets.py` + `workbench diff-targets` + `blackbox_diff_targets` mapping PR/git diff lines to uncovered Python functions & class methods. | ✅ Shipped |
+| 3 | Async function support / 异步函数完整支持 | Full `async def` & awaitable support in `executors.py` (including class methods & debug mode) and `recorder.py` (`capture_call` & `@record`). | ✅ Shipped |
+| 4 | AST boundary variant generator / 边界输入变体生成 | Offline deterministic boundary `extends` variants (`reelcase/blackbox/boundary.py`) + `workbench boundary [--apply]` + `blackbox_boundary_variants`. | ✅ Shipped |
+
+## v0.24.0 — Shipped ✅ (2026-12-07)
+
+**Theme: Native VS Code UX / 原生编辑器体验深度融合**
+
+| # | Item / 条目 | Detail / 说明 | Status |
+|---|---|---|---|
+| 1 | JSON Schema IntelliSense / 清单智能补全 | `contributes.jsonValidation` wired to `schemas/workbench.schema.json` & `refs.schema.json`. | ✅ Shipped |
+| 2 | Empty-state welcome / 侧边栏空状态引导 | `contributes.viewsWelcome` native action buttons when `!blackbox.hasManifest`. | ✅ Shipped |
+| 3 | Native Peek Diff / 失败期望对比浮窗 | `vscode.TestMessage.diff` for expected vs. actual assertion failures. | ✅ Shipped |
+| 4 | Inline mutant overlay / 存活变异体行内提示 | `TextEditorDecorationType` ghost text + trusted Hover card with one-click AI Refine / Boundary links. | ✅ Shipped |
+| 5 | Native line coverage / 原生行级覆盖率 | `TestRunProfileKind.Coverage` + `FileCoverage` / `StatementCoverage` gutter highlighting. | ✅ Shipped |
+| 6 | Quick Actions Hub / 快捷动作中枢 | `blackbox.quickMenu` QuickPick aggregating replay, debug, diff-targets, mutate, flaky, and AI commands. | ✅ Shipped |
+
 ## Backlog (unscheduled) / 远期待定
 
 - Non-Python targets: JS/TS equivalent of `ast_function` entries. / 非 Python 目标语言的 `ast_function` 等价物。
 - Configurable isolation backends beyond subprocess/net-guard. / 除子进程与 net_guard 外的更多隔离后端。
 - Property-based boundary input generation (hypothesis-style) on top of AI inference. / 在 AI 推断之上叠加 hypothesis 式属性化边界输入生成。
 - Assertion discriminative-power check: sample `mutmut` mutation testing to prove generated snapshot/equals assertions actually kill mutants. / 断言判别力自检：抽样 mutmut 变异测试，验证生成的快照/equals 断言真的能杀死变异体。
-- Replay history + flaky detection: local sqlite of every replay result, repeat-run instability flags, trend chart. / 回放历史与 flaky 检测：本地 sqlite 记录每次回放，重复运行标记不稳定 Case，给趋势曲线。
 
 ## Known limitations / 已知限制
 

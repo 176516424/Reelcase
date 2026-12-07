@@ -119,6 +119,7 @@ function callBridge(req, onProgress, interpreter) {
         PYTHONDONTWRITEBYTECODE: '1',
         PYTHONUTF8: '1',
         PYTHONIOENCODING: 'utf-8',
+        REELCASE_STRUCTURED_PROGRESS: process.env.REELCASE_STRUCTURED_PROGRESS || '1',
       },
     });
     let stdout = '';

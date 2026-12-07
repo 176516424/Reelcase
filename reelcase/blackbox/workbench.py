@@ -150,6 +150,9 @@ def resolve_extends(entries):
         for base in reversed(chain):
             effective = _deep_merge(effective, {k: v for k, v in base.items() if k not in ("name", "extends")})
         effective = _deep_merge(effective, {k: v for k, v in item.items() if k != "extends"})
+        # 允许变体通过 expect.return = null 显式清除继承的返回值断言（如异常变体）
+        if isinstance(effective.get("expect"), dict) and effective["expect"].get("return") is None and "return" in effective["expect"]:
+            effective["expect"] = {k: v for k, v in effective["expect"].items() if k != "return"}
         # 保留继承标记（幂等：重复解析结果一致），供状态树标注变体身份。
         effective["extends"] = item.get("extends")
         resolved.append(effective)
@@ -679,6 +682,20 @@ def _serialize_run_report(payload, report_format):
     raise ManifestError(f"不支持的报告格式: {report_format}")
 
 
+def _entry_source_sha(entry):
+    if isinstance(entry.get("source_sha256"), str) and entry["source_sha256"]:
+        return entry["source_sha256"]
+    raw = entry.get("path")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            target = _resolve(raw, ROOT)
+            if target.is_file():
+                return _sha256(target)
+        except OSError:
+            return None
+    return None
+
+
 def cmd_run(
     path=None,
     allow_override=False,
@@ -686,6 +703,9 @@ def cmd_run(
     output=None,
     root=None,
     no_snapshot_write=False,
+    repeat=1,
+    no_history=False,
+    classify=False,
 ):
     from . import harness
 
@@ -704,50 +724,115 @@ def cmd_run(
             if report_target == manifest_target:
                 raise ManifestError("报告输出文件不能覆盖工作台清单")
 
+        rounds = max(1, int(repeat or 1))
         refs = effective_refs(manifest)
         default_override = bool(manifest["options"].get("allow_sha256_mismatch", False))
         allow = default_override or allow_override
-        records = []
+        manifest_target = (_resolve(path, ROOT) if path else DEFAULT_MANIFEST).resolve()
+        source_sha_by_name = {}
         for index, entry in enumerate(manifest["entries"], start=1):
-            name = entry.get("name") or entry.get("scenario") or entry.get("path") or f"entry_{index}"
-            tmp_dir = None
-            started = time.perf_counter()
-            result = None
-            error = None
-            try:
-                scene_path, ref_check, tmp_dir = _scene_for_entry(
-                    entry, index, manifest["options"], refs, allow
+            cname = entry.get("name") or entry.get("scenario") or entry.get("path") or f"entry_{index}"
+            source_sha_by_name[cname] = _entry_source_sha(entry)
+
+        per_case_outcomes: dict[str, list[bool]] = {}
+        records = []
+        attribution = None
+
+        for round_idx in range(1, rounds + 1):
+            if rounds > 1 and report_format == "text":
+                print(f"--- 第 {round_idx}/{rounds} 轮回放 ---")
+            round_records = []
+            for index, entry in enumerate(manifest["entries"], start=1):
+                name = entry.get("name") or entry.get("scenario") or entry.get("path") or f"entry_{index}"
+                tmp_dir = None
+                started = time.perf_counter()
+                result = None
+                error = None
+                try:
+                    scene_path, ref_check, tmp_dir = _scene_for_entry(
+                        entry, index, manifest["options"], refs, allow
+                    )
+                    result = harness.run_scenario(
+                        str(scene_path),
+                        root=ROOT,
+                        ref_check=ref_check,
+                        snapshot_write_enabled=not no_snapshot_write,
+                    )
+                    if report_format == "text":
+                        _print_result(name, result)
+                except Exception as exc:  # noqa: BLE001 - isolate failures to this entry
+                    error = exc
+                    if report_format == "text":
+                        if isinstance(exc, ManifestError):
+                            print(f"[FAIL] {name}: {exc}")
+                        else:
+                            print(f"[FAIL] {name}: {type(exc).__name__}: {exc}")
+                finally:
+                    if tmp_dir is not None:
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+                rec = _run_record(
+                    name,
+                    result=result,
+                    error=error,
+                    duration_seconds=time.perf_counter() - started,
                 )
-                result = harness.run_scenario(
-                    str(scene_path),
-                    root=ROOT,
-                    ref_check=ref_check,
-                    snapshot_write_enabled=not no_snapshot_write,
-                )
-                if report_format == "text":
-                    _print_result(name, result)
-            except Exception as exc:  # noqa: BLE001 - isolate failures to this entry
-                error = exc
-                if report_format == "text":
-                    if isinstance(exc, ManifestError):
-                        print(f"[FAIL] {name}: {exc}")
-                    else:
-                        print(f"[FAIL] {name}: {type(exc).__name__}: {exc}")
-            finally:
-                if tmp_dir is not None:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-            records.append(_run_record(
-                name,
-                result=result,
-                error=error,
-                duration_seconds=time.perf_counter() - started,
-            ))
+                round_records.append(rec)
+                per_case_outcomes.setdefault(name, []).append(bool(rec["passed"]))
+
+            records = round_records
+            if classify:
+                from .classify import classify_records
+                attribution = classify_records(round_records)
+
+            if not no_history and not no_snapshot_write:
+                try:
+                    import sqlite3
+                    from .history import default_db_path, record_run
+                    record_run(
+                        default_db_path(ROOT),
+                        str(manifest_target),
+                        round_records,
+                        source_sha_by_name=source_sha_by_name,
+                        overall_category=(attribution["dominant_category"] if attribution else None),
+                    )
+                except (OSError, sqlite3.Error):
+                    pass
 
         payload = _run_report(
             manifest, records, snapshot_writes_enabled=not no_snapshot_write
         )
+        if rounds > 1:
+            flaky_names = sorted(
+                n for n, seq in per_case_outcomes.items() if any(seq) and not all(seq)
+            )
+            stable_pass = sorted(n for n, seq in per_case_outcomes.items() if all(seq))
+            stable_fail = sorted(n for n, seq in per_case_outcomes.items() if not any(seq))
+            payload["repeat_summary"] = {
+                "rounds": rounds,
+                "flaky_cases": flaky_names,
+                "stable_pass": stable_pass,
+                "stable_fail": stable_fail,
+            }
+        if attribution is not None:
+            payload["attribution"] = attribution
+
         if report_format == "text":
             print(f"汇总: {payload['summary']['passed']}/{payload['summary']['total']} 通过")
+            if rounds > 1:
+                flaky_names = payload["repeat_summary"]["flaky_cases"]
+                print(
+                    f"重复回放 ({rounds} 轮): "
+                    f"稳定通过={len(payload['repeat_summary']['stable_pass'])} "
+                    f"稳定失败={len(payload['repeat_summary']['stable_fail'])} "
+                    f"Flaky={len(flaky_names)}"
+                    + (f" ({', '.join(flaky_names)})" if flaky_names else "")
+                )
+            if attribution is not None:
+                print(
+                    f"归因: overall={attribution['overall']} "
+                    f"dominant={attribution['dominant_category']} "
+                    f"exit_code={attribution['exit_code']}"
+                )
         else:
             serialized = _serialize_run_report(payload, report_format)
             if output:
@@ -761,6 +846,10 @@ def cmd_run(
             else:
                 print(serialized, end="")
 
+        if attribution is not None:
+            return int(attribution["exit_code"])
+        if rounds > 1 and payload["repeat_summary"]["flaky_cases"]:
+            return 1
         return 0 if payload["summary"]["failed"] == 0 else 1
 
 
@@ -934,6 +1023,159 @@ def cmd_refs_status(path=None):
     return 0
 
 
+
+
+def cmd_debug(path=None, case_name=None, allow_override=False, root=None, stop_on_call=False):
+    """单点调试入口：零写盘、禁超时、放行回环，在主线程执行目标 Case 供 debugpy 命中断点。"""
+    from . import harness
+
+    if not case_name:
+        raise ManifestError("调试模式必须通过 --case 指定要调试的 Case 名称")
+
+    with _workspace_root(root):
+        manifest = load_manifest(path)
+        refs = effective_refs(manifest)
+        default_override = bool(manifest["options"].get("allow_sha256_mismatch", False))
+        allow = default_override or allow_override
+
+        matched_index = None
+        matched_entry = None
+        for index, entry in enumerate(manifest["entries"], start=1):
+            name = entry.get("name") or entry.get("scenario") or entry.get("path") or f"entry_{index}"
+            if name == case_name:
+                matched_index = index
+                matched_entry = entry
+                break
+        if matched_entry is None:
+            raise ManifestError(f"清单中未找到名为 {case_name!r} 的 Case")
+
+        target_desc = matched_entry.get("scenario") or f"{matched_entry.get('path')}::{matched_entry.get('symbol')}"
+        print(f"[Reelcase Debug] Case: {case_name}")
+        print(f"[Reelcase Debug] Target: {target_desc}")
+        if matched_entry.get("inputs") is not None:
+            print(f"[Reelcase Debug] Inputs: {json.dumps(matched_entry.get('inputs'), ensure_ascii=False)}")
+        if matched_entry.get("deps"):
+            print(f"[Reelcase Debug] Deps: {', '.join(sorted(matched_entry['deps'].keys()))}")
+        if matched_entry.get("stub_imports"):
+            print(f"[Reelcase Debug] Stub Imports: {', '.join(matched_entry['stub_imports'])}")
+
+        tmp_dir = None
+        try:
+            scene_path, ref_check, tmp_dir = _scene_for_entry(
+                matched_entry, matched_index, manifest["options"], refs, allow
+            )
+            result = harness.run_scenario(
+                str(scene_path),
+                root=ROOT,
+                ref_check=ref_check,
+                write_report=False,
+                snapshot_write_enabled=False,
+                debug_mode=True,
+                stop_on_call=stop_on_call,
+            )
+        finally:
+            if tmp_dir is not None:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        _print_result(case_name, result)
+        return 0 if result["passed"] else 1
+
+
+def cmd_history(case_name=None, limit=20, report_format="text", root=None):
+    from .history import default_db_path, query_history
+
+    with _workspace_root(root):
+        rows = query_history(default_db_path(ROOT), case_name=case_name, limit=limit)
+        if report_format == "json":
+            print(json.dumps({"items": rows}, ensure_ascii=False, indent=2))
+            return 0
+        if not rows:
+            print("暂无回放历史记录。")
+            return 0
+        if case_name:
+            for r in rows:
+                tag = "PASS" if r["passed"] else "FAIL"
+                err = f" | {r['error_summary']}" if r.get("error_summary") else ""
+                print(f"[{tag}] #{r['run_id']} {r['created_at']} {r['case_name']} ({r['duration_ms']}ms){err}")
+        else:
+            for r in rows:
+                cat = f" [{r['overall_category']}]" if r.get("overall_category") else ""
+                print(f"#{r['id']} {r['created_at']} {r['passed']}/{r['total']} 通过 ({r['duration_ms']}ms){cat}")
+        return 0
+
+
+def cmd_flaky(window=10, min_runs=2, report_format="text", root=None):
+    from .history import default_db_path, detect_flaky
+
+    with _workspace_root(root):
+        items = detect_flaky(default_db_path(ROOT), window=window, min_runs=min_runs)
+        if report_format == "json":
+            print(json.dumps({"flaky": items, "window": window}, ensure_ascii=False, indent=2))
+            return 0 if not items else 1
+        if not items:
+            print(f"最近 {window} 次回放内未检出 Flaky Case。")
+            return 0
+        for item in items:
+            rate = int(round(item["flaky_rate"] * 100))
+            err = f" | 最近报错: {item['last_error']}" if item.get("last_error") else ""
+            print(f"[FLAKY] {item['name']}: {item['passed_runs']}过/{item['failed_runs']}挂 (失败率 {rate}%){err}")
+        return 1
+
+
+
+def cmd_mutate(path=None, case_name=None, limit=30, report_format="text", root=None):
+    from .mutate import run_mutation_check
+
+    report = run_mutation_check(path, case_name=case_name, root=root, limit=limit)
+    if report_format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["summary"]["survived"] == 0 else 1
+    s = report["summary"]
+    pct = int(round(s["score"] * 100))
+    print(f"变异自检汇总: 击杀 {s['killed']}/{s['total']} ({pct}%)，存活 {s['survived']}")
+    for t in report["targets"]:
+        if not t["baseline_passed"]:
+            print(f"  [SKIP] {t['symbol']}: 基线未通过，跳过变异")
+            continue
+        for sv in t["survivors"]:
+            print(f"  [SURVIVED] {t['symbol']}:{sv['line']} ({sv['kind']}) {sv['original']} -> {sv['mutated']}")
+    return 0 if s["survived"] == 0 else 1
+
+
+def cmd_diff_targets(path=None, base="HEAD", report_format="text", root=None, include_private=False):
+    from .diff_targets import discover_diff_targets
+
+    report = discover_diff_targets(
+        path, base=base, root=root, include_private=include_private
+    )
+    if report_format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    s = report["summary"]
+    print(f"Git Diff 变更函数 ({base}): 共 {s['total']} 个（已覆盖 {s['covered']}，未覆盖 {s['uncovered']}）")
+    for t in report["targets"]:
+        prefix = f"{t['class_name']}." if t["class_name"] else ""
+        print(f"  [{t['status'].upper()}] {t['path']}:{t['start_line']} {prefix}{t['symbol']}")
+    return 0
+
+
+def cmd_boundary(path=None, case_name=None, apply_changes=False, report_format="text", root=None):
+    from .boundary import generate_boundary_variants
+
+    report = generate_boundary_variants(
+        path, case_name=case_name, root=root, apply_changes=apply_changes
+    )
+    if report_format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print(f"边界变体推导 ({report['base_case']}): 新增 {len(report['variants'])} 个有效变体，跳过 {len(report['skipped'])} 个")
+    for v in report["variants"]:
+        print(f"  [VARIANT] {v['name']}: inputs={json.dumps(v['inputs'], ensure_ascii=False)} expect={json.dumps(v['expect'], ensure_ascii=False)}")
+    if report["applied"]:
+        print("已将上述变体写入工作台清单。")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -969,12 +1211,64 @@ def main(argv=None):
         "--no-snapshot-write", action="store_true",
         help="CI 安全模式：缺失快照或 refresh 时失败，不创建/覆盖基线",
     )
+    run_parser.add_argument(
+        "--repeat", type=int, default=1,
+        help="连续重复回放 N 轮以检测 Flaky Case（默认 1）",
+    )
+    run_parser.add_argument(
+        "--no-history", action="store_true",
+        help="本次回放不写入本地 SQLite 历史库",
+    )
+    run_parser.add_argument(
+        "--classify", action="store_true",
+        help="启用 CI 失败归因（environment/tool/case_diff）并使用语义退出码",
+    )
     diff_parser = sub.add_parser(
         "diff", help="同一清单分别对 old/new 根回放，报告行为差异"
     )
     diff_parser.add_argument("manifest", nargs="?", default=None)
     diff_parser.add_argument("old_root")
     diff_parser.add_argument("new_root")
+    hist_parser = sub.add_parser("history", help="查看本地回放历史记录")
+    hist_parser.add_argument("--case", dest="case_name", default=None, help="按 Case 名称查看明细")
+    hist_parser.add_argument("--limit", type=int, default=20, help="最多返回条数（默认 20）")
+    hist_parser.add_argument("--format", choices=("text", "json"), default="text")
+    hist_parser.add_argument("--root", help="工作区根目录")
+    flaky_parser = sub.add_parser("flaky", help="基于本地回放历史检测 Flaky Case")
+    flaky_parser.add_argument("--window", type=int, default=10, help="滑窗回放次数（默认 10）")
+    flaky_parser.add_argument("--min-runs", type=int, default=2, help="最少历史次数（默认 2）")
+    flaky_parser.add_argument("--format", choices=("text", "json"), default="text")
+    flaky_parser.add_argument("--root", help="工作区根目录")
+    debug_parser = sub.add_parser("debug", help="单点调试指定 Case（零写盘、禁超时，供 debugpy 命中断点）")
+    debug_parser.add_argument("manifest", nargs="?", default=None)
+    debug_parser.add_argument("--case", dest="case_name", required=True, help="要调试的 Case 名称")
+    debug_parser.add_argument("--root", help="工作区根目录")
+    debug_parser.add_argument(
+        "--allow-sha256-mismatch", action="store_true",
+        help="允许指纹失配时继续调试",
+    )
+    debug_parser.add_argument(
+        "--stop-on-call", action="store_true",
+        help="在调用目标函数前触发 breakpoint() 暂停",
+    )
+    mut_parser = sub.add_parser("mutate", help="零依赖内存 AST 变异自检（验证断言判别力）")
+    mut_parser.add_argument("manifest", nargs="?", default=None)
+    mut_parser.add_argument("--case", dest="case_name", default=None, help="仅对指定 Case 做变异自检")
+    mut_parser.add_argument("--limit", type=int, default=30, help="单函数最大变异体数量（默认 30）")
+    mut_parser.add_argument("--format", choices=("text", "json"), default="text")
+    mut_parser.add_argument("--root", help="工作区根目录")
+    dt_parser = sub.add_parser("diff-targets", help="基于 git diff 定位受影响的 Python 函数与覆盖缺口")
+    dt_parser.add_argument("manifest", nargs="?", default=None)
+    dt_parser.add_argument("--base", default="HEAD", help="git diff 基准引用（默认 HEAD）")
+    dt_parser.add_argument("--include-private", action="store_true", help="包含下划线私有函数")
+    dt_parser.add_argument("--format", choices=("text", "json"), default="text")
+    dt_parser.add_argument("--root", help="工作区根目录")
+    bnd_parser = sub.add_parser("boundary", help="按 AST 类型注解自动推导边界 extends 变体")
+    bnd_parser.add_argument("manifest", nargs="?", default=None)
+    bnd_parser.add_argument("--case", dest="case_name", required=True, help="基准 Case 名称")
+    bnd_parser.add_argument("--apply", action="store_true", help="将有效边界变体直接写入清单")
+    bnd_parser.add_argument("--format", choices=("text", "json"), default="text")
+    bnd_parser.add_argument("--root", help="工作区根目录")
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
@@ -993,10 +1287,59 @@ def main(argv=None):
                 output=args.output,
                 root=args.root,
                 no_snapshot_write=args.no_snapshot_write,
+                repeat=args.repeat,
+                no_history=args.no_history,
+                classify=args.classify,
             )
         if args.command == "diff":
             from .diff_replay import cmd_diff
             return cmd_diff(args.manifest, args.old_root, args.new_root)
+        if args.command == "history":
+            return cmd_history(
+                case_name=args.case_name,
+                limit=args.limit,
+                report_format=args.format,
+                root=args.root,
+            )
+        if args.command == "flaky":
+            return cmd_flaky(
+                window=args.window,
+                min_runs=args.min_runs,
+                report_format=args.format,
+                root=args.root,
+            )
+        if args.command == "debug":
+            return cmd_debug(
+                args.manifest,
+                case_name=args.case_name,
+                allow_override=args.allow_sha256_mismatch,
+                root=args.root,
+                stop_on_call=args.stop_on_call,
+            )
+        if args.command == "mutate":
+            return cmd_mutate(
+                args.manifest,
+                case_name=args.case_name,
+                limit=args.limit,
+                report_format=args.format,
+                root=args.root,
+            )
+        if args.command == "diff-targets":
+            return cmd_diff_targets(
+                args.manifest,
+                base=args.base,
+                report_format=args.format,
+                root=args.root,
+                include_private=args.include_private,
+            )
+        if args.command == "boundary":
+            return cmd_boundary(
+                args.manifest,
+                case_name=args.case_name,
+                apply_changes=args.apply,
+                report_format=args.format,
+                root=args.root,
+            )
     except ManifestError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

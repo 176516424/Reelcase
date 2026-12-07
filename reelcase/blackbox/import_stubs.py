@@ -35,6 +35,30 @@ class _Stub:
     def __call__(self, *args, **kwargs):
         return _Stub(f"{self._name}()")
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+    def __getitem__(self, key):
+        return _Stub(f"{self._name}[{key!r}]")
+
+    def __iter__(self):
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+    def __contains__(self, item) -> bool:
+        return False
+
     def __repr__(self) -> str:
         return f"<stub {self._name}>"
 

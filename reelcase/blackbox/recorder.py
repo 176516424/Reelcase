@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 import functools
 import importlib.util
 import inspect
@@ -167,6 +168,8 @@ def capture_call(fn, args=(), kwargs=None):
     record = _base_record(fn, args, kwargs)
     try:
         result = fn(*args, **kwargs)
+        if inspect.isawaitable(result):
+            result = asyncio.run(result)
         exception = None
     except BaseException as exc:  # noqa: BLE001 - 业务异常作为数据记录
         result, exception = None, exc
@@ -284,16 +287,30 @@ def record(out=None):
     target = out or DEFAULT_RECORDINGS
 
     def decorator(fn):
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def async_wrapper(*args, **kwargs):
+                rec = _base_record(fn, args, kwargs)
+                try:
+                    result = await fn(*args, **kwargs)
+                    exception = None
+                except BaseException as exc:  # noqa: BLE001
+                    result, exception = None, exc
+                _finish_return(rec, result, exception)
+                _append(target, rec)
+                return result
+            return async_wrapper
+
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            record = _base_record(fn, args, kwargs)
+            rec = _base_record(fn, args, kwargs)
             try:
                 result = fn(*args, **kwargs)
                 exception = None
             except BaseException as exc:  # noqa: BLE001
                 result, exception = None, exc
-            _finish_return(record, result, exception)
-            _append(target, record)
+            _finish_return(rec, result, exception)
+            _append(target, rec)
             return result
         return wrapper
     return decorator

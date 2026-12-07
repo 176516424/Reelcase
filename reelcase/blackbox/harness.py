@@ -52,7 +52,8 @@ def _declared_network_block(scenario_path):
 
 
 def run_scenario(scenario_path, config=None, root=None, ref_check=None,
-                 write_report=True, snapshot_write_enabled=True):
+                 write_report=True, snapshot_write_enabled=True,
+                 debug_mode=False, stop_on_call=False, ast_override_node=None):
     """执行单个场景，返回含 passed / run_dir / checks / report 的结果字典。
 
     ref_check 可选：工作台引用指纹校对结果，原样写入 report.ref_check 供报告追溯。
@@ -84,7 +85,14 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None,
 
     network_cfg = scenario.get("network") or {"mode": "block", "allow_hosts": []}
     network_mode = network_cfg.get("mode", "block")
-    allow_hosts = network_cfg.get("allow_hosts") or []
+    allow_hosts = list(network_cfg.get("allow_hosts") or [])
+    if debug_mode:
+        for loopback in ("127.0.0.1", "::1", "localhost"):
+            if loopback not in allow_hosts:
+                allow_hosts.append(loopback)
+        warnings.append(
+            "调试模式：已禁用目标超时并放行本地回环（127.0.0.1/::1/localhost）供调试器通信，外部外连仍受 net_guard 阻断。"
+        )
     if network_mode != "block":
         warnings.append(
             "network.mode=allow：本场景回放期间未启用网络阻断，目标代码可能真实外连。"
@@ -146,17 +154,17 @@ def run_scenario(scenario_path, config=None, root=None, ref_check=None,
                 with http_context:
                     if network_mode == "block":
                         with net_guard.blocked_socket(allow_hosts) as attempts:
-                            result = executors.run(scenario, registry, config, root)
+                            result = executors.run(scenario, registry, config, root, debug_mode=debug_mode, stop_on_call=stop_on_call, ast_override_node=ast_override_node)
                     else:
                         attempts = []
-                        result = executors.run(scenario, registry, config, root)
+                        result = executors.run(scenario, registry, config, root, debug_mode=debug_mode, stop_on_call=stop_on_call, ast_override_node=ast_override_node)
             else:
                 if network_mode == "block":
                     with net_guard.blocked_socket(allow_hosts) as attempts:
-                        result = executors.run(scenario, registry, config, root)
+                        result = executors.run(scenario, registry, config, root, debug_mode=debug_mode, stop_on_call=stop_on_call, ast_override_node=ast_override_node)
                 else:
                     attempts = []
-                    result = executors.run(scenario, registry, config, root)
+                    result = executors.run(scenario, registry, config, root, debug_mode=debug_mode, stop_on_call=stop_on_call, ast_override_node=ast_override_node)
             if http_cfg and http_cfg["mode"] == "record" and http_cfg.get("redact", True):
                 from . import vcr_backend
                 http_summary["redact_hits"] = vcr_backend.redact_cassette(

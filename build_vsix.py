@@ -58,7 +58,7 @@ FILES = [
     "workbench.glb-project.template.json",
     "templates/scenario_template.json", "templates/workbench_template.json",
 ]
-DATA_TREES = ("examples", "examples_external", "cassettes")
+DATA_TREES = ("ui", "examples", "examples_external", "cassettes")
 
 
 def _python_files():

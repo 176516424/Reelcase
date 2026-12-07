@@ -898,3 +898,184 @@ test('callBridge 无 onProgress 回调时结构化进度不报错', async () => 
   const data = await extension.callBridge({ cmd: 'probe' }, undefined, PROGRESS_INTERPRETER);
   assert.deepEqual(data, { done: true });
 });
+
+// ---------------------------------------------------------------- v0.22.0 单点调试
+test('blackbox.debugEntry 与 debugEntryByIndex 通过 vscode.debug.startDebugging 启动 debugpy，缺扩展时告警', async () => {
+  const started = [];
+  const warns = [];
+  const origDebug = vscodeMock.debug;
+  const origExts = vscodeMock.extensions;
+  const origWarn = vscodeMock.window.showWarningMessage;
+  let hasDebugpy = true;
+
+  vscodeMock.debug = {
+    startDebugging: async (folder, cfg) => {
+      started.push({ folder, cfg });
+      return true;
+    },
+  };
+  vscodeMock.extensions = {
+    getExtension: (id) => (hasDebugpy && id === 'ms-python.debugpy' ? {} : undefined),
+  };
+  vscodeMock.window.showWarningMessage = (msg) => {
+    warns.push(String(msg));
+    return Promise.resolve(undefined);
+  };
+
+  try {
+    await activateWithBridge();
+
+    // 1) TreeItem._entry 触发
+    await registered.get('blackbox.debugEntry')({ _entry: { index: 0, name: 'case_alpha' } });
+    assert.equal(started.length, 1);
+    assert.equal(started[0].cfg.type, 'debugpy');
+    assert.equal(started[0].cfg.module, 'reelcase.blackbox.workbench');
+    assert.ok(started[0].cfg.args.includes('case_alpha'));
+
+    // 2) CodeLens 按 index 触发
+    await registered.get('blackbox.debugEntryByIndex')(0);
+    assert.equal(started.length, 2);
+
+    // 3) Testing 视图 TestItem（无 _entry，按 label/id 匹配）触发
+    await registered.get('blackbox.debugEntry')({ id: 'entry:0:case_alpha', label: 'case_alpha' });
+    assert.equal(started.length, 3);
+
+    // 4) 未安装 Python 调试器扩展时告警且不启动调试
+    hasDebugpy = false;
+    await registered.get('blackbox.debugEntryByIndex')(0);
+    assert.equal(started.length, 3);
+    assert.ok(warns.some((w) => w.includes('ms-python.debugpy')));
+  } finally {
+    vscodeMock.debug = origDebug;
+    vscodeMock.extensions = origExts;
+    vscodeMock.window.showWarningMessage = origWarn;
+  }
+});
+
+// ---------------------------------------------------------------- v0.23.0 前端质量命令
+test('blackbox.mutateCheck / diffTargets / boundaryVariants / showFlaky 全部注册并正常调用 bridge', async () => {
+  const infos = [];
+  const warns = [];
+  const origInfo = vscodeMock.window.showInformationMessage;
+  const origWarn = vscodeMock.window.showWarningMessage;
+  const origQP = vscodeMock.window.showQuickPick;
+
+  vscodeMock.window.showInformationMessage = (msg, ...btns) => {
+    infos.push(String(msg));
+    return Promise.resolve(btns.includes('写入清单') ? '写入清单' : undefined);
+  };
+  vscodeMock.window.showWarningMessage = (msg) => {
+    warns.push(String(msg));
+    return Promise.resolve(undefined);
+  };
+  vscodeMock.window.showQuickPick = async () => undefined;
+
+  try {
+    const { calls } = await activateWithBridge((req) => {
+      if (req.cmd === 'blackbox_mutate') {
+        return {
+          targets: [{ symbol: 'alpha', survivors: [{ line: 3, kind: 'compare_op', original: 'a > 0', mutated: 'a >= 0' }] }],
+          summary: { total: 4, killed: 3, survived: 1, score: 0.75 },
+        };
+      }
+      if (req.cmd === 'blackbox_diff_targets') {
+        return {
+          targets: [{ path: 'src/same.py', symbol: 'alpha', class_name: null, start_line: 1, status: 'uncovered' }],
+          summary: { total: 1, covered: 0, uncovered: 1 },
+        };
+      }
+      if (req.cmd === 'blackbox_boundary_variants') {
+        return {
+          base_case: 'case_alpha',
+          variants: [{ name: 'case_alpha__x_0', extends: 'case_alpha', inputs: { x: 0 }, expect: { return: { equals: 0 } } }],
+          skipped: [],
+          applied: Boolean(req.apply),
+        };
+      }
+      if (req.cmd === 'blackbox_flaky') {
+        return {
+          flaky: [{ name: 'case_alpha', passed_runs: 2, failed_runs: 1, flaky_rate: 0.33 }],
+          window: 10,
+        };
+      }
+      return null;
+    });
+
+    await registered.get('blackbox.mutateCheck')({ _entry: { index: 0, name: 'case_alpha' } });
+    assert.ok(calls.some((c) => c.cmd === 'blackbox_mutate' && c.caseName === 'case_alpha'));
+    assert.ok(warns.some((w) => w.includes('存活变异体')));
+
+    await registered.get('blackbox.diffTargets')();
+    assert.ok(calls.some((c) => c.cmd === 'blackbox_diff_targets'));
+
+    await registered.get('blackbox.boundaryVariants')({ _entry: { index: 0, name: 'case_alpha' } });
+    assert.ok(calls.some((c) => c.cmd === 'blackbox_boundary_variants' && c.apply === false));
+    assert.ok(calls.some((c) => c.cmd === 'blackbox_boundary_variants' && c.apply === true));
+
+    await registered.get('blackbox.showFlaky')();
+    assert.ok(calls.some((c) => c.cmd === 'blackbox_flaky'));
+    assert.ok(warns.some((w) => w.includes('Flaky')));
+  } finally {
+    vscodeMock.window.showInformationMessage = origInfo;
+    vscodeMock.window.showWarningMessage = origWarn;
+    vscodeMock.window.showQuickPick = origQP;
+  }
+});
+
+test('blackbox.aiCreateCase 与 blackbox.refineCase 正常调用 bridge 并刷新', async () => {
+  const infos = [];
+  const origInfo = vscodeMock.window.showInformationMessage;
+  const origInput = vscodeMock.window.showInputBox;
+  vscodeMock.window.showInformationMessage = (msg) => {
+    infos.push(String(msg));
+    return Promise.resolve(undefined);
+  };
+  vscodeMock.window.showInputBox = async () => '测试边界场景';
+
+  try {
+    const { calls } = await activateWithBridge((req) => {
+      if (req.cmd === 'blackbox_ai_create_case') {
+        return { created: true, name: 'ai_checkout', rounds: 1 };
+      }
+      if (req.cmd === 'blackbox_refine_case') {
+        return {
+          refined: true,
+          mode: 'variant',
+          name: 'case_alpha_refined',
+          mutation_before: { killed: 2, total: 6 },
+          mutation_after: { killed: 5, total: 6 },
+        };
+      }
+      return null;
+    });
+
+    await registered.get('blackbox.aiCreateCase')({ fsPath: '/repo/shop.py' }, 'checkout');
+    assert.ok(calls.some((c) => c.cmd === 'blackbox_ai_create_case' && c.symbol === 'checkout'));
+
+    await registered.get('blackbox.refineCase')({ _entry: { index: 0, name: 'case_alpha' } });
+    assert.ok(calls.some((c) => c.cmd === 'blackbox_refine_case' && c.caseName === 'case_alpha'));
+    assert.ok(infos.some((m) => m.includes('AI 精修完成')));
+  } finally {
+    vscodeMock.window.showInformationMessage = origInfo;
+    vscodeMock.window.showInputBox = origInput;
+  }
+});
+
+test('blackbox.quickMenu 聚合高频命令并派发选中命令', async () => {
+  const executed = [];
+  const origQP = vscodeMock.window.showQuickPick;
+  const origExec = vscodeMock.commands.executeCommand;
+  vscodeMock.window.showQuickPick = async (items) => items.find((i) => i.command === 'blackbox.mutateCheck');
+  vscodeMock.commands.executeCommand = async (cmd, ...args) => {
+    executed.push(cmd);
+    return origExec(cmd, ...args);
+  };
+  try {
+    await activateWithBridge();
+    await registered.get('blackbox.quickMenu')();
+    assert.ok(executed.includes('blackbox.mutateCheck'));
+  } finally {
+    vscodeMock.window.showQuickPick = origQP;
+    vscodeMock.commands.executeCommand = origExec;
+  }
+});

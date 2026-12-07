@@ -3,6 +3,40 @@
 All notable changes to Reelcase are documented in this file.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.24.0] - 2026-12-07
+
+### Added
+- [资源管理器角标与新手引导] 新增 `createFileBadgeProvider`（`FileDecorationProvider` 按 `Flaky(F) > 存活变异(⚡) > 源码漂移(⚠)` 优先级标注文件角标）及 `package.json` 原生 `walkthroughs` 4 步入门引导卡。
+- [原生 JSON Schema 补全与校验] `package.json` 接入 `contributes.jsonValidation`，编辑 `workbench.json` / `refs.json` 自动获得字段补全、枚举提示、悬停文档与实时校验。
+- [侧边栏空状态引导] `package.json` 新增 `contributes.viewsWelcome`，无清单时直接提供「AI 扫描项目生成」「检查 Git 变更覆盖」「配置 AI 后端」原生按钮。
+- [原生失败 Peek Diff] 新增 `ui/ux-enhancements.js` 的 `buildTestFailureMessage()`，解析期望/实际值并构造 `vscode.TestMessage.diff`，在 Testing 视图与源码行内直接展开左右 Diff 浮窗。
+- [存活变异体行内装饰 + Hover 一键精修] `createMutantOverlay` 在存活变异体对应源码行尾显示 `⚡ 存活变异` 幽灵提示，鼠标悬停可一键触发「AI 精修击杀此变异体」或「生成边界变体」。
+- [原生行级测试覆盖率] 在 `TestController` 注册 `vscode.TestRunProfileKind.Coverage`，将 `blackbox_coverage` 行覆盖结果对接原生 `FileCoverage` / `StatementCoverage` 实现行级绿/红高亮。
+- [快捷动作中枢] 新增 `blackbox.quickMenu`（`Blackbox: Quick Actions Menu`）聚合高频回放、调试、Git Diff、变异自检、Flaky、AI 创建与精修入口。
+
+## [0.23.0] - 2026-12-06
+
+### Added
+- [手动 AI 创建与 AI 精修] 新增 `blackbox_ai_create_case`（VS Code 命令 `blackbox.aiCreateCase`）：按用户业务场景描述直接由 AI 构造 Case 并回放验证落盘；新增 `blackbox_refine_case`（VS Code 命令 `blackbox.refineCase`）：先跑内存 AST 变异自检定位存活变异体，再由 AI 收紧断言或补 `extends` 变体，**双门禁验收**（回放全绿且击杀更多变异体）后才写盘。
+- [零 AI 首跑通过率增强] `import_stubs._Stub` 补齐 `with`/`async with`/下标/迭代/`len` 协议；`case_gen` 优先采用函数字面量默认值与语义初值（如 `int` 默认 `1` 避免除零）；新增 `_infer_self_stub_attrs` 静态推导类方法 `self.lock` / `self.retries` / `self.cfg` 等声明式 `deps.self.args.attrs`，复杂类方法无需 AI 即可首跑即绿。
+- [AI 自愈上下文增强] `reelcase/bridge/healing.py` 的 `_wb_failure_text` 注入真实 `traceback` 报错帧与源码行（`>>> file:line`）；自动提取入参引用的同文件/同目录 `dataclass`/`ClassDef` 定义写入修复 Prompt；识别 `_SelfStub`/`_Stub`/`NetworkBlockedError` 报错时自动注入声明式 `deps.self.args` 与 `deps` 替身修复指引。
+- [内存 AST 变异自检] 新增 `reelcase/blackbox/mutate.py`（纯标准库 `ast`，零第三方依赖、零磁盘写入）：在内存中对目标函数做比较符/逻辑符/算术符/布尔常量/返回值置空/数值常量单点变异并复跑对应 Case，输出变异击杀率与存活变异体明细；新增 CLI `workbench mutate` 与 bridge 命令 `blackbox_mutate`。
+- [Git Diff 增量目标定位] 新增 `reelcase/blackbox/diff_targets.py`：解析 `git diff --unified=0 <base>` 变更行号并映射到顶层函数与类方法，结合 `workbench.json` 标出 `uncovered / covered` 缺口；新增 CLI `workbench diff-targets` 与 bridge 命令 `blackbox_diff_targets`。
+- [异步函数录制与回放] 完善 `executors.py`（任意 awaitable / 异步类方法自动 `asyncio.run`）与 `recorder.py`（`capture_call` 与 `@record` 装饰器原生支持 `async def` 协程录制）。
+- [AST 边界变体生成器] 新增 `reelcase/blackbox/boundary.py`：离线按参数类型注解（`int/float/str/bool/list/dict/Optional/Union`）确定性推导边界输入，实跑捕获真实返回值或异常并去重，生成可一键写盘的 `extends` 变体；新增 CLI `workbench boundary [--apply]` 与 bridge 命令 `blackbox_boundary_variants`。
+
+## [0.22.0] - 2026-12-06
+
+### Added
+- [单点调试] 新增 `workbench debug [manifest] --case <name> [--stop-on-call]`（零写盘、禁超时、主线程执行、放行本地回环供 `debugpy` 通信，外部外连仍由 `net_guard` 阻断）；VS Code 侧新增 `TestRunProfileKind.Debug`、`blackbox.debugEntry` / `blackbox.debugEntryByIndex` 命令与 `$(debug-alt) 调试` CodeLens，通过 `ui/debug.js` 复用已安装的 `ms-python.debugpy` / `ms-python.python` 扩展直接命中真实源码断点。
+- [本地回放历史与 Flaky 检测] 新增 `reelcase/blackbox/history.py`（纯标准库 `sqlite3`，零第三方依赖）：自动记录每次回放批次与逐条结果（耗时、状态、源码 SHA-256、报错摘要）；`workbench run` 新增 `--repeat N` 与 `--no-history`；新增 `workbench history` / `workbench flaky` 子命令及 bridge 命令 `blackbox_history` / `blackbox_flaky`，在相同源码指纹下自动识别时过时挂的 Flaky Case。
+- [CI 归因核心沉淀] 将 `cross_project/classify.py` 提升为正式核心模块 `reelcase/blackbox/classify.py`（保留 `cross_project/classify.py` 兼容导出），并在 `workbench run` 新增 `--classify` 参数，直接输出 `reelcase-ci-summary-v1` 归因与语义退出码（0 全绿 / 2 case_diff / 3 environment / 4 tool）。
+- [结构化进度与 AI 用量前端闭环] `extension.js` 默认启用 `REELCASE_STRUCTURED_PROGRESS=1`，新增 `ui/progress.js` 将 NDJSON 进度转为 VS Code 增量百分比进度条并统一格式化 AI token 消耗与跨档降级提示。
+
+### Changed
+- [模块化架构重构] 将巨型 `bridge.py`（3,324 行）按职责拆分为 `reelcase/bridge/` 子包（`io_utils` / `protocol` / `ai_helpers` / `config_cmds` / `blackbox_ops` / `stub_factory` / `healing` / `recorder_bridge` / `case_gen` / `ai_maintenance` / `_facade`），将 `blackbox-ui.js`（2,260 行）拆分为 `ui/` 子模块（`config` / `run-contract` / `editor-ux` / `progress` / `activate`）；原根入口与全部导出契约 100% 保持兼容，同步更新 `build_vsix.py` 打包清单并清理 `cross_project/negative_31912atj.json` 空文件。
+- [文档同步] 补齐 `ROADMAP.md` 中 v0.15.0–v0.22.0 演进记录，并合并本文件中重复的 `[0.18.0]` 段落标题。
+
 ## [0.18.0] - 2026-12-06
 
 ### Added
@@ -48,7 +82,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 ### Planned
 - (open) JS/TS ast_function equivalents.
 
-## [0.18.0] - 2026-12-06
+## [0.18.0-ci] - 2026-12-06 (CI-ready replay merged into v0.21.1)
 
 ### Added
 - [CI-ready replay] `workbench run` supports stable `workbench-run-v1` JSON and JUnit XML output, optional atomic `--output`, per-entry failure/error results, and reliable nonzero exit status. Default text output is unchanged.

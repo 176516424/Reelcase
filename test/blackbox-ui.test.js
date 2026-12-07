@@ -317,3 +317,210 @@ test('buildCodeLenses 全文只取一次；状态键按 Case 名而非 index 读
   const lens6 = lenses.find((l) => l.command.title.includes('case_6'));
   assert.match(lens6.command.title, /\$\(play\)/);
 });
+
+test('v0.22.0: createProgressTracker 将 NDJSON 转为增量百分比，formatAiUsageSummary 格式化用量与降级', () => {
+  const { createProgressTracker, formatAiUsageSummary } = require('../ui/progress');
+  const reports = [];
+  const lines = [];
+  const tracker = createProgressTracker(
+    { report: (item) => reports.push(item) },
+    { appendLine: (line) => lines.push(line) },
+  );
+  tracker('[executing] 1/4 case_a', { type: 'progress', phase: 'executing', index: 1, total: 4, message: 'case_a' });
+  tracker('[executing] 2/4 case_b', { type: 'progress', phase: 'executing', index: 2, total: 4, message: 'case_b' });
+  tracker('plain fallback line', null);
+
+  assert.equal(lines.length, 3);
+  assert.deepEqual(reports[0], { message: '1/4 · case_a', increment: 25 });
+  assert.deepEqual(reports[1], { message: '2/4 · case_b', increment: 25 });
+  assert.deepEqual(reports[2], { message: 'plain fallback line' });
+
+  const summary = formatAiUsageSummary({
+    usage_summary: { total_tokens: 1200, calls: 3, estimated: true },
+    fallback_profile: 'backup',
+  });
+  assert.match(summary, /1200 tokens/);
+  assert.match(summary, /3 次调用/);
+  assert.match(summary, /含估算/);
+  assert.match(summary, /backup/);
+});
+
+test('v0.22.0: buildDebugConfig 构造 debugpy 启动配置，resolvePythonDebugType 探测扩展', () => {
+  const { buildDebugConfig, resolvePythonDebugType } = require('../ui/debug');
+  const cfg = buildDebugConfig({
+    entryName: 'calc_case',
+    manifestPath: '/repo/workbench.json',
+    root: '/repo',
+    extRoot: '/ext',
+    pythonCommand: 'python3',
+    debugType: 'debugpy',
+    stopOnCall: true,
+    existingPythonPath: '',
+  });
+  assert.equal(cfg.type, 'debugpy');
+  assert.equal(cfg.request, 'launch');
+  assert.equal(cfg.module, 'reelcase.blackbox.workbench');
+  assert.deepEqual(cfg.args, ['debug', '/repo/workbench.json', '--case', 'calc_case', '--root', '/repo', '--stop-on-call']);
+  assert.equal(cfg.justMyCode, false);
+  assert.equal(cfg.subProcess, true);
+  assert.equal(cfg.env.PYTHONPATH, '/ext');
+
+  assert.deepEqual(
+    resolvePythonDebugType({ extensions: { getExtension: (id) => (id === 'ms-python.debugpy' ? {} : undefined) } }),
+    { type: 'debugpy', installed: true },
+  );
+  assert.deepEqual(
+    resolvePythonDebugType({ extensions: { getExtension: (id) => (id === 'ms-python.python' ? {} : undefined) } }),
+    { type: 'python', installed: true },
+  );
+  assert.deepEqual(
+    resolvePythonDebugType({ extensions: { getExtension: () => undefined } }),
+    { type: 'debugpy', installed: false },
+  );
+});
+
+test('v0.22.0 边界: buildDebugConfig 保留已有 PYTHONPATH，createProgressTracker 防负增量与除零，CodeLens 含调试入口', () => {
+  const path = require('path');
+  const { buildDebugConfig } = require('../ui/debug');
+  const { createProgressTracker, formatAiUsageSummary } = require('../ui/progress');
+
+  const cfg = buildDebugConfig({
+    entryName: 'c1',
+    manifestPath: '/repo/workbench.json',
+    root: '/repo',
+    extRoot: '/ext',
+    pythonCommand: 'python3',
+    allowShaMismatch: true,
+    existingPythonPath: '/custom/lib',
+  });
+  assert.equal(cfg.env.PYTHONPATH, `/ext${path.delimiter}/custom/lib`);
+  assert.ok(cfg.args.includes('--allow-sha256-mismatch'));
+
+  // Out-of-order / total=0 / empty lines
+  const reports = [];
+  const tracker = createProgressTracker({ report: (x) => reports.push(x) }, null);
+  tracker('zero total', { type: 'progress', phase: 'executing', index: 1, total: 0, message: 'x' });
+  tracker('step 2/4', { type: 'progress', phase: 'executing', index: 2, total: 4, message: 'b' });
+  tracker('out-of-order 1/4', { type: 'progress', phase: 'executing', index: 1, total: 4, message: 'a' });
+  assert.equal(reports[0].increment, undefined);
+  assert.equal(reports[1].increment, 50);
+  assert.equal(reports[2].increment, undefined); // never negative
+
+  assert.equal(formatAiUsageSummary(null), '');
+  assert.equal(formatAiUsageSummary({ usage_summary: { total_tokens: 0 } }), '');
+  assert.match(formatAiUsageSummary({ fallback_used: 'local-backup' }), /local-backup/);
+
+  // CodeLens includes debug lens for covered function
+  const mockVscode = { Range: class { constructor(a, b, c, d) { this.a = a; this.b = b; this.c = c; this.d = d; } } };
+  const doc = { languageId: 'python', uri: { scheme: 'file', fsPath: '/repo/app.py' }, getText: () => 'def foo():\n    return 1\n' };
+  const lenses = ui.buildCodeLenses(doc, {
+    root: '/repo',
+    lastStatus: { manifest_ok: true, entries: [{ index: 0, name: 'foo_case', kind: 'ast_function', path: 'app.py', symbol: 'foo', runnable: true }] },
+    lastRunStatus: new Map(),
+    vscode: mockVscode,
+  });
+  assert.ok(lenses.some((l) => l.command.command === 'blackbox.runEntryByIndex'));
+  assert.ok(lenses.some((l) => l.command.command === 'blackbox.debugEntryByIndex'));
+});
+
+test('v0.24.0: TestMessage.diff 解析、存活变异体装饰/Hover、StatementCoverage 与 package.json 原生声明', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const ux = require('../ui/ux-enhancements');
+
+  // 1) parseExpectedActual & TestMessage.diff
+  assert.deepEqual(ux.parseExpectedActual("期望 'ok:5'，实际 'ok:4'"), { expected: "'ok:5'", actual: "'ok:4'" });
+  assert.deepEqual(ux.parseExpectedActual('expected 10, actual 20'), { expected: '10', actual: '20' });
+  const diffCalls = [];
+  const fakeVscode = {
+    TestMessage: Object.assign(
+      class { constructor(m) { this.message = m; } },
+      { diff: (m, e, a) => { diffCalls.push({ m, e, a }); return { m, e, a, isDiff: true }; } },
+    ),
+    Range: class { constructor(a, b, c, d) { this.a = a; this.b = b; this.c = c; this.d = d; } },
+    Position: class { constructor(l, c) { this.line = l; this.character = c; } },
+    StatementCoverage: class { constructor(exec, pos) { this.executed = exec; this.location = pos; } },
+    MarkdownString: class { constructor(v) { this.value = v; this.isTrusted = false; } },
+    Hover: class { constructor(c) { this.contents = c; } },
+    window: {
+      createTextEditorDecorationType: (opts) => ({ opts, dispose() {} }),
+      visibleTextEditors: [],
+      onDidChangeActiveTextEditor: () => ({ dispose() {} }),
+    },
+    languages: {
+      registerHoverProvider: (_sel, prov) => { fakeVscode._hover = prov; return { dispose() {} }; },
+    },
+  };
+  const msg = ux.buildTestFailureMessage(fakeVscode, "期望 'ok:5'，实际 'ok:4'");
+  assert.equal(msg.isDiff, true);
+  assert.equal(diffCalls.length, 1);
+
+  // 2) Mutant overlay decorations + hover card
+  const decCalls = [];
+  fakeVscode.window.visibleTextEditors = [{
+    document: { uri: { fsPath: '/repo/pricing.py' } },
+    setDecorations: (_type, ranges) => decCalls.push(ranges),
+  }];
+  const overlay = ux.createMutantOverlay({
+    vscode: fakeVscode,
+    context: { subscriptions: [] },
+    normalizePath: (v) => String(v).replace(/\\/g, '/').toLowerCase(),
+  });
+  overlay.updateFromMutateResult({
+    targets: [{
+      path: '/repo/pricing.py',
+      symbol: 'price',
+      cases: ['price_pos'],
+      survivors: [{ id: 'M1', line: 3, kind: 'compare_op', original: 'qty > 0', mutated: 'qty >= 0' }],
+    }],
+  });
+  assert.equal(overlay.countForFile('/repo/pricing.py'), 1);
+  assert.equal(decCalls.length, 1);
+  assert.match(decCalls[0][0].renderOptions.after.contentText, /存活变异/);
+  const hover = fakeVscode._hover.provideHover({ uri: { fsPath: '/repo/pricing.py' } }, { line: 2 });
+  assert.ok(hover && hover.contents.isTrusted);
+  assert.match(hover.contents.value, /blackbox\.refineCase/);
+
+  // 3) StatementCoverage conversion
+  const covDetails = ux.buildDetailedLineCoverage(fakeVscode, { covered_lines: [2, 3], missed_lines: [4] });
+  assert.equal(covDetails.length, 3);
+  assert.equal(covDetails[0].executed, 1);
+  assert.equal(covDetails[2].executed, 0);
+
+  // 4) package.json declares jsonValidation & viewsWelcome
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  assert.ok(Array.isArray(pkg.contributes.jsonValidation) && pkg.contributes.jsonValidation.length >= 2);
+  assert.ok(Array.isArray(pkg.contributes.viewsWelcome) && pkg.contributes.viewsWelcome.length >= 1);
+});
+
+test('v0.24.0: createFileBadgeProvider 按 Flaky > 存活变异 > 漂移优先级标注文件角标，walkthroughs 声明齐全', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const { createFileBadgeProvider } = require('../ui/ux-enhancements');
+
+  let registeredProvider = null;
+  const fakeVscode = {
+    EventEmitter: class { constructor() { this.event = () => ({ dispose() {} }); } fire() {} dispose() {} },
+    ThemeColor: class { constructor(id) { this.id = id; } },
+    window: {
+      registerFileDecorationProvider: (prov) => { registeredProvider = prov; return { dispose() {} }; },
+    },
+  };
+  const badges = createFileBadgeProvider({
+    vscode: fakeVscode,
+    context: { subscriptions: [] },
+    normalizePath: (v) => String(v).replace(/\\/g, '/').toLowerCase(),
+  });
+  badges.setDrifted(['/repo/a.py']);
+  assert.equal(badges.getBadge('/repo/a.py').badge, '⚠');
+  badges.setMutants({ targets: [{ path: '/repo/a.py', survivors: [{ id: 'M1' }] }] });
+  assert.equal(badges.getBadge('/repo/a.py').badge, '⚡');
+  badges.setFlaky(['/repo/a.py']);
+  assert.equal(badges.getBadge('/repo/a.py').badge, 'F');
+  const dec = registeredProvider.provideFileDecoration({ fsPath: '/repo/a.py' });
+  assert.equal(dec.badge, 'F');
+  assert.match(dec.tooltip, /Flaky/);
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  assert.ok(Array.isArray(pkg.contributes.walkthroughs) && pkg.contributes.walkthroughs[0].steps.length === 4);
+});

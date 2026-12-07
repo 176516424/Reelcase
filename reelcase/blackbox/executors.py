@@ -249,13 +249,16 @@ def _call_function(fn, scenario, dep_objects=None):
     resolved = {key: _resolve_input(value, dep_objects) for key, value in inputs.items()}
     args = [resolved[key] for key in order]
     kwargs = {key: value for key, value in resolved.items() if key not in order}
-    if inspect.iscoroutinefunction(fn):
-        return asyncio.run(fn(*args, **kwargs))
-    return fn(*args, **kwargs)
+    ret = fn(*args, **kwargs)
+    if inspect.isawaitable(ret):
+        return asyncio.run(ret)
+    return ret
 
 
-def _invoke(fn, scenario, result, dep_objects=None):
+def _invoke(fn, scenario, result, dep_objects=None, *, stop_on_call=False):
     try:
+        if stop_on_call:
+            breakpoint()  # noqa: T100 - 调试模式显式在进入目标函数前中断
         result["return_value"] = _call_function(fn, scenario, dep_objects)
     except BaseException as exc:  # noqa: BLE001 - 需要把业务异常作为数据返回
         result["exception"] = exc_info(exc)
@@ -421,12 +424,12 @@ def _include_refs(tree, node, target_symbol):
     return included, included_names
 
 
-def _run_ast_function(scenario, deps, config, root):
+def _run_ast_function(scenario, deps, config, root, *, debug_mode=False, stop_on_call=False, ast_override_node=None):
     global _LAST_INJECTION
     from . import import_stubs  # noqa: PLC0415
 
     target = scenario["target"]
-    path = resolve_path(target["path"], root)
+    path = resolve_path(target["path"], root).resolve()
     source = path.read_bytes()  # 只读，框架不写目标文件
     text = source.decode("utf-8")
     tree = ast.parse(text, filename=str(path))
@@ -453,6 +456,8 @@ def _run_ast_function(scenario, deps, config, root):
                 break
     if node is None:
         raise LookupError(f"目标源码中未找到函数 {symbol}")
+    if ast_override_node is not None:
+        node = ast_override_node
 
     result = base_result()
     namespace = {
@@ -523,16 +528,18 @@ def _run_ast_function(scenario, deps, config, root):
             first = params[0].arg if params else None
             if owner_class and first in ("self", "cls") and first in substitutes:
                 fn = functools.partial(fn, substitutes[first])
+            if debug_mode:
+                return _invoke(fn, scenario, result, substitutes, stop_on_call=stop_on_call)
             return _invoke_with_timeout(
                 fn, scenario, result, substitutes, _target_timeout(scenario, config)
             )
 
 
-def _run_import_call(scenario, deps, config, root):
+def _run_import_call(scenario, deps, config, root, *, debug_mode=False, stop_on_call=False):
     from . import import_stubs  # noqa: PLC0415
 
     target = scenario["target"]
-    path = resolve_path(target["path"], root)
+    path = resolve_path(target["path"], root).resolve()
     spec = importlib.util.spec_from_file_location("_blackbox_target_", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"无法加载目标模块: {path}")
@@ -573,6 +580,14 @@ def _run_import_call(scenario, deps, config, root):
                 for name, substitute in substitutes.items():
                     if isinstance(name, str) and "." not in name:
                         setattr(module, name, substitute)
+                if debug_mode:
+                    return _invoke(
+                        getattr(module, target["symbol"]),
+                        scenario,
+                        result,
+                        substitutes,
+                        stop_on_call=stop_on_call,
+                    )
                 return _invoke_with_timeout(
                     getattr(module, target["symbol"]),
                     scenario,
@@ -640,7 +655,7 @@ def _decode_timeout_output(output):
     return output or ""
 
 
-def _run_subprocess(scenario, config, root):
+def _run_subprocess(scenario, config, root, *, debug_mode=False):
     target = scenario["target"]
     path = resolve_path(target["path"], root)
     argv = [str(arg) for arg in (target.get("argv") or [])]
@@ -649,7 +664,7 @@ def _run_subprocess(scenario, config, root):
     env = os.environ.copy()
     env.update({str(k): str(v) for k, v in (scenario.get("env") or {}).items()})
     cwd = target.get("cwd") or str(root)
-    timeout = _target_timeout(scenario, config)
+    timeout = None if debug_mode else _target_timeout(scenario, config)
 
     result = base_result()
     proc = None
@@ -699,14 +714,21 @@ def _run_subprocess(scenario, config, root):
             _terminate_process_group(proc)
 
 
-def run(scenario, deps, config, root):
+def run(scenario, deps, config, root, *, debug_mode=False, stop_on_call=False, ast_override_node=None):
     global _LAST_INJECTION
     _LAST_INJECTION = {}  # 每次运行重置，避免其他后端复用上一次的清单
     kind = scenario["target"]["kind"]
     if kind == "ast_function":
-        return _run_ast_function(scenario, deps, config, root)
+        return _run_ast_function(
+            scenario, deps, config, root,
+            debug_mode=debug_mode, stop_on_call=stop_on_call,
+            ast_override_node=ast_override_node,
+        )
     if kind == "import_call":
-        return _run_import_call(scenario, deps, config, root)
+        return _run_import_call(
+            scenario, deps, config, root,
+            debug_mode=debug_mode, stop_on_call=stop_on_call,
+        )
     if kind == "subprocess":
-        return _run_subprocess(scenario, config, root)
+        return _run_subprocess(scenario, config, root, debug_mode=debug_mode)
     raise ValueError(f"不支持的执行后端: {kind}")
