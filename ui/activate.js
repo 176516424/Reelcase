@@ -2000,8 +2000,8 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
       const badge = formatLicenseBadge(res);
       output.appendLine(`[License] ${badge.label}`);
       const choice = await vscode.window.showInformationMessage(
-        `Reelcase 当前授权：${badge.label}`,
-        badge.isPro ? '更换授权码' : '激活 Pro / Team 授权',
+        `Reelcase 当前授权：${badge.label}（v0.28.0 全开放，授权仅用于展示，不影响任何功能）`,
+        badge.isPro ? '更换授权码' : '激活 Pro / Team 授权（可选）',
       );
       if (choice) {
         await vscode.commands.executeCommand('blackbox.activateLicense');
@@ -2010,7 +2010,7 @@ async function activateBlackbox(context, callBridge, vscodeApi, pythonCommand) {
     }),
     reg('blackbox.activateLicense', async () => {
       const token = await vscode.window.showInputBox({
-        prompt: '粘贴 Reelcase 离线授权码（REELCASE1....，留空取消）',
+        prompt: '可选：粘贴 Reelcase 离线授权码（REELCASE1....，留空取消；不填也能使用全部功能）',
         placeHolder: 'REELCASE1.<payload>.<signature>',
         ignoreFocusOut: true,
       });

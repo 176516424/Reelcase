@@ -1306,7 +1306,11 @@ test('v0.28.0: licenseStatus 与 activateLicense 已注册并接入审计', asyn
   const oldFolders = vscodeMock.workspace.workspaceFolders;
   const oldInputBox = vscodeMock.window.showInputBox;
   vscodeMock.workspace.workspaceFolders = [{ uri: { fsPath: tmp } }];
-  vscodeMock.window.showInputBox = async () => 'REELCASE1.demo.sig';
+  let inputOptions;
+  vscodeMock.window.showInputBox = async (options) => {
+    inputOptions = options;
+    return 'REELCASE1.demo.sig';
+  };
   try {
     const { calls } = await activateWithBridge((req) => {
       if (req.cmd === 'license_status') return { ok: true, valid: false, tier: 'community' };
@@ -1320,6 +1324,10 @@ test('v0.28.0: licenseStatus 与 activateLicense 已注册并接入审计', asyn
     const actRes = await registered.get('blackbox.activateLicense')();
     assert.equal(actRes.tier, 'pro');
     assert.ok(calls.some((c) => c.cmd === 'license_activate'));
+    // 全开放：激活是可选展示步骤，不得要求密码/密钥才能使用功能。
+    assert.ok(inputOptions, '应弹出授权码输入框');
+    assert.doesNotMatch(String(inputOptions.prompt), /密码|password|secret/i);
+    assert.match(String(inputOptions.prompt), /可选|不填也能使用全部功能/);
   } finally {
     vscodeMock.workspace.workspaceFolders = oldFolders;
     vscodeMock.window.showInputBox = oldInputBox;

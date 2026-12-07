@@ -11,7 +11,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versio
 
 ### Fixed
 - [畸形授权码崩溃] 非 ASCII 字符的授权码在 `payload_b64.encode("ascii")` 处抛 `UnicodeEncodeError`，与「永不抛异常」承诺相反，会让 IDE 授权状态查询直接失败；已把编码纳入签名校验的异常兜底，并修复签名有效但 `seats` 损坏时的 `ValueError`，补判别力测试。
-- [展示口径] 默认内置签名密钥仅用于开发演示；正式离线发卡必须设置 `REELCASE_LICENSE_SECRET`（否则任何人都可用公开密钥自行签发 Pro/Team 令牌）。
+- [全开放定位] v0.28.0 授权模块仅作状态展示：不需要密码/密钥、不要求激活，`check_entitlement()` 的 `allowed` 恒为 True，`entitled` 只供徽章显示；`REELCASE_ENFORCE_LICENSE` 与 `enforce` 参数保留兼容但不再产生门禁。README 中英与 IDE 提示语已改为全开放口径。
 
 ## [0.27.0] - 2026-12-07
 

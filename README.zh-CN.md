@@ -22,7 +22,7 @@
 - **零门槛体检（v0.26.0）**：`blackbox.quickOnboard` 无需 AI Key 即可扫描公开 Python 函数、补齐示例入参并回放验证，清单默认写入 `.reelcase/workbench.json`，不污染项目根目录；同时自动发现已有的隐藏清单。
 - **原生可视化总览（v0.26.0）**：`blackbox.openDashboard` 一屏展示 5 项健康度 KPI、纯 SVG 回放趋势、Git Diff 覆盖缺口（带一键生成按钮）与近期脱敏审计记录，零 npm 依赖。
 - **主流业务框架兼容（v0.26.0）**：纯标准库语义桩与入参适配，覆盖 FastAPI `Request`/`Depends`、Pydantic `BaseModel`/`dataclass`、SQLAlchemy/Django 链式查询与 Redis，显著提升复杂 Service 首跑绿率。
-- **离线授权与 Open-Core 分层（v0.28.0）**：纯标准库 HMAC-SHA256 `REELCASE1.*` 令牌，支持 `python -m reelcase.licensing issue / verify`、`REELCASE_LICENSE_KEY` / `~/.reelcase/license.json`、`blackbox.licenseStatus` / `blackbox.activateLicense` 与 Dashboard 实时授权徽章。内置签名密钥仅供开发演示，正式离线发卡必须设置 `REELCASE_LICENSE_SECRET`。
+- **离线授权与 Open-Core 分层（v0.28.0）**：纯标准库 HMAC-SHA256 `REELCASE1.*` 令牌，支持 `python -m reelcase.licensing issue / verify`、`REELCASE_LICENSE_KEY` / `~/.reelcase/license.json`、`blackbox.licenseStatus` / `blackbox.activateLicense` 与 Dashboard 实时授权徽章。**v0.28.0 全开放：不需要密码、不需要密钥、也不要求激活授权，Community 状态下所有功能均可使用。** 授权信息仅用于状态展示，`check_entitlement()` 不会拦截任何特性。
 
 
 Reelcase 在 VS Code 里做两件事：

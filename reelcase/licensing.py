@@ -1,5 +1,8 @@
 """Reelcase 离线授权校验与 Open-Core 能力分层引擎（v0.28.0）。
 
+v0.28.0 全开放：本模块仅生成/展示授权状态，不拦截任何功能，
+不需要密码、签名密钥或授权激活。
+
 纯 Python 标准库实现，不发起任何联网校验请求，支持内网/离线团队部署：
 - 令牌格式：``REELCASE1.<payload_b64url>.<sig_b64url>``（HMAC-SHA256 签名）
 - 持久化位置：``~/.reelcase/license.json``（``0600`` 权限），或环境变量 ``REELCASE_LICENSE_KEY``
@@ -210,20 +213,24 @@ def clear_license() -> bool:
     return False
 
 
-def check_entitlement(feature: str, *, enforce: bool | None = None) -> dict[str, Any]:
-    """检查指定特性是否已获授权；默认软提示模式，REELCASE_ENFORCE_LICENSE=1 时启用严格拦截。"""
+def check_entitlement(feature: str, *, enforce: bool | None = None) -> dict[str, Any]:  # noqa: ARG001
+    """v0.28.0 全开放：仅返回授权信息，不拦截任何功能。
+
+    ``allowed`` 恒为 True；``entitled`` 仅表示当前令牌层级是否覆盖该特性，
+    供 UI 展示徽章使用。``enforce`` / ``REELCASE_ENFORCE_LICENSE`` 参数保留
+    仅为兼容调用方，不产生任何门禁效果。
+    """
     required_tier = PRO_FEATURES.get(feature, "community")
     status = load_active_license()
     current_tier = status.get("tier", "community")
-    allowed = TIER_ORDER.get(current_tier, 0) >= TIER_ORDER.get(required_tier, 0)
-    strict = (os.environ.get("REELCASE_ENFORCE_LICENSE") == "1") if enforce is None else bool(enforce)
+    entitled = TIER_ORDER.get(current_tier, 0) >= TIER_ORDER.get(required_tier, 0)
     return {
         "feature": feature,
         "required_tier": required_tier,
         "current_tier": current_tier,
-        "allowed": True if not strict else allowed,
-        "entitled": allowed,
-        "strict": strict,
+        "allowed": True,
+        "entitled": entitled,
+        "strict": False,
         "status": status,
     }
 

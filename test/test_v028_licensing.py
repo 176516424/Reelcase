@@ -57,8 +57,11 @@ class OfflineLicensingTest(unittest.TestCase):
                     os.environ.pop("REELCASE_LICENSE_KEY", None)
                     os.environ.pop("REELCASE_ENFORCE_LICENSE", None)
 
+                    # v0.28.0 全开放：无授权、甚至显式 enforce=True 也不拦截。
                     default_ent = licensing.check_entitlement("dashboard", enforce=True)
-                    self.assertFalse(default_ent["allowed"])
+                    self.assertTrue(default_ent["allowed"])
+                    self.assertFalse(default_ent["entitled"])
+                    self.assertFalse(default_ent["strict"])
                     self.assertEqual(default_ent["current_tier"], "community")
 
                     saved = licensing.save_license(token)
@@ -70,10 +73,30 @@ class OfflineLicensingTest(unittest.TestCase):
                     self.assertTrue(pro_ent["entitled"])
 
                     team_ent = licensing.check_entitlement("team_seats", enforce=True)
-                    self.assertFalse(team_ent["allowed"])
+                    self.assertTrue(team_ent["allowed"])
+                    self.assertFalse(team_ent["entitled"])
 
                     self.assertTrue(licensing.clear_license())
                     self.assertFalse(licensing.load_active_license()["valid"])
+
+    def test_open_access_is_unconditional_and_no_production_gate(self):
+        # 全开放是 v0.28.0 的硬约束：所有特性、任何环境变量下 allowed 恒 True。
+        with mock.patch.dict(os.environ, {"REELCASE_ENFORCE_LICENSE": "1"}, clear=False):
+            for feature in (list(licensing.PRO_FEATURES) + ["unknown_feature"]):
+                res = licensing.check_entitlement(feature)
+                self.assertTrue(res["allowed"], f"{feature} 不应被门禁拦截")
+                self.assertFalse(res["strict"])
+
+        # 生产代码不得出现 check_entitlement 调用；只允许 licensing.py 自身定义。
+        root = pathlib.Path(__file__).resolve().parent.parent
+        sources = list((root / "reelcase").rglob("*.py")) + [root / "bridge.py", root / "extension.js"]
+        sources += list((root / "ui").glob("*.js"))
+        call_sites = []
+        for src in sources:
+            for lineno, line in enumerate(src.read_text(encoding="utf-8").splitlines(), 1):
+                if "check_entitlement(" in line and not line.lstrip().startswith("def "):
+                    call_sites.append(f"{src.relative_to(root)}:{lineno}")
+        self.assertEqual(call_sites, [], f"发现生产门禁调用：{call_sites}")
 
     def test_malformed_and_non_ascii_tokens_never_raise(self):
         # 授权码来自用户粘贴；非 ASCII payload 段曾在 encode("ascii") 处
